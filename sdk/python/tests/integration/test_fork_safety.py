@@ -10,7 +10,7 @@ from textwrap import dedent
 import pytest
 
 
-pytestmark = pytest.mark.skipif(not hasattr(os, 'fork'), reason='requires os.fork')
+pytestmark = pytest.mark.platform('posix')
 
 
 def _run_scenario(source):
@@ -25,9 +25,19 @@ def _run_scenario(source):
         try:
             stdout, stderr = proc.communicate(timeout=15)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             stdout, stderr = proc.communicate()
             pytest.fail(f'fork scenario exceeded 15 seconds\n{stdout}\n{stderr}')
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
         assert proc.returncode == 0, f'{stdout}\n{stderr}'
         assert 'Traceback' not in stderr, stderr
 
