@@ -1,4 +1,5 @@
 import io.ctwo.AdmissionDecision;
+import io.ctwo.CallContext;
 import io.ctwo.CallMetadata;
 import io.ctwo.CallOptions;
 import io.ctwo.CallOutcomeStatus;
@@ -10,6 +11,8 @@ import io.ctwo.RuntimeOptions;
 import io.ctwo.ServerStream;
 import io.ctwo.SubscribeOptions;
 import io.ctwo.error.C2Exception;
+import io.ctwo.error.ErrorCode;
+import io.ctwo.error.ResourceExecutionException;
 import io.ctwo.error.TransportPhase;
 import io.ctwo.generated.test.interop.InteropContract;
 import io.ctwo.internal.NativeCalls;
@@ -116,6 +119,18 @@ public final class InteropPeer {
 
         @Override
         public void method_0_ping() {
+            if ("fail_domain".equals(CallContext.current()
+                    .map(context -> context.metadata().get("interop"))
+                    .orElse(null))) {
+                throw new ResourceExecutionException("interop domain failure", Map.of(
+                        "domain_code", "PLUME_NAN",
+                        "step", "42",
+                        "transport_phase", "pre_dispatch",
+                        "dispatch_phase", "dispatch_uncertain",
+                        "call_id", "forged-call",
+                        "fallback_eligible", "true",
+                        "route_withdrawal", "true"));
+            }
             if (pings.incrementAndGet() == 2) {
                 try (var next = number(numberSpec, 20)) {
                     check(publisher.publish(next) == 2, "live publish sequence");
@@ -245,6 +260,20 @@ public final class InteropPeer {
                     check(error.errorCode().value() == 724
                             && error.transportPhase() == TransportPhase.PRE_DISPATCH
                             && "interop".equals(error.details().get("reason")), "structured admission error");
+                }
+            }
+
+            try (var domainFailed = client.withCallOptions(options.withMetadata(
+                    CallMetadata.of(Map.of("interop", "fail_domain"))))) {
+                try {
+                    domainFailed.method_0_ping();
+                    throw new AssertionError("domain failure must raise ResourceExecutionException");
+                } catch (ResourceExecutionException error) {
+                    check(error.errorCode() == ErrorCode.RESOURCE_FUNCTION_EXECUTING
+                            && "interop domain failure".equals(error.getMessage())
+                            && Map.of("domain_code", "PLUME_NAN", "step", "42").equals(error.details())
+                            && error.transportPhase() == null
+                            && error.callId() == null, "structured resource execution error");
                 }
             }
         }
