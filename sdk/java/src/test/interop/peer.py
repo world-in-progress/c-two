@@ -88,6 +88,20 @@ class Resource:
         self.publisher = None
 
     def ping(self):
+        context = cc.current_call_context()
+        if context is not None and context.metadata.get("interop") == "fail_domain":
+            raise cc.error.ResourceExecutionError(
+                "interop domain failure",
+                details={
+                    "domain_code": "PLUME_NAN",
+                    "step": "42",
+                    "transport_phase": "pre_dispatch",
+                    "dispatch_phase": "dispatch_uncertain",
+                    "call_id": "forged-call",
+                    "fallback_eligible": "true",
+                    "route_withdrawal": "true",
+                },
+            )
         self.pings += 1
         if self.pings == 2:
             with number(20) as payload:
@@ -172,6 +186,23 @@ def client(endpoint, generated):
         assert error.details["reason"] == "interop"
     else:
         raise AssertionError("metadata must deny the call before dispatch")
+
+    domain_failed = ContractClient.from_proxy(
+        cc.with_call_options(timed, metadata={"interop": "fail_domain"}),
+    )
+    try:
+        domain_failed.method_0_ping()
+    except cc.error.ResourceExecutionError as error:
+        assert error.code == cc.error.ErrorCode.ResourceFunctionExecuting
+        assert error.message == "interop domain failure"
+        assert error.details["domain_code"] == "PLUME_NAN"
+        assert error.details["step"] == "42"
+        for stripped in ("transport_phase", "dispatch_phase", "fallback_eligible", "route_withdrawal"):
+            assert stripped not in error.details
+        assert error.transport_phase is None
+        assert error.call_id is None
+    else:
+        raise AssertionError("domain failure must raise ResourceExecutionError")
     assert runtime.shutdown(timeout=20)["completed"]
     print("PASS client operations", flush=True)
 

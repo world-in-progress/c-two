@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::Write;
 use std::path::Path;
@@ -141,6 +142,24 @@ struct Service(Arc<Resource>);
 
 impl contract::Service for Service {
     fn method_0_ping(&self) -> Result<(), CTwoError> {
+        if c_two::current_call_context()
+            .and_then(|context| context.metadata().get("interop").map(str::to_owned))
+            .as_deref()
+            == Some("fail_domain")
+        {
+            return Err(CTwoError::Semantic(
+                c_two::C2Error::new(ErrorCode::ResourceFunctionExecuting, "interop domain failure")
+                    .with_details(BTreeMap::from([
+                        ("domain_code".into(), "PLUME_NAN".into()),
+                        ("step".into(), "42".into()),
+                        ("transport_phase".into(), "pre_dispatch".into()),
+                        ("dispatch_phase".into(), "dispatch_uncertain".into()),
+                        ("call_id".into(), "forged-call".into()),
+                        ("fallback_eligible".into(), "true".into()),
+                        ("route_withdrawal".into(), "true".into()),
+                    ])),
+            ));
+        }
         if self.0.pings.fetch_add(1, Ordering::SeqCst) == 1 {
             assert_eq!(self.0.publisher.get().unwrap().publish(&number(20))?, 2);
         }
@@ -281,7 +300,7 @@ fn client(transport: &str, endpoint: &str) -> Result<(), Box<dyn Error>> {
     );
     assert!(subscription.close_with_timeout(Some(TIMEOUT)).completed);
 
-    let denied = client.with_call_options(options.with_metadata_entry("interop", "deny")?);
+    let denied = client.with_call_options(options.clone().with_metadata_entry("interop", "deny")?);
     let Err(CTwoError::Semantic(error)) = denied.method_0_ping() else {
         panic!("metadata must deny the call before dispatch");
     };
@@ -290,6 +309,26 @@ fn client(transport: &str, endpoint: &str) -> Result<(), Box<dyn Error>> {
         error.details.get("reason").map(String::as_str),
         Some("interop")
     );
+
+    let domain_failed = client.with_call_options(options.with_metadata_entry("interop", "fail_domain")?);
+    let Err(CTwoError::Semantic(error)) = domain_failed.method_0_ping() else {
+        panic!("domain failure must return ResourceFunctionExecuting");
+    };
+    assert_eq!(error.code, ErrorCode::ResourceFunctionExecuting);
+    assert_eq!(error.message, "interop domain failure");
+    assert_eq!(
+        error.details.get("domain_code").map(String::as_str),
+        Some("PLUME_NAN")
+    );
+    assert_eq!(error.details.get("step").map(String::as_str), Some("42"));
+    for stripped in [
+        "transport_phase",
+        "dispatch_phase",
+        "fallback_eligible",
+        "route_withdrawal",
+    ] {
+        assert!(!error.details.contains_key(stripped), "unexpected {stripped}");
+    }
     println!("PASS client operations");
     Ok(())
 }

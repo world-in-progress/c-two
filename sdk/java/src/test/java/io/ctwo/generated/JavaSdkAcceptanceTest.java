@@ -23,7 +23,9 @@ import io.ctwo.SubscribeOptions;
 import io.ctwo.Subscription;
 import io.ctwo.TopicStart;
 import io.ctwo.error.C2Exception;
+import io.ctwo.error.ErrorCategory;
 import io.ctwo.error.ErrorCode;
+import io.ctwo.error.ResourceExecutionException;
 import io.ctwo.error.TransportPhase;
 import io.ctwo.internal.NativeCalls;
 import io.fastdb.payload.Access;
@@ -43,6 +45,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
@@ -314,6 +317,57 @@ final class JavaSdkAcceptanceTest {
             assertDigestMismatch(invalidResponse);
             assertNull(invalidResponse.transportPhase());
             assertEquals(3, executed.get());
+        }
+    }
+
+    @Test
+    void structuredResourceExecutionExceptionPreservesDetailsAndStripsReservedKeys() {
+        var empty = new ResourceExecutionException("plain failure");
+        assertEquals(ErrorCategory.SEMANTIC, empty.category());
+        assertEquals(ErrorCode.RESOURCE_FUNCTION_EXECUTING, empty.errorCode());
+        assertEquals("plain failure", empty.getMessage());
+        assertEquals(Map.of(), empty.details());
+        assertNull(empty.transportPhase());
+        assertNull(empty.callId());
+
+        var mutable = new HashMap<String, String>();
+        mutable.put("domain_code", "PLUME_NAN");
+        mutable.put("step", "42");
+        var local = new ResourceExecutionException("domain failure", mutable);
+        mutable.put("step", "99");
+        assertEquals(Map.of("domain_code", "PLUME_NAN", "step", "42"), local.details());
+        assertThrows(UnsupportedOperationException.class, () -> local.details().put("x", "y"));
+        assertThrows(NullPointerException.class, () -> new ResourceExecutionException("bad", null));
+        var nullValue = new HashMap<String, String>();
+        nullValue.put("k", null);
+        assertThrows(NullPointerException.class, () -> new ResourceExecutionException("bad", nullValue));
+        var nullKey = new HashMap<String, String>();
+        nullKey.put(null, "v");
+        assertThrows(NullPointerException.class, () -> new ResourceExecutionException("bad", nullKey));
+
+        var sentDetails = Map.of(
+                "domain_code", "PLUME_NAN",
+                "step", "42",
+                "transport_phase", "pre_dispatch",
+                "dispatch_phase", "dispatch_uncertain",
+                "call_id", "forged-call",
+                "fallback_eligible", "true",
+                "route_withdrawal", "true");
+        try (Runtime runtime = runtime(); Host host = host(runtime, HOST_OPTIONS);
+                Registration registration = host.register(echoService(input -> {
+                    throw new ResourceExecutionException("domain failure", sentDetails);
+                }));
+                Client client = connect(runtime, host); Payload good = payload(utf8("right"))) {
+            assertFalse(registration.isClosed());
+            var stub = new AcceptanceContract.Stub(client);
+            var caught = assertThrows(ResourceExecutionException.class, () -> stub.echo(good));
+            assertEquals(ResourceExecutionException.class, caught.getClass());
+            assertEquals(ErrorCategory.SEMANTIC, caught.category());
+            assertEquals(ErrorCode.RESOURCE_FUNCTION_EXECUTING, caught.errorCode());
+            assertEquals("domain failure", caught.getMessage());
+            assertEquals(Map.of("domain_code", "PLUME_NAN", "step", "42"), caught.details());
+            assertNull(caught.transportPhase());
+            assertNull(caught.callId());
         }
     }
 
