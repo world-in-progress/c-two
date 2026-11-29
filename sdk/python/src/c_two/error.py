@@ -147,7 +147,7 @@ class CoreError(CCBaseError, RuntimeError):
         'register_failure',
         'held_response_release', 'response_copy',
         'configuration', 'server', 'startup_timeout', 'relay',
-        'runtime_retired', 'shutdown_wait_timeout',
+        'runtime_retired', 'forked_process', 'shutdown_wait_timeout',
     ] | None
     startup_stage: Literal['readiness', 'responsiveness'] | None
     timeout_seconds: float | None

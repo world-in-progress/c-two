@@ -3453,6 +3453,7 @@ fn upstream_acquire_error_kind(error: &c2_ipc::IpcError) -> &'static str {
         c2_ipc::IpcError::Pool(_) => "pool",
         c2_ipc::IpcError::PoolRetired => "pool-retired",
         c2_ipc::IpcError::ResponseFailure(_) => "response-failure",
+        c2_ipc::IpcError::ForkedProcess(_) => "forked-process",
     }
 }
 

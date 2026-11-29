@@ -382,12 +382,14 @@ impl EndpointSweep {
 
     /// Opens the managed namespace that contains `endpoint`.
     pub fn for_endpoint(endpoint: &LocalEndpoint) -> io::Result<Self> {
+        c2_config::ensure_owner_process().map_err(io::Error::other)?;
         platform::EndpointSweep::for_endpoint(endpoint).map(Self)
     }
 
     /// Opens a sweep restricted to the validated logical-address slots.
     /// An empty scope selects no endpoint or ownership entries.
     pub fn for_scope(scope: &EndpointSweepScope) -> io::Result<Self> {
+        c2_config::ensure_owner_process().map_err(io::Error::other)?;
         platform::EndpointSweep::for_scope(&scope.endpoint, &scope.targets).map(Self)
     }
 
@@ -430,6 +432,9 @@ impl AbortHandle {
     /// Wake local I/O waiters with ConnectionAborted. The OS stream closes
     /// only when its I/O owners and all remote read guards have been dropped.
     pub fn abort(&self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         self.0.closed.store(true, Ordering::Release);
         self.0.reader.wake();
         self.0.writer.wake();
@@ -441,12 +446,26 @@ impl AbortHandle {
 }
 
 struct StreamOwner {
-    stream: Mutex<platform::Stream>,
+    stream: Option<Mutex<platform::Stream>>,
     abort: AbortHandle,
+}
+
+impl StreamOwner {
+    fn stream(&self) -> &Mutex<platform::Stream> {
+        self.stream
+            .as_ref()
+            .expect("live stream owner has a stream")
+    }
 }
 
 impl Drop for StreamOwner {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            // The Tokio stream's destructor deregisters from the shared
+            // reactor. The OS closes this inherited copy at process exit.
+            std::mem::forget(self.stream.take());
+            return;
+        }
         self.abort.abort();
     }
 }
@@ -497,7 +516,7 @@ impl LocalStream {
         let abort = AbortHandle::new();
         Self {
             owner: Arc::new(StreamOwner {
-                stream: Mutex::new(inner),
+                stream: Some(Mutex::new(inner)),
                 abort,
             }),
         }
@@ -513,6 +532,7 @@ impl LocalStream {
         endpoint: &LocalEndpoint,
         deadline: Option<Instant>,
     ) -> io::Result<Self> {
+        c2_config::ensure_owner_process().map_err(io::Error::other)?;
         let stream = within_connect_deadline(deadline, platform::connect(endpoint)).await?;
         Ok(Self::from_inner(stream))
     }
@@ -522,9 +542,10 @@ impl LocalStream {
     /// peer session from this pipe handle with this process's TokenSessionId;
     /// query failures remain errors. Unix connected streams return true.
     pub fn shared_memory_available(&self) -> io::Result<bool> {
+        c2_config::ensure_owner_process().map_err(io::Error::other)?;
         let stream = self
             .owner
-            .stream
+            .stream()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if self.owner.abort.is_aborted() {
@@ -615,11 +636,12 @@ impl AsyncRead for LocalStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        c2_config::ensure_owner_process().map_err(io::Error::other)?;
         let this = self.get_mut();
         this.owner.abort.0.reader.register(cx.waker());
         let mut stream = this
             .owner
-            .stream
+            .stream()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if this.owner.abort.is_aborted() {
@@ -649,11 +671,12 @@ impl AsyncWrite for LocalStream {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        c2_config::ensure_owner_process().map_err(io::Error::other)?;
         let this = self.get_mut();
         this.owner.abort.0.writer.register(cx.waker());
         let mut stream = this
             .owner
-            .stream
+            .stream()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if this.owner.abort.is_aborted() {
@@ -666,11 +689,12 @@ impl AsyncWrite for LocalStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        c2_config::ensure_owner_process().map_err(io::Error::other)?;
         let this = self.get_mut();
         this.owner.abort.0.writer.register(cx.waker());
         let mut stream = this
             .owner
-            .stream
+            .stream()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if this.owner.abort.is_aborted() {
@@ -679,19 +703,23 @@ impl AsyncWrite for LocalStream {
         Pin::new(&mut *stream).poll_write_vectored(cx, bufs)
     }
     fn is_write_vectored(&self) -> bool {
+        if c2_config::is_forked_child() {
+            return false;
+        }
         let stream = self
             .owner
-            .stream
+            .stream()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         stream.is_write_vectored()
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        c2_config::ensure_owner_process().map_err(io::Error::other)?;
         let this = self.get_mut();
         this.owner.abort.0.writer.register(cx.waker());
         let mut stream = this
             .owner
-            .stream
+            .stream()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if this.owner.abort.is_aborted() {
@@ -700,6 +728,7 @@ impl AsyncWrite for LocalStream {
         platform::poll_flush(&mut stream, cx)
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        c2_config::ensure_owner_process().map_err(io::Error::other)?;
         self.poll_flush(cx)
     }
 }
@@ -865,11 +894,13 @@ impl LocalListener {
     /// Wait for listener ownership within the caller's startup deadline.
     /// With no deadline, use the existing bounded coordinator wait.
     pub fn bind_until(endpoint: &LocalEndpoint, deadline: Option<Instant>) -> io::Result<Self> {
+        c2_config::ensure_owner_process().map_err(io::Error::other)?;
         platform::Listener::bind_until(endpoint, deadline).map(Self)
     }
 
     /// Cancelling accept keeps its pending listener instance available.
     pub async fn accept(&mut self) -> io::Result<LocalStream> {
+        c2_config::ensure_owner_process().map_err(io::Error::other)?;
         self.0.accept().await.map(LocalStream::from_inner)
     }
 
@@ -897,6 +928,9 @@ pub fn reap_endpoint(
     endpoint: &LocalEndpoint,
     credential: &EndpointCredential,
 ) -> EndpointReapResult {
+    if let Err(error) = c2_config::ensure_owner_process() {
+        return EndpointReapResult::IoError(io::Error::other(error));
+    }
     if credential.endpoint() != endpoint {
         return EndpointReapResult::StaleTarget;
     }

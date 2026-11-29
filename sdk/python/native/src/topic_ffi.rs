@@ -13,7 +13,7 @@ use pyo3::types::{PyBytes, PyDict};
 use c2_core::{LagPolicy, SubscribeOptions, TopicStart};
 use c2_error::{C2Error, ErrorCode};
 
-use crate::core_error_ffi::core_error_to_py;
+use crate::core_error_ffi::{core_error_to_py, ensure_owner_process};
 use crate::core_ffi::{
     checked_buffer, deferred_plan_len, materialize_deferred_plan, snapshot_python_buffer,
     write_deferred_slab,
@@ -61,6 +61,7 @@ impl PyTopicPublisher {
     /// Materialize into an unpublished SHM allocation when available. The
     /// native publication itself runs detached from Python.
     fn publish(&self, py: Python<'_>, payload: &Bound<'_, PyAny>) -> PyResult<u64> {
+        ensure_owner_process()?;
         if let Ok(bytes) = payload.cast_exact::<PyBytes>() {
             let owner = PyBackedBytes::from(bytes.clone());
             let publisher = self.inner.clone();
@@ -73,10 +74,9 @@ impl PyTopicPublisher {
             Some(len) => len,
             None => PyBuffer::<u8>::get(payload)?.len_bytes(),
         };
-        let semantic_error = |error| core_error_to_py(c2_core::Error::Semantic(error));
         let slab = py
             .detach(|| self.inner.try_alloc_slab(len))
-            .map_err(semantic_error)?;
+            .map_err(core_error_to_py)?;
         if let Some(mut slab) = slab {
             if plan_len.is_some() {
                 slab = write_deferred_slab(payload, slab)?;
@@ -85,7 +85,7 @@ impl PyTopicPublisher {
             }
             return py
                 .detach(move || self.inner.publish_slab(slab))
-                .map_err(semantic_error);
+                .map_err(core_error_to_py);
         }
         let bytes = if plan_len.is_some() {
             materialize_deferred_plan(payload, len)?
@@ -131,6 +131,7 @@ impl PyLocalTopicSubscription {
     /// Returns `(seq, dropped, payload_bytes)`: the frame is copied out of the
     /// shared ring into a Python-owned local copy before it is handed on.
     fn next_delivery<'py>(&self, py: Python<'py>) -> PyResult<(u64, u64, Bound<'py, PyBytes>)> {
+        ensure_owner_process()?;
         let (seq, dropped, payload) = py
             .detach(|| {
                 self.inner
@@ -151,13 +152,16 @@ impl PyLocalTopicSubscription {
         self.inner.topic_name()
     }
 
-    fn cancel(&self) {
+    fn cancel(&self) -> PyResult<()> {
+        ensure_owner_process()?;
         self.inner.cancel();
+        Ok(())
     }
 
     /// Cancel and observe the terminal receipt. Local subscriptions settle
     /// immediately, so no caller budget is accepted.
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        ensure_owner_process()?;
         let receipt = py.detach(|| self.inner.close());
         topic_close_receipt(py, receipt)
     }
@@ -185,6 +189,7 @@ impl PyTopicSubscription {
         &self,
         py: Python<'_>,
     ) -> PyResult<(u64, u64, crate::core_ffi::PyCoreResponse)> {
+        ensure_owner_process()?;
         let (seq, dropped, held) = py
             .detach(|| {
                 self.inner
@@ -215,6 +220,7 @@ impl PyTopicSubscription {
 
     #[pyo3(signature = (timeout=Some(30.0)))]
     fn close<'py>(&self, py: Python<'py>, timeout: Option<f64>) -> PyResult<Bound<'py, PyDict>> {
+        ensure_owner_process()?;
         let timeout = close_timeout(timeout)?;
         let receipt = py.detach(|| self.inner.close_with_timeout(timeout));
         topic_close_receipt(py, receipt)

@@ -179,6 +179,7 @@ impl RelayControlClient {
         policy: &ResolvedRelayClientConfig,
         config: RelayControlClientConfig,
     ) -> Result<Self, HttpError> {
+        c2_config::ensure_owner_process()?;
         let client = crate::relay_client_builder(policy)?
             .timeout(config.timeout)
             .build()
@@ -202,7 +203,7 @@ impl RelayControlClient {
 
     pub fn register(&self, registration: RelayRegistration<'_>) -> Result<(), HttpError> {
         let request = registration.request(None, false);
-        runtime().handle().block_on(self.post_json_with_retry(
+        runtime()?.handle().block_on(self.post_json_with_retry(
             "/_register",
             &request,
             &[200, 201],
@@ -216,7 +217,7 @@ impl RelayControlClient {
         registration_token: &str,
     ) -> Result<(), HttpError> {
         let request = registration.request(Some(registration_token), true);
-        runtime()
+        runtime()?
             .handle()
             .block_on(self.post_json_with_retry("/_register", &request, &[202]))?;
         Ok(())
@@ -224,7 +225,7 @@ impl RelayControlClient {
 
     /// Compare-remove one registration. A superseded or already absent target is a safe no-op.
     pub fn unregister_registration(&self, scope: &RelayRegistrationScope) -> Result<(), HttpError> {
-        runtime().handle().block_on(self.post_json_with_retry(
+        runtime()?.handle().block_on(self.post_json_with_retry(
             "/_unregister",
             scope,
             &[200, 202, 204, 404],
@@ -235,7 +236,7 @@ impl RelayControlClient {
     /// Explicit administrative name/server-id removal; never used for ordinary Runtime teardown.
     pub fn admin_unregister(&self, name: &str, server_id: &str) -> Result<(), HttpError> {
         let request = AdminUnregisterRequest { name, server_id };
-        runtime().handle().block_on(self.post_json_with_retry(
+        runtime()?.handle().block_on(self.post_json_with_retry(
             "/_admin/unregister",
             &request,
             &[200, 204],
@@ -382,6 +383,7 @@ impl RelayControlClient {
     where
         T: Serialize + ?Sized,
     {
+        c2_config::ensure_owner_process()?;
         let attempts = self.config.retry_attempts.max(1);
         let mut last_server_error = None;
         for attempt in 0..attempts {
@@ -642,6 +644,7 @@ mod tests {
         malformed.abi_hash = "not-a-sha256".to_string();
 
         let err = runtime()
+            .unwrap()
             .handle()
             .block_on(client.resolve_matching_async(&malformed))
             .expect_err("malformed expected contract must be rejected locally");
@@ -655,7 +658,7 @@ mod tests {
     #[cfg(feature = "relay")]
     #[test]
     fn resolve_maps_404_status_from_real_relay_router() {
-        let (addr, server) = runtime().handle().block_on(async {
+        let (addr, server) = runtime().unwrap().handle().block_on(async {
             let state = crate::relay::test_support::test_state_for_client();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -675,6 +678,7 @@ mod tests {
         let mut expected = expected_contract();
         expected.route_name = "missing/name".to_string();
         let err = match runtime()
+            .unwrap()
             .handle()
             .block_on(client.resolve_matching_async(&expected))
         {

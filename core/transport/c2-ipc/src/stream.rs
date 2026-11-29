@@ -46,6 +46,9 @@ impl IpcStreamCancellation {
     }
 
     pub fn cancel(&self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         let call = {
             let mut state = self.state.lock();
             state.requested = true;
@@ -112,6 +115,9 @@ pub(crate) struct StreamReceive {
 struct DeliveryOwner(Arc<StreamReceive>);
 impl Drop for DeliveryOwner {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         self.0.state.lock().deliveries -= 1;
         self.0.changed.notify_waiters();
     }
@@ -153,6 +159,7 @@ impl IpcResponseStream {
     }
 
     pub fn cancel(&self) -> Result<(), IpcError> {
+        c2_config::ensure_owner_process()?;
         self.call.cancel()
     }
 
@@ -207,6 +214,7 @@ fn completion_from_state(
 // Preserve the typed IPC variant and native OS code in each owned result.
 pub(crate) fn clone_observation_error(error: &IpcError) -> IpcError {
     match error {
+        IpcError::ForkedProcess(error) => IpcError::ForkedProcess(*error),
         IpcError::LocalCallRejected(error) => IpcError::LocalCallRejected(error.clone()),
         IpcError::CallRejected(error) => IpcError::CallRejected(error.clone()),
         IpcError::Io(error) => IpcError::Io(c2_local::clone_io_error(error)),

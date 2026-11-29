@@ -135,7 +135,7 @@ async fn native_write_failure_aborts_without_peer_end() {
     let abort = stream.abort_handle();
     let (reader, mut writer) = stream.into_split();
     {
-        let native = peer.owner.stream.lock().unwrap();
+        let native = peer.owner.stream().lock().unwrap();
         #[cfg(unix)]
         socket2::SockRef::from(&*native)
             .shutdown(std::net::Shutdown::Read)
@@ -250,7 +250,7 @@ async fn verified_client_stream_pins_noninheritable_server_process() {
     use windows_sys::Win32::System::Threading::GetProcessId;
 
     let (_fixture, client, _server) = isolated_pair().await;
-    let native = client.owner.stream.lock().unwrap();
+    let native = client.owner.stream().lock().unwrap();
     let platform::Stream::Client {
         pipe,
         _server_process,
@@ -284,7 +284,7 @@ fn remote_read_guard_retains_native_pipe_handles_after_executor_shutdown() {
             ConnectionSide::Client => (client, server),
             ConnectionSide::Server => (server, client),
         };
-        let raw = platform::raw_handle(&stream.owner.stream.lock().unwrap());
+        let raw = platform::raw_handle(&stream.owner.stream().lock().unwrap());
         let guard = stream.retain_for_remote_read();
         let owner = Arc::downgrade(&guard._owner);
         drop(stream);

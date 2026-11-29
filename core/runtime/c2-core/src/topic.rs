@@ -6,11 +6,11 @@
 //! [`crate::Error`], and provides [`CoreTopicSubscription`] / [`CoreTopicDelivery`]
 //! for remote IPC and relay HTTP subscriptions.
 
+use c2_config::{ensure_owner_process, is_forked_child};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use c2_error::C2Error;
 use c2_ipc::{IpcError, IpcSubscribeCancellation, IpcTopicSubscription, StreamTerminal};
 use c2_wire::rpc::CallStatus;
 use tokio::sync::Mutex;
@@ -64,28 +64,38 @@ impl TopicPublisher {
     }
 
     pub fn is_closed(&self) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.inner.is_closed()
     }
 
     pub fn head_seq(&self) -> u64 {
+        if is_forked_child() {
+            return 0;
+        }
         self.inner.head_seq()
     }
 
-    pub fn try_alloc_slab(&self, len: usize) -> Result<Option<c2_mem::WritableSlab>, C2Error> {
-        self.inner.try_alloc_slab(len)
+    pub fn try_alloc_slab(&self, len: usize) -> Result<Option<c2_mem::WritableSlab>, Error> {
+        ensure_owner_process()?;
+        self.inner.try_alloc_slab(len).map_err(Error::Semantic)
     }
 
-    pub fn publish_slab(&self, slab: c2_mem::WritableSlab) -> Result<u64, C2Error> {
-        self.inner.publish_slab(slab)
+    pub fn publish_slab(&self, slab: c2_mem::WritableSlab) -> Result<u64, Error> {
+        ensure_owner_process()?;
+        self.inner.publish_slab(slab).map_err(Error::Semantic)
     }
 
     /// Publish an immutable payload into this registration's topic history.
     pub fn publish(&self, payload: Vec<u8>) -> Result<u64, Error> {
+        ensure_owner_process()?;
         self.inner.publish(payload).map_err(Error::Semantic)
     }
 
     /// Publish a borrowed byte slice directly into SHM or budgeted storage.
     pub fn publish_bytes(&self, payload: &[u8]) -> Result<u64, Error> {
+        ensure_owner_process()?;
         self.inner.publish_bytes(payload).map_err(Error::Semantic)
     }
 
@@ -95,6 +105,7 @@ impl TopicPublisher {
     where
         F: FnOnce(&mut [u8]) -> Result<(), c2_error::C2Error>,
     {
+        ensure_owner_process()?;
         self.inner
             .publish_with(len, write_into)
             .map_err(Error::Semantic)
@@ -128,12 +139,14 @@ impl LocalTopicSubscription {
     /// Block until the next delivery is available or the subscription reaches
     /// its terminal error (`CallCancelled` 718 or `SubscriptionLagged` 720).
     pub fn next_delivery(&self) -> Result<TopicDelivery, Error> {
+        ensure_owner_process()?;
         let runtime = shared_executor()?;
         runtime.block_on(self.next_delivery_async())
     }
 
     /// Async counterpart of [`Self::next_delivery`].
     pub async fn next_delivery_async(&self) -> Result<TopicDelivery, Error> {
+        ensure_owner_process()?;
         self.inner
             .next_delivery_async()
             .await
@@ -142,11 +155,21 @@ impl LocalTopicSubscription {
 
     /// Submit consumer cancellation intent without blocking.
     pub fn cancel(&self) {
+        if is_forked_child() {
+            return;
+        }
         self.inner.cancel();
     }
 
     /// Cancel and observe the terminal receipt.
     pub fn close(&self) -> TopicCloseReceipt {
+        if let Err(error) = ensure_owner_process() {
+            return TopicCloseReceipt {
+                completed: false,
+                terminal: Some(Err(error.into())),
+                complete_items: None,
+            };
+        }
         self.inner.close().into()
     }
 }
@@ -351,11 +374,13 @@ impl CoreTopicSubscription {
     /// terminal error (`CallCancelled` 718, `SubscriptionLagged` 720, deadline
     /// or transport error).
     pub fn next_delivery(&self) -> Result<CoreTopicDelivery, Error> {
+        ensure_owner_process()?;
         self.runtime.block_on(self.next_delivery_async())
     }
 
     /// Async counterpart of [`Self::next_delivery`].
     pub async fn next_delivery_async(&self) -> Result<CoreTopicDelivery, Error> {
+        ensure_owner_process()?;
         self.check_deadline()?;
         let mut transport = self.transport.lock().await;
         let received = match self.scope.deadline() {
@@ -389,6 +414,7 @@ impl CoreTopicSubscription {
 
     #[doc(hidden)]
     pub fn check_deadline(&self) -> Result<(), Error> {
+        ensure_owner_process()?;
         match self.scope.observe_deadline() {
             CallState::ExpiredPreDispatch => {
                 Err(scope_error(crate::CallScopeError::DeadlineExceeded {
@@ -406,6 +432,7 @@ impl CoreTopicSubscription {
 
     /// Submit consumer cancellation intent without blocking.
     pub fn cancel(&self) -> Result<(), Error> {
+        ensure_owner_process()?;
         self.cancellation.cancel();
         self.http_cancellation.cancel();
         Ok(())
@@ -418,12 +445,26 @@ impl CoreTopicSubscription {
 
     /// Cancel and observe the real terminal outcome within `timeout`.
     pub fn close_with_timeout(&self, timeout: Option<Duration>) -> TopicCloseReceipt {
+        if let Err(error) = ensure_owner_process() {
+            return TopicCloseReceipt {
+                completed: false,
+                terminal: Some(Err(error.into())),
+                complete_items: None,
+            };
+        }
         self.runtime
             .block_on(self.close_with_timeout_async(timeout))
     }
 
     #[doc(hidden)]
     pub async fn close_with_timeout_async(&self, timeout: Option<Duration>) -> TopicCloseReceipt {
+        if let Err(error) = ensure_owner_process() {
+            return TopicCloseReceipt {
+                completed: false,
+                terminal: Some(Err(error.into())),
+                complete_items: None,
+            };
+        }
         let started = Instant::now();
         let _ = self.cancel();
         let transport = match timeout {
@@ -485,6 +526,9 @@ impl CoreTopicSubscription {
 
 impl Drop for CoreTopicSubscription {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         self.cancellation.cancel();
         self.http_cancellation.cancel();
     }

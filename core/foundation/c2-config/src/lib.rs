@@ -1,5 +1,8 @@
 //! Shared configuration and transport policy for C-Two.
 
+pub mod process_guard;
+pub use process_guard::{ForkedProcessError, ensure_owner_process, is_forked_child};
+
 mod bridge;
 mod call;
 mod connect_options;

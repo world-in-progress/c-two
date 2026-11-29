@@ -9,6 +9,8 @@ frame parsing and concurrency scheduling move to Rust.
 """
 from __future__ import annotations
 
+from c_two import _native
+
 import json
 import logging
 import threading
@@ -157,6 +159,7 @@ class NativeServerBridge:
         topic_capacity: Mapping[str, int] | None = None,
         initial_topics: Mapping[str, bytes] | None = None,
     ):
+        _native.ensure_owner_process()
         crm_ns, crm_name, crm_ver = self._extract_contract_identity(crm_class)
         if not isinstance(name, str):
             raise TypeError('name must be an explicit route name string')
@@ -292,6 +295,7 @@ class NativeServerBridge:
         return native_registration
 
     def unregister_crm(self, name: str) -> dict[str, Any]:
+        _native.ensure_owner_process()
         with self._slots_lock:
             slot = self._slots.get(name)
             if slot is None:
@@ -310,6 +314,7 @@ class NativeServerBridge:
         self, name: str, *, connect_attempt=None,
     ) -> tuple[object, Scheduler, CRMContract] | None:
         """Return Python dispatch glue under the native connection budget."""
+        _native.ensure_owner_process()
         if connect_attempt is None:
             self._slots_lock.acquire()
         else:
@@ -334,6 +339,7 @@ class NativeServerBridge:
 
     @property
     def names(self) -> list[str]:
+        _native.ensure_owner_process()
         with self._slots_lock:
             return list(self._slots.keys())
 
@@ -348,6 +354,7 @@ class NativeServerBridge:
         that already stopped (explicit shutdown) does not read as
         started even while this bridge object is still alive.
         """
+        _native.ensure_owner_process()
         return bool(self._runtime_session.host_started)
 
     def lifecycle_snapshot(self) -> LifecycleSnapshot | None:
@@ -356,6 +363,7 @@ class NativeServerBridge:
         Reports whether shutdown finished, whether the listener closed
         and whether work drained. ``None`` means no host exists.
         """
+        _native.ensure_owner_process()
         return self._runtime_session.native_lifecycle_snapshot()
 
     def shutdown_outcome(self) -> ShutdownOutcome | None:
@@ -364,12 +372,15 @@ class NativeServerBridge:
         Repeated observation returns the same one outcome; observing never
         initiates or consumes shutdown.
         """
+        _native.ensure_owner_process()
         return self._runtime_session.native_terminal_outcome()
 
     def start(self) -> None:
+        _native.ensure_owner_process()
         self._runtime_session.ensure_host_started()
 
     def shutdown(self, *, timeout: float = 30.0) -> ShutdownOutcome:
+        _native.ensure_owner_process()
         with self._slots_lock:
             observed_slots = dict(self._slots)
         outcome = dict(self._runtime_session.shutdown(
@@ -390,6 +401,7 @@ class NativeServerBridge:
         expected_slots: dict[str, CRMSlot] | None = None,
     ) -> list[CRMSlot]:
         """Consume the native journal once; the caller invokes hooks outside locks."""
+        _native.ensure_owner_process()
         if not outcome['completed']:
             return []
         close_by_route = _close_outcome_by_route(outcome)

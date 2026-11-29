@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use c2_config::ConfigField;
+use c2_config::{ConfigField, ensure_owner_process, is_forked_child};
 use c2_contract::{
     ContractError, ContractRelease, ContractReleaseRef, ExpectedRouteContract,
     MAX_CONTRACT_METHODS, MAX_CONTRACT_TOPICS, MethodAccess, MethodMode, PORTABLE_CONTRACT_SCHEMA,
@@ -1075,10 +1075,16 @@ impl HostInner {
     }
 
     fn shutdown(&self) -> ShutdownOutcome {
+        if is_forked_child() {
+            return ShutdownOutcome::forked_process();
+        }
         self.shutdown_with_timeout(self.shutdown_timeout)
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> ShutdownOutcome {
+        if is_forked_child() {
+            return ShutdownOutcome::forked_process();
+        }
         let deadline = match c2_config::deadline_after(Instant::now(), timeout) {
             Ok(deadline) => deadline,
             Err(error) => return ShutdownOutcome::invalid_timeout(error),
@@ -1148,6 +1154,13 @@ impl HostInner {
     }
 
     fn lifecycle_snapshot(&self) -> crate::lifecycle::HostLifecycleSnapshot {
+        if is_forked_child() {
+            return crate::lifecycle::HostLifecycleSnapshot {
+                finished: false,
+                listener_closed: false,
+                work_drained: None,
+            };
+        }
         self.refresh_shutdown_outcome();
         let server_state = self.server.lifecycle_state();
         let work_drained = self.shutdown_outcome.lock().as_ref().map(|outcome| {
@@ -1233,6 +1246,9 @@ impl HostInner {
 
 impl Drop for HostInner {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         let _ = self.shutdown();
     }
 }
@@ -1285,6 +1301,9 @@ impl Host {
     /// Read the credential published by this host's bound listener.
     /// The snapshot does not prove the listener is still alive.
     pub fn endpoint_credential(&self) -> Option<c2_local::EndpointCredential> {
+        if is_forked_child() {
+            return None;
+        }
         self.inner.server.endpoint_credential()
     }
 
@@ -1320,6 +1339,7 @@ impl Host {
     }
 
     pub fn register(&self, definition: ServiceDefinition) -> Result<Registration, Error> {
+        ensure_owner_process()?;
         self.inner.runtime.ensure_active()?;
         let route_name = definition.expected.route_name.clone();
         let route_spec = route_spec(&definition)?;
@@ -1421,6 +1441,7 @@ impl Host {
         topic_name: &str,
         options: SubscribeOptions,
     ) -> Result<LocalTopicSubscription, Error> {
+        ensure_owner_process()?;
         validate_expected_route_contract(expected)?;
         let route_topics = self
             .inner
@@ -1459,11 +1480,17 @@ impl Host {
     }
 
     pub fn is_running(&self) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.inner.server.is_running()
     }
 
     /// Observe the shared terminal native journal without initiating or consuming shutdown.
     pub fn shutdown_outcome(&self) -> Option<ShutdownOutcome> {
+        if is_forked_child() {
+            return None;
+        }
         self.inner.refresh_shutdown_outcome();
         self.inner.shutdown_outcome.lock().clone()
     }
@@ -1473,6 +1500,7 @@ impl Host {
         &self,
         deadline: Instant,
     ) -> Result<Option<ShutdownOutcome>, LifecycleError> {
+        ensure_owner_process()?;
         let cached = self
             .inner
             .shutdown_outcome
@@ -1517,10 +1545,16 @@ pub struct RegistrationObserver {
 
 impl RegistrationObserver {
     pub fn active_subscribers(&self) -> usize {
+        if is_forked_child() {
+            return 0;
+        }
         self.route_topics.active_subscribers()
     }
 
     pub fn is_closed(&self) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.route_topics.is_closed()
     }
 }
@@ -1546,6 +1580,9 @@ impl Registration {
     }
 
     pub fn is_closed(&self) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.close_outcome.is_some() || self.route_topics.is_closed()
     }
 
@@ -1561,6 +1598,7 @@ impl Registration {
 
     /// Obtain a registration-scoped publisher handle for a declared topic.
     pub fn publisher(&self, topic_name: &str) -> Result<TopicPublisher, Error> {
+        ensure_owner_process()?;
         self.route_topics
             .publisher(topic_name)
             .map(TopicPublisher::from_server)
@@ -1573,6 +1611,7 @@ impl Registration {
         topic_name: &str,
         options: SubscribeOptions,
     ) -> Result<LocalTopicSubscription, Error> {
+        ensure_owner_process()?;
         self.route_topics
             .subscribe_local(topic_name, options)
             .map(LocalTopicSubscription::from_server)
@@ -1581,10 +1620,14 @@ impl Registration {
 
     /// Number of live topic subscribers currently attached to this registration.
     pub fn active_subscribers(&self) -> usize {
+        if is_forked_child() {
+            return 0;
+        }
         self.route_topics.active_subscribers()
     }
 
     pub fn close(&mut self) -> Result<UnregisterOutcome, Error> {
+        ensure_owner_process()?;
         if let Some(outcome) = &self.close_outcome {
             return Ok(outcome.clone());
         }
@@ -1596,6 +1639,9 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         let _ = self.close();
     }
 }
@@ -1620,6 +1666,7 @@ impl Runtime {
         options: HostOptions,
         on_failed_start: impl FnOnce(FailedStartShutdownReceipt),
     ) -> Result<Host, Error> {
+        ensure_owner_process()?;
         let (result, receipt) = match self.begin_host_start(&options)? {
             crate::session::HostAdmission::Shared(host) => return Ok(host),
             crate::session::HostAdmission::Starting(attempt) => attempt.wait(),

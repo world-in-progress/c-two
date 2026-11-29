@@ -48,6 +48,8 @@ use pyo3::prelude::*;
 #[pymodule(name = "_native", gil_used = false)]
 fn c2_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     error_ffi::register_module(m)?;
+    m.add_function(wrap_pyfunction!(core_error_ffi::ensure_owner_process, m)?)?;
+    m.add_function(wrap_pyfunction!(core_error_ffi::is_forked_child, m)?)?;
     core_ffi::register_module(m)?;
     stream_ffi::register_module(m)?;
     connection_ffi::register_module(m)?;

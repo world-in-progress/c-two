@@ -102,6 +102,9 @@ impl Future for WindowReserveFuture<'_> {
 
 impl Drop for WindowReserveFuture<'_> {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         let waker = self
             .window
             .inner
@@ -140,6 +143,9 @@ impl WindowSlice {
 
 impl Drop for WindowSlice {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         if self.bytes == 0 {
             return;
         }

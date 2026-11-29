@@ -285,6 +285,7 @@ pub(crate) fn error_object<'local>(
         }
         Error::Lifecycle(error) => {
             let (kind, semantic, code) = match error {
+                LifecycleError::ForkedProcess(_) => ("forked_process", None, ErrorCode::Unknown),
                 LifecycleError::RuntimeRetired => {
                     ("runtime_retired", None, ErrorCode::ResourceClosed)
                 }

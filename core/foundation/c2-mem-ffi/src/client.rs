@@ -1,5 +1,6 @@
 //! ABI 10: native client calls and topic subscriptions.
 use super::*;
+use c2_config::{ensure_owner_process, is_forked_child};
 use c2_contract::ExpectedRouteContract;
 use c2_core::{
     CallDispatchTarget, CallMetadata, CallOptions, CallOutcome, CallRecordOutcome, CallScope,
@@ -78,6 +79,9 @@ struct Subscription {
 struct SubscriptionNext(Arc<Subscription>);
 impl Drop for SubscriptionNext {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         self.0.next_active.store(false, Ordering::Release);
     }
 }
@@ -149,6 +153,10 @@ fn error_value(error: &Error) -> Value {
             value["peerProtocolVersion"] = json!(peer);
             None
         }
+        Error::Lifecycle(LifecycleError::ForkedProcess(_)) => {
+            value["category"] = json!("forked_process");
+            None
+        }
         Error::Lifecycle(LifecycleError::RuntimeRetired) => {
             value["category"] = json!("runtime_retired");
             None
@@ -172,6 +180,9 @@ fn error_value(error: &Error) -> Value {
     value
 }
 fn call_error_value(call: &Call, error: &Error) -> Value {
+    if matches!(error, Error::Lifecycle(LifecycleError::ForkedProcess(_))) {
+        return error_value(error);
+    }
     let mut value = error_value(error);
     if matches!(error, Error::Lifecycle(_)) {
         let phase = match call.scope.state() {
@@ -229,6 +240,15 @@ fn result(output: Result<Output, Error>) -> *mut C2MemFfiResult {
     }
     Box::into_raw(Box::new(result))
 }
+fn reject_fork(complete: C2MemFfiComplete, user: *mut std::ffi::c_void) -> Option<C2MemFfiStatus> {
+    let error = ensure_owner_process().err()?;
+    let Some(complete) = complete else {
+        return Some(C2MemFfiStatus::NullPointer);
+    };
+    unsafe { complete(user, result(Err(error.into()))) };
+    Some(C2MemFfiStatus::Ok)
+}
+
 fn launch(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
@@ -297,8 +317,11 @@ unsafe fn native_with_call<T>(
     unsafe {
         *error = ptr::null_mut();
     }
-    match catch_unwind(AssertUnwindSafe(action))
-        .unwrap_or_else(|_| Err(invalid("native client boundary panicked")))
+    match catch_unwind(AssertUnwindSafe(|| {
+        ensure_owner_process()?;
+        action()
+    }))
+    .unwrap_or_else(|_| Err(invalid("native client boundary panicked")))
     {
         Ok(value) => Ok(value),
         Err(cause) => {
@@ -454,12 +477,18 @@ fn timeout(value: *const u64) -> Option<Duration> {
 struct EndpointOperation(Arc<Endpoint>);
 impl Drop for EndpointOperation {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         self.0.active.fetch_sub(1, Ordering::AcqRel);
         self.0.changed.notify_waiters();
     }
 }
 impl Endpoint {
     fn deactivate(&self) {
+        if is_forked_child() {
+            return;
+        }
         {
             let _bindings = self.bindings.lock();
             self.closed.store(true, Ordering::Release);
@@ -602,6 +631,9 @@ impl Endpoint {
 }
 impl Call {
     fn cancel(&self) {
+        if is_forked_child() {
+            return;
+        }
         if !self.stream_mode {
             return;
         }
@@ -620,6 +652,9 @@ impl Call {
         self.changed.notify_waiters();
     }
     fn drain_cancelled_stream(&self) {
+        if is_forked_child() {
+            return;
+        }
         let mut state = self.state.lock();
         if let Some(operation) = state.stream_operation.take() {
             let stream = state.stream.as_ref().expect("active stream").clone();
@@ -774,6 +809,10 @@ pub unsafe extern "C" fn c2_mem_ffi_client_domain_stats(
         if domain.is_null() || out.is_null() {
             return Err(C2MemFfiStatus::NullPointer);
         }
+        if let Err(error) = ensure_owner_process() {
+            unsafe { *out = result(Err(error.into())) };
+            return Ok(());
+        }
         let runtime = &unsafe { &*domain }.0.runtime;
         let memory = runtime.memory_stats().client;
         // An activation racing this read must not populate the call
@@ -896,6 +935,9 @@ pub unsafe extern "C" fn c2_mem_ffi_endpoint_context_prepare(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
 ) -> C2MemFfiStatus {
+    if let Some(status) = reject_fork(complete, user) {
+        return status;
+    }
     if endpoint.is_null() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -945,6 +987,10 @@ pub unsafe extern "C" fn c2_mem_ffi_endpoint_context_connection_snapshot(
         unsafe {
             *out = ptr::null_mut();
         }
+        if let Err(error) = ensure_owner_process() {
+            unsafe { *out = result(Err(error.into())) };
+            return Ok(());
+        }
         let route = text(route).map_err(|_| C2MemFfiStatus::InvalidArgument)?;
         let binding = unsafe { &*endpoint }
             .0
@@ -974,6 +1020,9 @@ pub unsafe extern "C" fn c2_mem_ffi_endpoint_context_connection_snapshot(
 pub unsafe extern "C" fn c2_mem_ffi_endpoint_context_deactivate(
     endpoint: *const C2MemFfiEndpointContext,
 ) -> C2MemFfiStatus {
+    if ensure_owner_process().is_err() {
+        return C2MemFfiStatus::InvalidArgument;
+    }
     if endpoint.is_null() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -986,6 +1035,9 @@ pub unsafe extern "C" fn c2_mem_ffi_endpoint_context_close(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
 ) -> C2MemFfiStatus {
+    if let Some(status) = reject_fork(complete, user) {
+        return status;
+    }
     if endpoint.is_null() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -1098,6 +1150,9 @@ pub unsafe extern "C" fn c2_mem_ffi_recover_call(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
 ) -> C2MemFfiStatus {
+    if let Some(status) = reject_fork(complete, user) {
+        return status;
+    }
     if endpoint.is_null() || complete.is_none() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -1151,6 +1206,9 @@ pub unsafe extern "C" fn c2_mem_ffi_query_call(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
 ) -> C2MemFfiStatus {
+    if let Some(status) = reject_fork(complete, user) {
+        return status;
+    }
     if endpoint.is_null() || complete.is_none() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -1214,6 +1272,9 @@ pub unsafe extern "C" fn c2_mem_ffi_call_charge_input(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
 ) -> C2MemFfiStatus {
+    if let Some(status) = reject_fork(complete, user) {
+        return status;
+    }
     if call.is_null() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -1285,6 +1346,9 @@ pub unsafe extern "C" fn c2_mem_ffi_call_dispatch(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
 ) -> C2MemFfiStatus {
+    if let Some(status) = reject_fork(complete, user) {
+        return status;
+    }
     if complete.is_none() || call.is_null() || (data.is_null() && len > 0) {
         return C2MemFfiStatus::NullPointer;
     }
@@ -1404,6 +1468,9 @@ pub unsafe extern "C" fn c2_mem_ffi_call_next(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
 ) -> C2MemFfiStatus {
+    if let Some(status) = reject_fork(complete, user) {
+        return status;
+    }
     if complete.is_none() || call.is_null() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -1417,6 +1484,9 @@ pub unsafe extern "C" fn c2_mem_ffi_call_next(
         struct Active(Arc<Call>);
         impl Drop for Active {
             fn drop(&mut self) {
+                if is_forked_child() {
+                    return;
+                }
                 self.0.next_active.store(false, Ordering::Release);
             }
         }
@@ -1462,6 +1532,9 @@ pub unsafe extern "C" fn c2_mem_ffi_call_next(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn c2_mem_ffi_call_cancel(call: *const C2MemFfiCall) -> C2MemFfiStatus {
+    if ensure_owner_process().is_err() {
+        return C2MemFfiStatus::InvalidArgument;
+    }
     if call.is_null() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -1477,6 +1550,9 @@ pub unsafe extern "C" fn c2_mem_ffi_call_observe(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
 ) -> C2MemFfiStatus {
+    if let Some(status) = reject_fork(complete, user) {
+        return status;
+    }
     if call.is_null() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -1519,6 +1595,9 @@ pub unsafe extern "C" fn c2_mem_ffi_subscription_open(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
 ) -> C2MemFfiStatus {
+    if let Some(status) = reject_fork(complete, user) {
+        return status;
+    }
     if endpoint.is_null() || complete.is_none() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -1576,6 +1655,9 @@ pub unsafe extern "C" fn c2_mem_ffi_subscription_open(
 
 impl Subscription {
     fn drain_cancelled(self: &Arc<Self>) {
+        if is_forked_child() {
+            return;
+        }
         let _ = self.core.cancel();
         if let Some(operation) = self.operation.lock().take() {
             let sub = self.clone();
@@ -1595,6 +1677,9 @@ pub unsafe extern "C" fn c2_mem_ffi_subscription_next(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
 ) -> C2MemFfiStatus {
+    if let Some(status) = reject_fork(complete, user) {
+        return status;
+    }
     if sub.is_null() || complete.is_none() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -1630,6 +1715,9 @@ pub unsafe extern "C" fn c2_mem_ffi_subscription_next(
 pub unsafe extern "C" fn c2_mem_ffi_subscription_cancel(
     sub: *const C2MemFfiSubscription,
 ) -> C2MemFfiStatus {
+    if ensure_owner_process().is_err() {
+        return C2MemFfiStatus::InvalidArgument;
+    }
     if sub.is_null() {
         return C2MemFfiStatus::NullPointer;
     }
@@ -1644,6 +1732,9 @@ pub unsafe extern "C" fn c2_mem_ffi_subscription_close(
     complete: C2MemFfiComplete,
     user: *mut std::ffi::c_void,
 ) -> C2MemFfiStatus {
+    if let Some(status) = reject_fork(complete, user) {
+        return status;
+    }
     if sub.is_null() || complete.is_none() {
         return C2MemFfiStatus::NullPointer;
     }

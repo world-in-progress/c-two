@@ -25,7 +25,7 @@ use c2_core::{
 use crate::admission_ffi::{PyAdmissionHook, project_call_context};
 use crate::config_ffi::{PyConnectAttempt, config_field, config_uint};
 use crate::core_error_ffi::{
-    core_error_to_py, lifecycle_error_to_py, relay_cleanup_error_to_dict,
+    core_error_to_py, ensure_owner_process, lifecycle_error_to_py, relay_cleanup_error_to_dict,
     route_close_outcome_to_dict, semantic_error_to_py,
 };
 use crate::core_ffi::{PyCoreClient, PyCoreService, PyNativeCallOptions};
@@ -485,14 +485,14 @@ native_mod.NativeServerBridge.__init__ = gated_init
             let w1 = std::thread::spawn(move || {
                 Python::attach(|py| {
                     t1.send("host_started").unwrap();
-                    s1.borrow(py).host_started(py)
+                    s1.borrow(py).host_started(py).unwrap()
                 })
             });
             let t2 = entered_tx.clone();
             let w2 = std::thread::spawn(move || {
                 Python::attach(|py| {
                     t2.send("server_credential").unwrap();
-                    s2.borrow(py).server_credential(py).is_none()
+                    s2.borrow(py).server_credential(py).unwrap().is_none()
                 })
             });
             let t3 = entered_tx.clone();
@@ -734,6 +734,7 @@ impl PyNativeRegistration {
         py: Python<'_>,
         topic_name: &str,
     ) -> PyResult<crate::topic_ffi::PyTopicPublisher> {
+        ensure_owner_process()?;
         py.detach(|| self.shared.publisher(topic_name))
             .map(crate::topic_ffi::PyTopicPublisher::new)
             .map_err(core_error_to_py)
@@ -746,6 +747,7 @@ impl PyNativeRegistration {
         start: &str,
         on_lag: &str,
     ) -> PyResult<crate::topic_ffi::PyLocalTopicSubscription> {
+        ensure_owner_process()?;
         let options = crate::topic_ffi::subscribe_options(start, on_lag)?;
         py.detach(|| {
             let registration = self.shared.registration.lock();
@@ -767,6 +769,7 @@ impl PyNativeRegistration {
         method_index: Option<u16>,
         options: &PyNativeCallOptions,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        ensure_owner_process()?;
         let operation = match operation {
             "unary" => AdmissionOperation::Unary,
             "server_stream" => AdmissionOperation::ServerStream,
@@ -901,6 +904,7 @@ pub struct PyRuntimeShutdownWait {
 #[pymethods]
 impl PyRuntimeShutdownWait {
     fn observe<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        ensure_owner_process()?;
         // Error construction can execute Python. The SDK observes outside its
         // binding lock, after begin has either transferred work or kept its owner.
         let receipt = self
@@ -1059,13 +1063,15 @@ impl PyRuntimeSession {
     /// Validate the exact native shutdown budget before serve installs signals
     /// or prints its banner, without starting retirement or waiting.
     fn validate_shutdown_timeout(&self, timeout_seconds: f64) -> PyResult<()> {
+        ensure_owner_process()?;
         checked_shutdown_deadline(timeout_seconds).map(|_| ())
     }
 
-    fn connection_events(&self) -> crate::connection_ffi::PyConnectionEvents {
-        crate::connection_ffi::PyConnectionEvents {
+    fn connection_events(&self) -> PyResult<crate::connection_ffi::PyConnectionEvents> {
+        ensure_owner_process()?;
+        Ok(crate::connection_ffi::PyConnectionEvents {
             inner: self.inner.connection_events(),
-        }
+        })
     }
 
     #[new]
@@ -1075,6 +1081,7 @@ impl PyRuntimeSession {
         startup_timeout: Option<f64>,
         use_process_relay_anchor: bool,
     ) -> PyResult<Self> {
+        ensure_owner_process()?;
         let inner = Runtime::new(RuntimeOptions {
             use_process_relay_anchor,
             ..RuntimeOptions::default()
@@ -1111,6 +1118,7 @@ impl PyRuntimeSession {
         root: Option<String>,
         context: Option<&PyLocalEndpointContext>,
     ) -> PyResult<()> {
+        ensure_owner_process()?;
         if let Some(context) = context {
             if root.is_some() {
                 return Err(PyValueError::new_err(
@@ -1130,6 +1138,7 @@ impl PyRuntimeSession {
 
     /// Core captures and inherits the policy without resolving local scope.
     fn inherit_local_endpoint_selection(&self, previous: &Self) -> PyResult<()> {
+        ensure_owner_process()?;
         self.inner
             .inherit_local_endpoint_selection(&previous.inner)
             .map_err(runtime_configuration_error_to_py)
@@ -1137,6 +1146,7 @@ impl PyRuntimeSession {
 
     /// Pure native observation; deriving names never freezes local I/O policy.
     fn local_endpoint_context(&self) -> PyResult<PyLocalEndpointContext> {
+        ensure_owner_process()?;
         self.inner
             .local_endpoint_context()
             .map(|inner| PyLocalEndpointContext { inner })
@@ -1144,6 +1154,7 @@ impl PyRuntimeSession {
     }
 
     fn local_endpoint(&self, address: &str) -> PyResult<String> {
+        ensure_owner_process()?;
         self.inner
             .local_endpoint(address)
             .map(|endpoint| endpoint.os_name().to_string_lossy().into_owned())
@@ -1162,6 +1173,7 @@ impl PyRuntimeSession {
         address: &str,
         timeout_seconds: f64,
     ) -> PyResult<bool> {
+        ensure_owner_process()?;
         let timeout = crate::control_ffi::timeout_duration(timeout_seconds)?;
         py.detach(|| self.inner.ping_direct_ipc(address, timeout))
             .map_err(runtime_configuration_error_to_py)
@@ -1177,6 +1189,7 @@ impl PyRuntimeSession {
         address: &str,
         timeout_seconds: f64,
     ) -> PyResult<&'static str> {
+        ensure_owner_process()?;
         let timeout = crate::control_ffi::timeout_duration(timeout_seconds)?;
         let outcome = py
             .detach(|| self.inner.shutdown_direct_ipc(address, timeout))
@@ -1185,6 +1198,7 @@ impl PyRuntimeSession {
     }
 
     fn memory_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        ensure_owner_process()?;
         let stats = self.inner.memory_stats();
         let dict = PyDict::new(py);
         dict.set_item("client", role_memory_dict(py, &stats.client)?)?;
@@ -1201,6 +1215,7 @@ impl PyRuntimeSession {
     }
 
     fn call_execution_snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        ensure_owner_process()?;
         let stats = self.inner.call_execution_snapshot();
         let dict = PyDict::new(py);
         dict.set_item("client", call_execution_snapshot_dict(py, &stats.client)?)?;
@@ -1216,6 +1231,7 @@ impl PyRuntimeSession {
     }
 
     fn inherit_retirement(&self, py: Python<'_>, previous: &Self) -> PyResult<()> {
+        ensure_owner_process()?;
         // Capture Core's override intent and its Python identity together.
         // Hold Rust Arcs while locked and release displaced owners afterwards.
         let (handoff, hook) = py
@@ -1239,6 +1255,7 @@ impl PyRuntimeSession {
     }
 
     fn ensure_server<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        ensure_owner_process()?;
         let identity = self
             .inner
             .ensure_server()
@@ -1267,15 +1284,17 @@ impl PyRuntimeSession {
 
     /// Snapshot the existing host's bound listener without creating a host.
     #[getter]
-    fn server_credential(&self, py: Python<'_>) -> Option<PyEndpointCredential> {
-        py.detach(|| {
-            self.host
-                .lock()
-                .host
-                .as_ref()
-                .and_then(Host::endpoint_credential)
-        })
-        .map(PyEndpointCredential::new)
+    fn server_credential(&self, py: Python<'_>) -> PyResult<Option<PyEndpointCredential>> {
+        ensure_owner_process()?;
+        Ok(py
+            .detach(|| {
+                self.host
+                    .lock()
+                    .host
+                    .as_ref()
+                    .and_then(Host::endpoint_credential)
+            })
+            .map(PyEndpointCredential::new))
     }
 
     #[getter]
@@ -1302,6 +1321,7 @@ impl PyRuntimeSession {
         outcome_max_retained_bytes: &Bound<'_, PyAny>,
         admission_hook: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        ensure_owner_process()?;
         let patch = ServerConfigPatch {
             server_id: config_field(server_id, unset, |value| value.extract())?,
             startup_timeout: config_field(startup_timeout, unset, |value| {
@@ -1377,6 +1397,7 @@ impl PyRuntimeSession {
         file_spill_budget_bytes: &Bound<'_, PyAny>,
         max_outstanding_calls: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        ensure_owner_process()?;
         let domain_limits = domain_limits_patch(
             unset,
             memory_budget_bytes,
@@ -1395,6 +1416,7 @@ impl PyRuntimeSession {
         py: Python<'_>,
         relay_anchor_address: Option<String>,
     ) -> PyResult<()> {
+        ensure_owner_process()?;
         py.detach(|| {
             let host = self.host.lock();
             if host.host.is_some() {
@@ -1425,6 +1447,7 @@ impl PyRuntimeSession {
     }
 
     fn ensure_server_bridge<'py>(slf: PyRef<'py, Self>) -> PyResult<Py<PyAny>> {
+        ensure_owner_process()?;
         let py = slf.py();
         {
             let guard = slf.server_bridge.lock();
@@ -1451,6 +1474,7 @@ impl PyRuntimeSession {
     }
 
     fn ensure_host_started(&self, py: Python<'_>) -> PyResult<()> {
+        ensure_owner_process()?;
         py.detach(|| self.ensure_host().map(|_| ()))
             .map_err(ensure_host_error_to_py)
     }
@@ -1462,14 +1486,15 @@ impl PyRuntimeSession {
     /// shutdown or a failed start attempt) does not read as
     /// started.
     #[getter]
-    fn host_started(&self, py: Python<'_>) -> bool {
-        py.detach(|| {
+    fn host_started(&self, py: Python<'_>) -> PyResult<bool> {
+        ensure_owner_process()?;
+        Ok(py.detach(|| {
             self.host
                 .lock()
                 .host
                 .as_ref()
                 .is_some_and(c2_core::Host::is_running)
-        })
+        }))
     }
 
     /// Thin read-only lifecycle observation for the bridge.
@@ -1481,6 +1506,7 @@ impl PyRuntimeSession {
         &self,
         py: Python<'py>,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        ensure_owner_process()?;
         let snapshot = py.detach(|| {
             let host = self.host.lock().host.clone();
             host.map(|host| host.lifecycle_snapshot())
@@ -1496,6 +1522,7 @@ impl PyRuntimeSession {
         &self,
         py: Python<'py>,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        ensure_owner_process()?;
         let outcome = py.detach(|| {
             let (host, receipt) = {
                 let record = self.host.lock();
@@ -1538,6 +1565,7 @@ impl PyRuntimeSession {
         topic_capacity: &Bound<'py, PyDict>,
         initial_topics: &Bound<'py, PyDict>,
     ) -> PyResult<Py<PyAny>> {
+        ensure_owner_process()?;
         if py.detach(|| self.registrations.lock().contains_key(name)) {
             return Err(PyValueError::new_err(format!(
                 "Name already registered: {name:?}",
@@ -1595,6 +1623,7 @@ impl PyRuntimeSession {
     }
 
     fn unregister_route<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyDict>> {
+        ensure_owner_process()?;
         let registration = py
             .detach(|| self.registrations.lock().remove(name))
             .ok_or_else(|| PyValueError::new_err(format!("Name not registered: {name:?}")))?;
@@ -1610,6 +1639,7 @@ impl PyRuntimeSession {
         py: Python<'_>,
         connect_attempt: Option<&PyConnectAttempt>,
     ) -> PyResult<()> {
+        ensure_owner_process()?;
         py.detach(|| match connect_attempt {
             Some(attempt) => self.inner.ensure_active_with_attempt(&attempt.inner),
             None => self.inner.ensure_active().map_err(c2_core::Error::from),
@@ -1620,8 +1650,9 @@ impl PyRuntimeSession {
     /// Read the existing irreversible Core fence without constructing a Python
     /// exception under an SDK binding lock. Refusal is projected after unlock.
     #[getter]
-    fn retired(&self, py: Python<'_>) -> bool {
-        py.detach(|| self.inner.ensure_active().is_err())
+    fn retired(&self, py: Python<'_>) -> PyResult<bool> {
+        ensure_owner_process()?;
+        Ok(py.detach(|| self.inner.ensure_active().is_err()))
     }
 
     #[pyo3(signature = (timeout_seconds=5.0))]
@@ -1630,6 +1661,7 @@ impl PyRuntimeSession {
         py: Python<'_>,
         timeout_seconds: f64,
     ) -> PyResult<PyRuntimeShutdownWait> {
+        ensure_owner_process()?;
         let (_, deadline) = checked_shutdown_deadline(timeout_seconds)?;
         let receipt = {
             let borrowed = slf.borrow(py);
@@ -1658,6 +1690,7 @@ impl PyRuntimeSession {
 
     #[pyo3(signature = (timeout_seconds=5.0))]
     fn shutdown<'py>(&self, py: Python<'py>, timeout_seconds: f64) -> PyResult<Bound<'py, PyDict>> {
+        ensure_owner_process()?;
         // Validate before taking the Host or changing any session state.
         let (timeout, deadline) = checked_shutdown_deadline(timeout_seconds)?;
         let receipt = py
@@ -1728,6 +1761,7 @@ impl PyRuntimeSession {
     }
 
     fn clear_server_identity(&self, py: Python<'_>) -> PyResult<()> {
+        ensure_owner_process()?;
         let result = py.detach(|| {
             let record = self.host.lock();
             let active = record
@@ -1767,6 +1801,7 @@ impl PyRuntimeSession {
         timeout_seconds: Option<f64>,
         connect_attempt: Option<&PyConnectAttempt>,
     ) -> PyResult<PyCoreClient> {
+        ensure_owner_process()?;
         let expected = expected_route_contract(
             route_name,
             crm_ns,
@@ -1801,6 +1836,7 @@ impl PyRuntimeSession {
         timeout_seconds: Option<f64>,
         connect_attempt: Option<&PyConnectAttempt>,
     ) -> PyResult<PyCoreClient> {
+        ensure_owner_process()?;
         let expected = expected_route_contract(
             route_name,
             crm_ns,
@@ -1834,6 +1870,7 @@ impl PyRuntimeSession {
         timeout_seconds: Option<f64>,
         connect_attempt: Option<&PyConnectAttempt>,
     ) -> PyResult<PyCoreClient> {
+        ensure_owner_process()?;
         let expected = expected_route_contract(
             route_name,
             crm_ns,
@@ -1852,6 +1889,7 @@ impl PyRuntimeSession {
     }
 
     fn path_counters<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        ensure_owner_process()?;
         let counters = self.inner.path_counters();
         let dict = PyDict::new(py);
         dict.set_item("direct_ipc", counters.direct_ipc())?;

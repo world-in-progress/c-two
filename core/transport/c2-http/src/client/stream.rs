@@ -27,6 +27,9 @@ impl HttpStreamCancellation {
     }
 
     pub fn cancel(&self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         if !self.0.requested.swap(true, Ordering::AcqRel) {
             self.0.changed.notify_waiters();
         }
@@ -191,6 +194,9 @@ impl HttpResponseStream {
     }
 
     pub fn cancel(&self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         self.cancellation.cancel();
     }
 

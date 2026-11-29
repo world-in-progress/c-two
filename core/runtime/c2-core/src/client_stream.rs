@@ -1,6 +1,7 @@
 //! Synchronous facade over one original server-stream call record.
 
 use crate::client::ClientTarget;
+use c2_config::{ensure_owner_process, is_forked_child};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,9 @@ pub(crate) enum StreamTransport {
 
 impl StreamTransport {
     pub(crate) fn cancel(&self) {
+        if is_forked_child() {
+            return;
+        }
         match self {
             Self::Ipc(stream) => {
                 let _ = stream.cancel();
@@ -145,6 +149,7 @@ impl CoreResponseStream {
     /// deadline. Expiry does not submit CANCEL; the handle remains usable for
     /// terminal observation and its Drop submits cancellation separately.
     pub fn next_item(&self) -> Result<Option<HeldResponse>, Error> {
+        ensure_owner_process()?;
         self.runtime.block_on(self.next_item_async())
     }
 
@@ -174,6 +179,7 @@ impl CoreResponseStream {
     /// SDK typed delivery checks the same deadline after synchronous decoding.
     #[doc(hidden)]
     pub fn check_deadline(&self) -> Result<(), Error> {
+        ensure_owner_process()?;
         match self.scope.observe_deadline() {
             CallState::ExpiredPreDispatch => {
                 return Err(scope_error(crate::CallScopeError::DeadlineExceeded {
@@ -191,6 +197,8 @@ impl CoreResponseStream {
 
     /// Submit cancellation intent without waiting for cleanup.
     pub fn cancel(&self) -> Result<(), Error> {
+        ensure_owner_process()?;
+        ensure_owner_process()?;
         self.cancellation.cancel();
         self.http_cancellation.cancel();
         Ok(())
@@ -203,6 +211,13 @@ impl CoreResponseStream {
     /// `None` waits indefinitely. Zero submits cancellation then observes the
     /// current state once. A timed-out receipt can be observed again later.
     pub fn close_with_timeout(&self, timeout: Option<Duration>) -> CoreStreamCloseReceipt {
+        if let Err(error) = ensure_owner_process() {
+            return CoreStreamCloseReceipt {
+                completed: false,
+                terminal: Some(Err(error.into())),
+                complete_items: None,
+            };
+        }
         self.runtime
             .block_on(self.close_with_timeout_async(timeout))
     }
@@ -212,6 +227,13 @@ impl CoreResponseStream {
         &self,
         timeout: Option<Duration>,
     ) -> CoreStreamCloseReceipt {
+        if let Err(error) = ensure_owner_process() {
+            return CoreStreamCloseReceipt {
+                completed: false,
+                terminal: Some(Err(error.into())),
+                complete_items: None,
+            };
+        }
         let started = Instant::now();
         let _ = self.cancel();
         let stream = match timeout {
@@ -305,6 +327,9 @@ fn publish_received(
 
 impl Drop for CoreResponseStream {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         self.cancellation.cancel();
         self.http_cancellation.cancel();
     }

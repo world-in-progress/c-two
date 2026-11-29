@@ -72,7 +72,7 @@ Every instance has the annotated fields below. Optional fields default to `None`
 | `raw_os_error` | `int` or `None`; original errno/Win32 code, absent for refusals without a native code and for non-I/O failures |
 | `endpoint_unverified_reason` | `unsafe-directory`, `symlink`, `unexpected-object`, `foreign-owner`, `missing-ownership`, `invalid-ownership`, `invalid-record`, `record-mismatch`, `coordinator-missing`, `coordinator-replaced`, `initialization-incomplete`, `unsupported-namespace-format` or `None`; only unverifiable bind failures, shared with inspection reason strings |
 | `local_protocol_version`, `peer_protocol_version` | `int` or `None`; the two RPC handshake versions, nonzero only for `category='protocol_version_mismatch'` (for example local 16, peer 15), `None` on every other error |
-| `lifecycle_kind` | `invalid_server_id`, `config_frozen`, `duplicate_route`, `missing_route`, `missing_relay_address`, `register_failure`, `held_response_release`, `response_copy`, `configuration`, `server`, `startup_timeout`, `runtime_retired`, `shutdown_wait_timeout`, `relay` or `None` |
+| `lifecycle_kind` | `invalid_server_id`, `config_frozen`, `duplicate_route`, `missing_route`, `missing_relay_address`, `register_failure`, `held_response_release`, `response_copy`, `configuration`, `server`, `startup_timeout`, `runtime_retired`, `shutdown_wait_timeout`, `forked_process`, `relay` or `None` |
 | `startup_stage` | `readiness`, `responsiveness` or `None` |
 | `timeout_seconds` | `float` or `None`, configured startup or shutdown budget in seconds |
 | `route_name` | `str` or `None`, affected route |

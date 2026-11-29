@@ -15,6 +15,7 @@ use crate::RegisterFailureOutcome;
 /// Failures in process runtime setup, route lifecycle, and relay projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleError {
+    ForkedProcess(c2_config::ForkedProcessError),
     RuntimeRetired,
     ShutdownWaitTimeout { stage: &'static str },
     InvalidServerId(String),
@@ -34,6 +35,7 @@ pub enum LifecycleError {
 impl fmt::Display for LifecycleError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ForkedProcess(error) => error.fmt(formatter),
             Self::RuntimeRetired => formatter.write_str("runtime is retired"),
             Self::ShutdownWaitTimeout { stage } => {
                 write!(formatter, "shutdown wait deadline exceeded at {stage}")
@@ -68,10 +70,23 @@ impl fmt::Display for LifecycleError {
 impl StdError for LifecycleError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
+            Self::ForkedProcess(error) => Some(error),
             Self::Server(failure) => Some(failure),
             Self::StartupTimeout(timeout) => Some(timeout),
             _ => None,
         }
+    }
+}
+
+impl From<c2_config::ForkedProcessError> for LifecycleError {
+    fn from(error: c2_config::ForkedProcessError) -> Self {
+        Self::ForkedProcess(error)
+    }
+}
+
+impl From<c2_config::ForkedProcessError> for Error {
+    fn from(error: c2_config::ForkedProcessError) -> Self {
+        Self::Lifecycle(error.into())
     }
 }
 
@@ -343,6 +358,7 @@ impl From<LifecycleError> for Error {
 /// Normalize an IPC error without flattening its transport source.
 pub fn normalize_ipc_error(error: IpcError, phase: TransportPhase) -> Error {
     match error {
+        IpcError::ForkedProcess(error) => error.into(),
         IpcError::ResponseFailure(source) => {
             // Materialization failed after delivery. Neither admission nor
             // lookup classifications may make this failure replayable.
@@ -489,6 +505,7 @@ fn semantic_route_error<const N: usize>(
 /// Normalize an HTTP error without flattening its transport source.
 pub fn normalize_http_error(error: HttpError, phase: TransportPhase) -> Error {
     match error {
+        HttpError::ForkedProcess(error) => error.into(),
         HttpError::LocalCallRejected(error) => Error::Semantic(error),
         HttpError::CrmError(bytes) => normalize_ipc_semantic_bytes(bytes.as_ref()),
         HttpError::ResponseError(status, bytes) => {

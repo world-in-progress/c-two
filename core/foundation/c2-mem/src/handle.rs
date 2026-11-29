@@ -126,6 +126,9 @@ impl OwnedAllocation {
 
 impl Drop for OwnedAllocation {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         match &self.backing {
             OwnedBacking::Buddy {
                 segment,

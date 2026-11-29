@@ -651,6 +651,9 @@ impl<R> TaskCompletion<R> {
 
 impl<R> Drop for TaskCompletion<R> {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         if !self.finished {
             self.shared.finish(Err(execution_error(
                 &self.shared.scope,
@@ -722,6 +725,9 @@ impl<R> ExecutingCall<R> {
 
 impl<R> Drop for ExecutingCall<R> {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         let (was_caller, result) = {
             let mut state = self.shared.state.lock();
             let was_caller = state.caller;
@@ -743,6 +749,7 @@ impl<R> Drop for ExecutingCall<R> {
 }
 
 pub(crate) fn shared_executor() -> Result<Handle, Error> {
+    c2_config::ensure_owner_process()?;
     static EXECUTOR: OnceLock<Result<Runtime, String>> = OnceLock::new();
     let runtime = EXECUTOR.get_or_init(|| {
         catch_unwind(AssertUnwindSafe(|| {

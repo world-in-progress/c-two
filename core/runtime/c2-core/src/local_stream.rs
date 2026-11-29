@@ -1,6 +1,7 @@
 //! Same-process object streams. One async driver owns the original route call
 //! slot; only individual resource callbacks occupy blocking workers.
 
+use c2_config::{ensure_owner_process, is_forked_child};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
@@ -87,6 +88,7 @@ impl<T: Send + 'static> CoreLocalResponseStream<T> {
     /// Wait for one owned object. Placing an item in this one-slot receiver
     /// grants the next step; the caller may lag by one further produced item.
     pub fn next_item(&self) -> Result<Option<T>, Error> {
+        ensure_owner_process()?;
         self.runtime.block_on(async {
             let mut receiver = self.items.lock().await;
             loop {
@@ -106,6 +108,9 @@ impl<T: Send + 'static> CoreLocalResponseStream<T> {
 
     /// Submit cancellation intent without waiting for the current step.
     pub fn cancel(&self) {
+        if is_forked_child() {
+            return;
+        }
         self.cancellation.cancel_consumer();
     }
 
@@ -116,6 +121,13 @@ impl<T: Send + 'static> CoreLocalResponseStream<T> {
     /// `None` observes indefinitely. Zero observes once after cancellation.
     /// A timed-out receipt does not stop resource cleanup.
     pub fn close_with_timeout(&self, timeout: Option<Duration>) -> CoreLocalStreamCloseReceipt {
+        if let Err(error) = ensure_owner_process() {
+            return CoreLocalStreamCloseReceipt {
+                completed: false,
+                terminal: Some(Err(error.into())),
+                complete_items: None,
+            };
+        }
         self.cancel();
         let current = match timeout {
             Some(Duration::ZERO) => self.terminal.borrow().clone(),
@@ -146,6 +158,9 @@ impl<T: Send + 'static> CoreLocalResponseStream<T> {
 
 impl<T: Send + 'static> Drop for CoreLocalResponseStream<T> {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         self.cancellation.cancel_consumer();
     }
 }

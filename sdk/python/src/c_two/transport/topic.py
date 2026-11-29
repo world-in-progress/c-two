@@ -9,6 +9,8 @@ Subscriptions span at most one registration and follow ADR 0004 on a later
 """
 from __future__ import annotations
 
+from c_two import _native
+
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Generic, TypedDict, TypeVar
@@ -94,6 +96,7 @@ class Publisher(Generic[T]):
 
     def publish(self, value: T) -> int:
         """Publish one value; returns its monotonic registration-scoped seq."""
+        _native.ensure_owner_process()
         payload = self._encode(value)
         try:
             return _native_call(self._native.publish, payload)
@@ -173,6 +176,7 @@ class Subscription(Generic[T]):
         return self
 
     def __next__(self) -> Delivery[T] | Delivery[HeldResult[T]]:
+        _native.ensure_owner_process()
         try:
             outcome = _native_call(self._native.next_delivery)
         except error.CCBaseError as exc:
@@ -263,10 +267,12 @@ class Subscription(Generic[T]):
 
     def cancel(self) -> None:
         """Submit consumer cancellation without blocking."""
+        _native.ensure_owner_process()
         _native_call(self._native.cancel)
 
     def close(self, timeout: float | None = 30.0) -> TopicCloseReceipt:
         """Cancel and observe the real terminal outcome within *timeout*."""
+        _native.ensure_owner_process()
         if self._local:
             receipt = dict(_native_call(self._native.close))
         else:
@@ -287,6 +293,8 @@ class Subscription(Generic[T]):
         self.close()
 
     def __del__(self, _native_cancel=lambda native: native.cancel()) -> None:
+        if _native.is_forked_child():
+            return
         native = getattr(self, '_native', None)
         if native is not None:
             try:

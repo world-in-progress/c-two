@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
-use c2_config::ConnectDeadline;
+use c2_config::{ConnectDeadline, ensure_owner_process, is_forked_child};
 use c2_contract::ExpectedRouteContract;
 use c2_http::client::{
     HttpError, RelayAwareClientConfig, RelayAwareHttpClient, RelayControlClient,
@@ -57,6 +57,7 @@ fn connect_state_lock<'a, T>(
     deadline: ConnectDeadline,
     stage: &'static str,
 ) -> Result<parking_lot::MutexGuard<'a, T>, crate::Error> {
+    ensure_owner_process()?;
     crate::connect_deadline::lock(mutex, deadline, stage)
 }
 
@@ -64,6 +65,7 @@ fn connect_error_to_ipc(error: crate::Error) -> c2_ipc::IpcError {
     match error {
         crate::Error::Semantic(error) => c2_ipc::IpcError::LocalCallRejected(error),
         crate::Error::Lifecycle(LifecycleError::RuntimeRetired) => c2_ipc::IpcError::PoolRetired,
+        crate::Error::Lifecycle(LifecycleError::ForkedProcess(error)) => error.into(),
         other => c2_ipc::IpcError::Config(other.to_string()),
     }
 }
@@ -73,6 +75,7 @@ fn shutdown_lock<'a, T>(
     deadline: Instant,
     stage: &'static str,
 ) -> Result<parking_lot::MutexGuard<'a, T>, LifecycleError> {
+    ensure_owner_process()?;
     mutex
         .try_lock_until(deadline)
         .ok_or(LifecycleError::ShutdownWaitTimeout { stage })
@@ -238,6 +241,10 @@ fn route_close_from_server_outcome(outcome: ServerRouteCloseOutcome) -> RouteClo
     }
 }
 
+/// Process-local configuration and runtime ownership.
+///
+/// Construct after a Unix fork if the process has yet to initialize C-Two.
+/// Once initialized, a forked child must exec before running C-Two again.
 #[derive(Clone)]
 pub struct Runtime {
     state: Arc<Mutex<RuntimeState>>,
@@ -317,6 +324,9 @@ impl ShutdownTransaction {
     }
 
     fn observe_until(&self, deadline: Instant) -> Option<ShutdownOutcome> {
+        if is_forked_child() {
+            return None;
+        }
         let mut outcome = self.outcome.try_lock_until(deadline)?;
         while outcome.outcome.is_none() {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -370,10 +380,16 @@ impl fmt::Debug for RuntimeShutdownReceipt {
 
 impl RuntimeShutdownReceipt {
     pub fn observe_until(&self, deadline: Instant) -> (ShutdownOutcome, bool) {
+        if is_forked_child() {
+            return (ShutdownOutcome::forked_process(), false);
+        }
         self.transaction.observation(deadline)
     }
 
     pub fn terminal_outcome(&self) -> Option<ShutdownOutcome> {
+        if is_forked_child() {
+            return None;
+        }
         self.transaction.outcome.lock().outcome.clone()
     }
 }
@@ -396,6 +412,9 @@ impl fmt::Debug for FailedStartShutdownReceipt {
 impl FailedStartShutdownReceipt {
     /// Wait within this caller's budget. Completion is separate from cleanup success.
     pub fn observe_with_timeout(&self, timeout: Duration) -> (ShutdownOutcome, bool) {
+        if is_forked_child() {
+            return (ShutdownOutcome::forked_process(), false);
+        }
         match c2_config::deadline_after(Instant::now(), timeout) {
             Ok(deadline) => self.transaction.observation(deadline),
             Err(error) => (ShutdownOutcome::invalid_timeout(error), false),
@@ -404,6 +423,9 @@ impl FailedStartShutdownReceipt {
 
     /// Return the original terminal outcome, including cleanup errors.
     pub fn terminal_outcome(&self) -> Option<ShutdownOutcome> {
+        if is_forked_child() {
+            return None;
+        }
         self.transaction.outcome.lock().outcome.clone()
     }
 
@@ -510,6 +532,9 @@ impl RuntimeState {
 
 impl Drop for RuntimeState {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         // Observers retain accounting metadata alone. Closing on last session
         // owner drop does not refund surviving real input/preparation owners.
         // The last session owner permanently retires both role domains.
@@ -524,6 +549,7 @@ impl Runtime {
     }
 
     pub fn ensure_active(&self) -> Result<(), LifecycleError> {
+        ensure_owner_process()?;
         self.state.lock().ensure_active()
     }
 
@@ -538,6 +564,7 @@ impl Runtime {
         &self,
         deadline: ConnectDeadline,
     ) -> Result<(), crate::Error> {
+        ensure_owner_process()?;
         connect_state_lock(&self.state, deadline, "runtime_admission_wait")?.ensure_active()?;
         Ok(())
     }
@@ -546,6 +573,7 @@ impl Runtime {
         &self,
         deadline: Instant,
     ) -> Result<Option<RuntimeShutdownReceipt>, LifecycleError> {
+        ensure_owner_process()?;
         Ok(
             shutdown_lock(&self.state, deadline, "core_retirement_wait")?
                 .retirement
@@ -562,6 +590,7 @@ impl Runtime {
         target: RuntimeShutdownTarget<'_>,
         deadline: Instant,
     ) -> Result<RuntimeShutdownReceipt, LifecycleError> {
+        ensure_owner_process()?;
         let owned = match &target {
             RuntimeShutdownTarget::Host(host) => host.belongs_to(self),
             RuntimeShutdownTarget::FailedStart(receipt) => {
@@ -728,6 +757,7 @@ impl Runtime {
     pub fn capture_retirement_handoff(
         &self,
     ) -> Result<crate::memory::RetirementHandoff, LifecycleError> {
+        ensure_owner_process()?;
         let state = self.state.lock();
         if !state
             .retirement
@@ -773,6 +803,7 @@ impl Runtime {
         &self,
         handoff: &crate::memory::RetirementHandoff,
     ) -> Result<(), LifecycleError> {
+        ensure_owner_process()?;
         let mut state = self.state.lock();
         state.ensure_active()?;
         if state.client_domain.frozen() || state.server_role.frozen() {
@@ -796,6 +827,9 @@ impl Runtime {
     /// Subscribe to future outgoing and accepted IPC connections without starting a host or
     /// resolving configuration. The receiver retains metadata alone.
     pub fn connection_events(&self) -> c2_local::ConnectionEvents {
+        if is_forked_child() {
+            return c2_local::ConnectionEventSource::new().subscribe();
+        }
         self.connection_event_source().subscribe()
     }
 
@@ -804,6 +838,7 @@ impl Runtime {
     }
 
     pub fn new(options: RuntimeOptions) -> Result<Self, LifecycleError> {
+        ensure_owner_process()?;
         let mut client_domain = crate::roles::RoleDomain::new(options.client_limits);
         if options.client_limits != c2_config::DomainLimitsOverrides::default() {
             client_domain.update(c2_config::DomainLimitsPatch::default())?;
@@ -854,6 +889,7 @@ impl Runtime {
         &self,
         patch: crate::roles::ClientConfigPatch,
     ) -> Result<(), LifecycleError> {
+        ensure_owner_process()?;
         let mut state = self.state.lock();
         state.ensure_active()?;
         state.client_domain.update(patch.domain_limits)
@@ -879,6 +915,7 @@ impl Runtime {
         patch: c2_config::ServerConfigPatch,
         hook: c2_config::ConfigField<Arc<dyn crate::AdmissionHook>>,
     ) -> Result<(), LifecycleError> {
+        ensure_owner_process()?;
         let mut state = self.state.lock();
         state.ensure_no_pending_teardown()?;
         state.server_role.check_admission_hook(&hook)?;
@@ -901,11 +938,17 @@ impl Runtime {
     /// Whether the client role domain has frozen (first remote business
     /// connection or call).
     pub fn client_config_frozen(&self) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.state.lock().client_domain.frozen()
     }
 
     /// Whether the server role domain has frozen (first Host start).
     pub fn server_config_frozen(&self) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.state.lock().server_role.frozen()
     }
 
@@ -919,6 +962,9 @@ impl Runtime {
     /// Observe the frozen client domain without creating one or retaining
     /// producer authority. A retired session may still have live owners.
     pub fn client_domain_observer(&self) -> Option<c2_mem::DomainObserver> {
+        if is_forked_child() {
+            return None;
+        }
         self.state
             .lock()
             .client_domain
@@ -930,10 +976,14 @@ impl Runtime {
     /// here so `memory_stats().holds` stays observable.
     #[doc(hidden)]
     pub fn holds_tracker(&self) -> Arc<crate::memory::LocalCopyTracker> {
+        if is_forked_child() {
+            return Arc::new(crate::memory::LocalCopyTracker::default());
+        }
         self.state.lock().holds.clone()
     }
 
     pub(crate) fn call_execution_context(&self) -> Result<CallExecutionContext, LifecycleError> {
+        ensure_owner_process()?;
         let mut state = self.state.lock();
         if let Some(budget) = state.client_domain.budget() {
             return Ok(CallExecutionContext::new(budget.clone()));
@@ -966,6 +1016,7 @@ impl Runtime {
         options: c2_config::LocalEndpointOptions,
         sources: Option<c2_config::ConfigSources>,
     ) -> Result<(), LifecycleError> {
+        ensure_owner_process()?;
         // Resolver file reads and platform scope lookup run outside Runtime metadata.
         let context = resolve_local_endpoint(options.clone(), sources.clone())?;
         let mut state = self.state.lock();
@@ -989,6 +1040,7 @@ impl Runtime {
         &self,
         context: c2_config::LocalEndpointContext,
     ) -> Result<(), LifecycleError> {
+        ensure_owner_process()?;
         let mut state = self.state.lock();
         if let Some(frozen) = &state.frozen_local_endpoint {
             return if frozen == &context {
@@ -1006,6 +1058,7 @@ impl Runtime {
     /// Unused policies remain lazy; a used domain survives environment changes.
     /// The replacement remains configurable until its own first local I/O.
     pub fn inherit_local_endpoint_selection(&self, previous: &Self) -> Result<(), LifecycleError> {
+        ensure_owner_process()?;
         if Arc::ptr_eq(&self.state, &previous.state) {
             return Ok(());
         }
@@ -1051,6 +1104,9 @@ impl Runtime {
     }
 
     pub fn local_endpoint_frozen(&self) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.state.lock().frozen_local_endpoint.is_some()
     }
 
@@ -1064,6 +1120,7 @@ impl Runtime {
         &self,
         freeze: bool,
     ) -> Result<c2_config::LocalEndpointContext, LifecycleError> {
+        ensure_owner_process()?;
         self.resolve_local_endpoint_context_guarded(freeze, None)
             .map(|context| {
                 context.expect("unconditional context resolution cannot reject a domain")
@@ -1091,6 +1148,7 @@ impl Runtime {
         captured: Option<&c2_config::LocalEndpointContext>,
         deadline: ConnectDeadline,
     ) -> Result<Option<c2_config::LocalEndpointContext>, crate::Error> {
+        ensure_owner_process()?;
         self.resolve_local_endpoint_for_acquire(freeze, captured, deadline, None)
     }
 
@@ -1155,6 +1213,7 @@ impl Runtime {
     }
 
     pub fn ensure_server(&self) -> Result<RuntimeIdentity, LifecycleError> {
+        ensure_owner_process()?;
         let mut state = self.state.lock();
         state.ensure_active()?;
         if let Some(identity) = &state.identity {
@@ -1179,6 +1238,9 @@ impl Runtime {
     }
 
     pub fn server_id(&self) -> Option<String> {
+        if is_forked_child() {
+            return None;
+        }
         self.state
             .lock()
             .identity
@@ -1187,6 +1249,9 @@ impl Runtime {
     }
 
     pub fn server_address(&self) -> Option<String> {
+        if is_forked_child() {
+            return None;
+        }
         self.state
             .lock()
             .identity
@@ -1196,6 +1261,9 @@ impl Runtime {
 
     /// The frozen server-role configuration, once a Host has started.
     pub fn server_config(&self) -> Option<c2_config::ResolvedServerConfig> {
+        if is_forked_child() {
+            return None;
+        }
         let state = self.state.lock();
         state
             .server_role
@@ -1211,16 +1279,25 @@ impl Runtime {
     /// Accepted server-role code overrides without resolving defaults or the
     /// environment.
     pub fn server_overrides(&self) -> c2_config::ServerConfigOverrides {
+        if is_forked_child() {
+            return Default::default();
+        }
         self.state.lock().server_role.overrides().clone()
     }
 
     /// Accepted client-domain code overrides without resolving defaults or
     /// the environment.
     pub fn client_overrides(&self) -> c2_config::DomainLimitsOverrides {
+        if is_forked_child() {
+            return Default::default();
+        }
         self.state.lock().client_domain.overrides().clone()
     }
 
     pub fn path_counters(&self) -> PathCounters {
+        if is_forked_child() {
+            return Default::default();
+        }
         self.state.lock().path_counters
     }
 
@@ -1248,6 +1325,9 @@ impl Runtime {
 
     /// Read-only observer of the frozen server role domain.
     pub fn server_domain_observer(&self) -> Option<c2_mem::DomainObserver> {
+        if is_forked_child() {
+            return None;
+        }
         self.state
             .lock()
             .server_role
@@ -1265,6 +1345,7 @@ impl Runtime {
         &self,
         options: &crate::HostOptions,
     ) -> Result<HostAdmission, LifecycleError> {
+        ensure_owner_process()?;
         let mut state = self.state.lock();
         state.ensure_no_pending_teardown()?;
         let mut running_host = None;
@@ -1422,6 +1503,12 @@ impl Runtime {
     }
 
     pub(crate) fn role_stats_snapshot(&self) -> crate::memory::RoleStatsBundle {
+        if is_forked_child() {
+            return crate::memory::RoleStatsBundle {
+                memory: Default::default(),
+                call_execution: Default::default(),
+            };
+        }
         let state = self.state.lock();
         let client = state.client_domain.stats();
         let server = state.server_role.stats();
@@ -1471,6 +1558,7 @@ impl Runtime {
         &self,
         deadline: ConnectDeadline,
     ) -> Result<Arc<c2_ipc::ClientPool>, c2_ipc::IpcError> {
+        ensure_owner_process()?;
         let (budget, activation_catalog) = {
             let mut state = connect_state_lock(&self.state, deadline, "runtime_config_wait")
                 .map_err(connect_error_to_ipc)?;
@@ -1558,6 +1646,7 @@ impl Runtime {
     /// once frozen; before the first Host start it resolves the accepted
     /// overrides truthfully.
     pub fn server_ipc_config(&self) -> Result<c2_config::ServerIpcConfig, LifecycleError> {
+        ensure_owner_process()?;
         let state = self.state.lock();
         if let Some(frozen) = state.server_role.resolved() {
             return Ok(frozen.ipc);
@@ -1610,6 +1699,7 @@ impl Runtime {
     }
 
     pub fn clear_server_identity(&self) -> Result<(), LifecycleError> {
+        ensure_owner_process()?;
         let mut state = self.state.lock();
         state.ensure_no_pending_teardown()?;
         state.identity = None;
@@ -1617,6 +1707,9 @@ impl Runtime {
     }
 
     pub fn set_relay_anchor_address(&self, relay_anchor_address: Option<String>) {
+        if is_forked_child() {
+            return;
+        }
         let mut state = self.state.lock();
         let relay_anchor_address =
             relay_anchor_address.map(|addr| canonical_relay_anchor_address(&addr));
@@ -1627,6 +1720,9 @@ impl Runtime {
     }
 
     pub fn relay_anchor_address_override(&self) -> Option<String> {
+        if is_forked_child() {
+            return None;
+        }
         self.state.lock().relay_anchor_address_override.clone()
     }
 
@@ -1640,6 +1736,7 @@ impl Runtime {
         &self,
         replacement: &Runtime,
     ) -> Result<(), LifecycleError> {
+        ensure_owner_process()?;
         if Arc::ptr_eq(&self.state, &replacement.state) {
             return Err(LifecycleError::Configuration(
                 "cannot transfer lifecycle to the same Runtime".into(),
@@ -1679,6 +1776,9 @@ impl Runtime {
     /// SDK start projections use this while the listener can still report
     /// running as active callbacks drain.
     pub fn has_pending_teardown(&self) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.state.lock().ensure_no_pending_teardown().is_err()
     }
 
@@ -1691,6 +1791,7 @@ impl Runtime {
         &self,
         deadline: ConnectDeadline,
     ) -> Result<Option<String>, crate::Error> {
+        ensure_owner_process()?;
         #[cfg(test)]
         if let Some(message) = connect_state_lock(&self.state, deadline, "relay_config")?
             .forced_relay_config_error
@@ -2892,6 +2993,7 @@ impl Runtime {
     }
 
     pub(crate) fn server_runtime() -> Result<tokio::runtime::Runtime, LifecycleError> {
+        ensure_owner_process()?;
         #[cfg(test)]
         if FORCE_SERVER_RUNTIME_FAILURE.with(|flag| flag.get()) {
             return Err(LifecycleError::Server(crate::ServerFailure::new(
@@ -3107,6 +3209,9 @@ mod tests {
 
         impl Drop for Probe {
             fn drop(&mut self) {
+                if is_forked_child() {
+                    return;
+                }
                 self.dropped
                     .send(
                         self.runtime

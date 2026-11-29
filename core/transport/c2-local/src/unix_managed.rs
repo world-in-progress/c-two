@@ -360,6 +360,9 @@ pub(crate) struct ManagedNamespace {
 
 impl Drop for ManagedNamespace {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         // Release the coordinator lock before the descriptor closes so an
         // inherited duplicate cannot keep the namespace locked.
         unsafe {
@@ -1042,7 +1045,9 @@ impl Lease {
     /// `LOCK_UN` is issued before `close` on purpose: `close` alone cannot
     /// release a lock that another duplicate of the same OFD still refers to.
     fn release(&mut self) {
-        if let Some(file) = self.0.take() {
+        if let Some(file) = self.0.take()
+            && !c2_config::is_forked_child()
+        {
             unsafe {
                 libc::flock(file.as_raw_fd(), libc::LOCK_UN);
             }
@@ -1109,6 +1114,9 @@ struct BindLeaseGuard<'a> {
 
 impl Drop for BindLeaseGuard<'_> {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         if !self.created
             || !self.namespace.gate_still_named()
             || verify_lease_entry(
@@ -1192,6 +1200,9 @@ impl ManagedListener {
     /// descriptor always closes before the gate attempt, so this can never hold
     /// the listening socket open while waiting.
     pub(crate) fn close(mut self) -> EndpointReapResult {
+        if let Err(error) = c2_config::ensure_owner_process() {
+            return EndpointReapResult::IoError(io::Error::other(error));
+        }
         self.cleaned = true;
         self.inner.take();
         let namespace = match open_root_bounded(&self.root, false, None) {
@@ -1223,6 +1234,12 @@ impl ManagedListener {
     /// A failed wait leaves the complete record for the reaper and releases
     /// the lease flock even when another descriptor shares its description.
     fn drop_bounded(&mut self) {
+        if c2_config::is_forked_child() {
+            // Tokio's listener destructor deregisters from the inherited
+            // reactor. Leave this copy for the OS to close at process exit.
+            std::mem::forget(self.inner.take());
+            return;
+        }
         if self.cleaned {
             return;
         }
@@ -1302,6 +1319,7 @@ fn bind_managed(
     endpoint: &LocalEndpoint,
     deadline: Option<std::time::Instant>,
 ) -> io::Result<ManagedListener> {
+    c2_config::ensure_owner_process().map_err(io::Error::other)?;
     let root = Path::new(endpoint.os_name()).parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,

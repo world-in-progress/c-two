@@ -3,6 +3,7 @@
 //! Wraps [`IpcClient`] for blocking calls from SDK bindings.
 //! Multiple `SyncClient` instances share a single tokio runtime.
 
+use c2_config::{ensure_owner_process, is_forked_child};
 use parking_lot::{Mutex, RwLock};
 use std::sync::{Arc, OnceLock};
 
@@ -71,7 +72,8 @@ impl std::error::Error for IpcCallError {
 
 pub(crate) fn call_error_phase(error: &IpcError) -> TransportPhase {
     match error {
-        IpcError::CallRejected(_)
+        IpcError::ForkedProcess(_)
+        | IpcError::CallRejected(_)
         | IpcError::LocalCallRejected(_)
         | IpcError::Config(_)
         | IpcError::Protocol(_)
@@ -100,13 +102,13 @@ pub(crate) fn call_error_phase(error: &IpcError) -> TransportPhase {
 static GLOBAL_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static RUNTIME_INIT: Mutex<()> = Mutex::new(());
 
-fn build_runtime() -> tokio::runtime::Runtime {
+fn build_runtime() -> Result<tokio::runtime::Runtime, IpcError> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("c2-client-io")
         .enable_all()
         .build()
-        .expect("failed to create tokio runtime")
+        .map_err(IpcError::Io)
 }
 
 fn initialize_runtime<'a>(
@@ -114,6 +116,7 @@ fn initialize_runtime<'a>(
     coordinator: &Mutex<()>,
     deadline: c2_config::ConnectDeadline,
 ) -> Result<&'a tokio::runtime::Runtime, IpcError> {
+    c2_config::ensure_owner_process()?;
     crate::client::connect_check(deadline, "ipc_runtime_wait")?;
     if let Some(runtime) = slot.get() {
         return Ok(runtime);
@@ -130,16 +133,12 @@ fn initialize_runtime<'a>(
     if let Some(runtime) = slot.get() {
         return Ok(runtime);
     }
-    let runtime = build_runtime();
+    let runtime = build_runtime()?;
     if let Err(error) = crate::client::connect_check(deadline, "ipc_runtime_start") {
         runtime.shutdown_background();
         return Err(error);
     }
-    slot.set(runtime)
-        .expect("executor coordinator owns initialization");
-    Ok(slot
-        .get()
-        .expect("executor was published by its coordinator"))
+    Ok(slot.get_or_init(|| runtime))
 }
 
 /// Share the client I/O executor with Core's native connection operations.
@@ -154,13 +153,12 @@ pub fn shared_io_handle(
 /// Return the shared tokio runtime, creating it on first call.
 ///
 /// The runtime uses 2 worker threads — sufficient for client I/O.
-fn get_or_create_runtime() -> &'static tokio::runtime::Runtime {
+fn get_or_create_runtime() -> Result<&'static tokio::runtime::Runtime, IpcError> {
     initialize_runtime(
         &GLOBAL_RUNTIME,
         &RUNTIME_INIT,
         c2_config::ConnectDeadline::default(),
     )
-    .expect("unbounded executor initialization cannot expire")
 }
 
 // ── SyncClient ───────────────────────────────────────────────────────────
@@ -199,7 +197,7 @@ impl SyncClient {
         deadline: c2_config::ConnectDeadline,
         event_source: Option<&c2_local::ConnectionEventSource>,
     ) -> Result<(Self, Result<(), IpcError>), IpcError> {
-        let rt = get_or_create_runtime();
+        let rt = get_or_create_runtime()?;
         let mut client = IpcClient::with_transport_pool(endpoint, pool, budget)?;
         if let Some(source) = event_source {
             client = client.with_connection_event_source(source.clone());
@@ -229,6 +227,7 @@ impl SyncClient {
         data: &[u8],
         metadata: &CallMetadata,
     ) -> Result<ResponseData, IpcError> {
+        ensure_owner_process()?;
         self.rt
             .block_on(self.call_bound_async(binding, method_name, data, metadata))
     }
@@ -241,6 +240,8 @@ impl SyncClient {
         data: &[u8],
         metadata: &CallMetadata,
     ) -> Result<ResponseData, IpcCallError> {
+        ensure_owner_process()
+            .map_err(|error| IpcCallError::new(TransportPhase::PreDispatch, error.into()))?;
         self.rt
             .block_on(self.call_bound_async_phased(binding, method_name, data, metadata))
     }
@@ -384,6 +385,7 @@ impl SyncClient {
         &self,
         data_size: usize,
     ) -> Result<Option<c2_mem::WritableSlab>, IpcError> {
+        ensure_owner_process()?;
         self.inner.try_alloc_request_slab(data_size)
     }
 
@@ -460,6 +462,9 @@ impl SyncClient {
 
     /// Synchronous close.
     pub fn close(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         self.rt.block_on(self.inner.close_shared());
     }
 
@@ -471,6 +476,9 @@ impl SyncClient {
     /// False leaves the original driver settling its loans. A later observer
     /// sees that same physical close; no cleanup worker is started.
     pub fn close_shared(&self, timeout: std::time::Duration) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.rt.block_on(self.inner.close_shared_bounded(timeout))
     }
 
@@ -480,21 +488,33 @@ impl SyncClient {
 
     /// Whether the client is connected.
     pub fn is_connected(&self) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.inner.is_connected()
     }
 
     /// Observe the existing physical connection without connecting/reconnecting.
     pub fn connection_observation(&self) -> Option<c2_local::ConnectionObservation> {
+        if is_forked_child() {
+            return None;
+        }
         self.inner.connection_observation()
     }
 
     /// Get the route table for a named route.
     pub fn route_table(&self, name: &str) -> Option<MethodTable> {
+        if is_forked_child() {
+            return None;
+        }
         self.inner.route_table(name)
     }
 
     /// Get all route names.
     pub fn route_names(&self) -> Vec<String> {
+        if is_forked_child() {
+            return Vec::new();
+        }
         self.inner.route_names()
     }
 
@@ -503,6 +523,7 @@ impl SyncClient {
         &self,
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<(), IpcError> {
+        ensure_owner_process()?;
         self.inner.validate_route_contract(expected)
     }
 
@@ -511,6 +532,7 @@ impl SyncClient {
         &self,
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<RouteBinding, IpcError> {
+        ensure_owner_process()?;
         self.rt.block_on(self.inner.acquire_route(expected))
     }
 
@@ -520,6 +542,7 @@ impl SyncClient {
         expected: &c2_contract::ExpectedRouteContract,
         deadline: c2_config::ConnectDeadline,
     ) -> Result<RouteBinding, IpcError> {
+        ensure_owner_process()?;
         self.rt
             .block_on(self.inner.acquire_route_with_deadline(expected, deadline))
     }
@@ -532,6 +555,9 @@ impl SyncClient {
 
     /// CRM tag advertised by a route, if present.
     pub fn route_contract(&self, route_name: &str) -> Option<c2_contract::ExpectedRouteContract> {
+        if is_forked_child() {
+            return None;
+        }
         self.inner.route_contract(route_name)
     }
 
@@ -560,7 +586,7 @@ impl SyncClient {
     /// The resulting client is **not** connected to any server —
     /// `is_connected()` returns `false` and route-bound calls will fail.
     pub(crate) fn new_unconnected(address: &str) -> Self {
-        let rt = get_or_create_runtime();
+        let rt = get_or_create_runtime().unwrap();
         let inner = IpcClient::new(address).unwrap();
         Self {
             inner,
@@ -588,7 +614,7 @@ pub(crate) mod tests {
             owner_slot.get_or_init(|| {
                 ready_tx.send(()).unwrap();
                 let _ = release_rx.recv();
-                build_runtime()
+                build_runtime().unwrap()
             });
         });
         ready_rx
@@ -632,13 +658,13 @@ pub(crate) mod tests {
 
     /// Expose runtime pointer for cross-module test assertions.
     pub fn runtime_ptr() -> *const tokio::runtime::Runtime {
-        get_or_create_runtime() as *const _
+        get_or_create_runtime().unwrap() as *const _
     }
 
     #[test]
     fn test_global_runtime_returns_same_instance() {
-        let rt1 = get_or_create_runtime();
-        let rt2 = get_or_create_runtime();
+        let rt1 = get_or_create_runtime().unwrap();
+        let rt2 = get_or_create_runtime().unwrap();
         // OnceLock guarantees the same pointer — verify via handle equality.
         let h1 = rt1.handle();
         let h2 = rt2.handle();

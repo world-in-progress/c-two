@@ -6,6 +6,7 @@
 //! - PoolConfig: configuration dataclass
 //! - PoolStats: statistics dataclass
 
+use crate::core_error_ffi::ensure_owner_process;
 use c2_mem::{MemPool, PoolAllocation, PoolConfig};
 use parking_lot::{Mutex, RwLock};
 use pyo3::buffer::PyBuffer;
@@ -253,6 +254,7 @@ impl PyMemPool {
     #[new]
     #[pyo3(signature = (config = None))]
     fn new(config: Option<&PyPoolConfig>) -> PyResult<Self> {
+        ensure_owner_process()?;
         let cfg = config.map(PoolConfig::from).unwrap_or_default();
         Ok(Self {
             pool: Arc::new(RwLock::new(
@@ -267,6 +269,7 @@ impl PyMemPool {
     /// ctypes.memmove or (ctypes.c_char * size).from_address(addr) to write
     /// directly into the SHM block — zero intermediate copies.
     fn alloc_ptr(&self, size: usize) -> PyResult<(PyPoolAlloc, usize)> {
+        ensure_owner_process()?;
         let mut pool = self.pool.write();
         let alloc = pool.alloc(size).map_err(PyRuntimeError::new_err)?;
         let ptr = pool.data_ptr(&alloc).map_err(PyRuntimeError::new_err)?;
@@ -279,6 +282,7 @@ impl PyMemPool {
     /// Allocate `size` bytes from the pool.
     /// Returns a PoolAlloc with segment index, offset, actual size, level, and dedicated flag.
     fn alloc(&self, size: usize) -> PyResult<PyPoolAlloc> {
+        ensure_owner_process()?;
         let mut pool = self.pool.write();
         pool.alloc(size)
             .map(|alloc| PyPoolAlloc::from_allocation(alloc, &self.pool))
@@ -287,6 +291,7 @@ impl PyMemPool {
 
     /// Free a previously allocated block.
     fn free(&self, alloc: &PyPoolAlloc) -> PyResult<()> {
+        ensure_owner_process()?;
         let mut pool = self.pool.write();
         alloc.validate_for(&self.pool)?;
         let pa = PoolAllocation {
@@ -304,6 +309,7 @@ impl PyMemPool {
 
     /// Write data into an allocated block.
     fn write(&self, alloc: &PyPoolAlloc, data: &[u8]) -> PyResult<()> {
+        ensure_owner_process()?;
         let pool = self.pool.read();
         alloc.validate_for(&self.pool)?;
         let pa = PoolAllocation {
@@ -331,6 +337,7 @@ impl PyMemPool {
         alloc: &PyPoolAlloc,
         size: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        ensure_owner_process()?;
         let pool = self.pool.read();
         alloc.validate_for(&self.pool)?;
         let pa = PoolAllocation {
@@ -357,6 +364,7 @@ impl PyMemPool {
         data: PyBuffer<u8>,
         alloc: &PyPoolAlloc,
     ) -> PyResult<()> {
+        ensure_owner_process()?;
         let pool = self.pool.read();
         alloc.validate_for(&self.pool)?;
         let pa = PoolAllocation {
@@ -381,6 +389,7 @@ impl PyMemPool {
 
     /// Get pool statistics.
     fn stats(&self) -> PyResult<PyPoolStats> {
+        ensure_owner_process()?;
         let pool = self.pool.read();
         let s = pool.stats();
         Ok(PyPoolStats {
@@ -404,12 +413,14 @@ impl PyMemPool {
 
     /// Number of buddy segments currently alive.
     fn segment_count(&self) -> PyResult<usize> {
+        ensure_owner_process()?;
         let pool = self.pool.read();
         Ok(pool.segment_count())
     }
 
     /// Run garbage collection on idle buddy segments.
     fn gc(&self) -> PyResult<()> {
+        ensure_owner_process()?;
         let mut pool = self.pool.write();
         pool.gc_buddy();
         Ok(())
@@ -417,12 +428,14 @@ impl PyMemPool {
 
     /// Get the SHM name for a buddy segment.
     fn segment_name(&self, idx: usize) -> PyResult<Option<String>> {
+        ensure_owner_process()?;
         let pool = self.pool.read();
         Ok(pool.segment_name(idx).map(|s| s.to_string()))
     }
 
     /// Get the pool name prefix (for handshake exchange / name derivation).
     fn prefix(&self) -> PyResult<String> {
+        ensure_owner_process()?;
         let pool = self.pool.read();
         Ok(pool.prefix().to_string())
     }

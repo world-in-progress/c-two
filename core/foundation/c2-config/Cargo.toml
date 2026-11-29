@@ -24,3 +24,7 @@ c2-local-security = { version = "0.1.0", path = "../c2-local-security" }
 
 [dev-dependencies]
 tempfile = "3"
+
+[[test]]
+name = "fork_safety"
+harness = false

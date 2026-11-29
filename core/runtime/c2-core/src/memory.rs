@@ -213,6 +213,9 @@ impl Default for LocalCopyTracker {
 
 impl Drop for LocalCopyGuard {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         self.tracker.entries.lock().remove(&self.id);
     }
 }
@@ -248,7 +251,7 @@ impl MemoryCellStats {
 
 /// One role domain's read-only memory statistics. Counters are `None` until
 /// the role activates; a frozen or retired domain always reports them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RoleMemoryStats {
     /// Unique identity of the minted accounting domain; `None` before
     /// activation.
@@ -275,7 +278,7 @@ pub struct RetiredRoleReport {
 /// Read-only memory statistics for one Core Runtime: the symmetric
 /// `client`/`server` role domains, retired roles still owned by real
 /// in-flight work, and local holds.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RuntimeMemoryStats {
     pub client: RoleMemoryStats,
     pub server: RoleMemoryStats,
