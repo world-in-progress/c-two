@@ -502,13 +502,13 @@ fn multi_subscriber_single_write_shared_shm_buddy_and_dedicated() {
         .unwrap()
         .expect("topic SHM");
     reg.close().unwrap();
-    assert_eq!(
-        pub_field.publish_slab(uncommitted).unwrap_err().code,
-        ErrorCode::ResourceClosed
-    );
+    assert!(matches!(
+        pub_field.publish_slab(uncommitted),
+        Err(c2_core::Error::Semantic(error)) if error.code == ErrorCode::ResourceClosed
+    ));
     assert!(matches!(
         pub_field.try_alloc_slab(buddy_payload.len()),
-        Err(error) if error.code == ErrorCode::ResourceClosed
+        Err(c2_core::Error::Semantic(error)) if error.code == ErrorCode::ResourceClosed
     ));
     let _ = host.shutdown();
 }

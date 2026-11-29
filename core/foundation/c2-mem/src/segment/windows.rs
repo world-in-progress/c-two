@@ -46,6 +46,7 @@ impl ShmRegion {
     /// Exclusively create a committed mapping. Existing objects are rejected
     /// before any allocator metadata can be initialized.
     pub fn create(name: &str, size: usize) -> Result<Self, String> {
+        c2_config::ensure_owner_process().map_err(|error| error.to_string())?;
         validate_size(size)?;
         let os_name = mapping_name(name)?;
         let mut security = LocalSecurityAttributes::new().map_err(|error| error.to_string())?;

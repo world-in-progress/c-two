@@ -2822,7 +2822,7 @@ function localRouteEndpointIsExcluded(route: C2RelayRouteInfo, excluded: Readonl
 function localCandidateFailureIsTerminal(error: unknown): boolean {
   if (error instanceof C2RouteConflictError) return true;
   return error instanceof C2IpcTransportError && (
-    error.category === "protocol_version_mismatch" || error.category === "runtime_retired" ||
+    error.category === "protocol_version_mismatch" || error.category === "runtime_retired" || error.category === "forked_process" ||
     error.code === 709 || error.code === 710 || error.code === 713 || error.code === 715
   );
 }
@@ -3187,7 +3187,7 @@ function isMetadataRefusal(code: number, details: Readonly<Record<string, string
 }
 
 function terminalRouteRefusal(error: unknown): boolean {
-  if (error instanceof C2IpcTransportError && (error.category === "protocol_version_mismatch" || error.category === "runtime_retired")) return true;
+  if (error instanceof C2IpcTransportError && (error.category === "protocol_version_mismatch" || error.category === "runtime_retired" || error.category === "forked_process")) return true;
   const code = preDispatchRouteCode(error);
   if (code !== 713) return code === 710;
   const details = error instanceof C2HttpRelayError

@@ -103,6 +103,8 @@ Direct IPC `shutdown("ipc://...")` under `c_two.transport.client.util` is an adm
 
 - The `runtime_retired` lifecycle error has no I/O cause, and Python numeric strings are no longer accepted as shutdown timeout inputs.
 
+- Process ownership binds lazily on first Runtime, native executor, pool, or local OS resource activation; merely importing `c_two` does not bind it, so forking before initializing C-Two remains safe. After activation, C-Two state belongs to the creating OS process: operations in a bare forked child (without `exec`) fail fast before acquiring locks with `LifecycleError::ForkedProcess` (Python `CoreError` with `category='lifecycle'`, `lifecycle_kind='forked_process'`, which also subclasses `RuntimeError`; Java `LifecycleException` with `lifecycleKind='forked_process'`; C FFI / TypeScript terminal category `forked_process`). Implicit teardown (`Drop`, `__del__`, `atexit`) in a forked child stops on the safe side without unlinking parent SHM segments, releasing parent Unix endpoint `flock` leases, unlinking parent sockets, or unregistering parent relay routes. Use `spawn`, fork before initializing C-Two, or `exec` after fork.
+
 - Retirement refusal and shutdown-begin exception projection run outside the Python binding lock; shutdown hooks run outside it only after replacement.
 
 - A failed-start result and later retirement outcome must be retained separately. Incomplete or failed cleanup must not be hidden by the startup exception; NativeSession observes the original transaction for that concrete Server, including terminal errors.

@@ -109,6 +109,9 @@ impl HttpTopicSubscription {
         self.start_seq
     }
     pub fn cancel(&self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         self.cancellation.cancel();
     }
 

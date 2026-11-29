@@ -1,5 +1,6 @@
 //! Python-owned iterators and immutable item snapshots over Core stream records.
 
+use crate::core_error_ffi::ensure_owner_process;
 use std::ffi::CStr;
 use std::time::Duration;
 
@@ -64,6 +65,7 @@ pub(crate) fn close_receipt<'py>(
 #[pymethods]
 impl PyCoreResponseStream {
     fn next_item(&self, py: Python<'_>) -> PyResult<Option<PyCoreResponse>> {
+        ensure_owner_process()?;
         py.detach(|| self.inner.next_item())
             .map(|item| item.map(PyCoreResponse::new))
             .map_err(core_error_to_py)
@@ -79,6 +81,7 @@ impl PyCoreResponseStream {
 
     #[pyo3(signature = (timeout=Some(30.0)))]
     fn close<'py>(&self, py: Python<'py>, timeout: Option<f64>) -> PyResult<Bound<'py, PyDict>> {
+        ensure_owner_process()?;
         let timeout = close_timeout(timeout)?;
         let receipt = py.detach(|| self.inner.close_with_timeout(timeout));
         close_receipt(py, receipt)
@@ -149,6 +152,7 @@ impl PyCoreLocalResponseStream {
 #[pymethods]
 impl PyCoreLocalResponseStream {
     fn next_item(&self, py: Python<'_>) -> PyResult<(bool, Py<PyAny>)> {
+        ensure_owner_process()?;
         match py
             .detach(|| self.inner.next_item())
             .map_err(core_error_to_py)?
@@ -158,12 +162,15 @@ impl PyCoreLocalResponseStream {
         }
     }
 
-    fn cancel(&self, py: Python<'_>) {
+    fn cancel(&self, py: Python<'_>) -> PyResult<()> {
+        ensure_owner_process()?;
         py.detach(|| self.inner.cancel());
+        Ok(())
     }
 
     #[pyo3(signature = (timeout=Some(30.0)))]
     fn close<'py>(&self, py: Python<'py>, timeout: Option<f64>) -> PyResult<Bound<'py, PyDict>> {
+        ensure_owner_process()?;
         let timeout = close_timeout(timeout)?;
         let receipt = py.detach(|| self.inner.close_with_timeout(timeout));
         close_receipt(

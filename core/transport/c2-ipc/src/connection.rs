@@ -148,6 +148,9 @@ impl PhysicalRetirement {
 }
 impl Drop for PhysicalRetirement {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         // Both I/O drivers and every admitted remote read have ended. Cache
         // metadata retained by an evicted client must not retain OS mappings.
         if let Some(peer) = self.peer.get_mut().take() {
@@ -177,6 +180,9 @@ struct WriteDriver {
 }
 impl Drop for WriteDriver {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         // Cancel an unsubmitted control reservation when the driver ends.
         *self.disconnect.lock() = Disconnect::Finished;
         self.stop_gc.send_replace(true);
@@ -713,6 +719,9 @@ struct ControlWaiter<'a> {
 
 impl Drop for ControlWaiter<'_> {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         let rid = {
             let mut state = self.state.lock();
             state.cancel();
@@ -731,6 +740,9 @@ struct QueuedWrite {
 }
 impl Drop for QueuedWrite {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         if !self.finished {
             drop(self.request.lock().take());
         }

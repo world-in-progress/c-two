@@ -40,6 +40,7 @@ pub fn ping_direct_ipc(
     context: Option<&LocalEndpointContext>,
     timeout: Duration,
 ) -> Result<bool, LifecycleError> {
+    c2_config::ensure_owner_process()?;
     c2_config::deadline_after(Instant::now(), timeout)
         .map_err(|error| LifecycleError::Configuration(error.to_string()))?;
     let process_default;
@@ -61,6 +62,7 @@ pub fn shutdown_direct_ipc(
     context: Option<&LocalEndpointContext>,
     timeout: Duration,
 ) -> Result<DirectIpcShutdownOutcome, LifecycleError> {
+    c2_config::ensure_owner_process()?;
     c2_config::deadline_after(Instant::now(), timeout)
         .map_err(|error| LifecycleError::Configuration(error.to_string()))?;
     let process_default;
@@ -82,6 +84,7 @@ impl Runtime {
         address: &str,
         timeout: Duration,
     ) -> Result<bool, LifecycleError> {
+        c2_config::ensure_owner_process()?;
         c2_config::deadline_after(Instant::now(), timeout)
             .map_err(|error| LifecycleError::Configuration(error.to_string()))?;
         c2_ipc::ping_with_context(address, &self.freeze_local_endpoint_context()?, timeout)
@@ -95,6 +98,7 @@ impl Runtime {
         address: &str,
         timeout: Duration,
     ) -> Result<DirectIpcShutdownOutcome, LifecycleError> {
+        c2_config::ensure_owner_process()?;
         c2_config::deadline_after(Instant::now(), timeout)
             .map_err(|error| LifecycleError::Configuration(error.to_string()))?;
         c2_ipc::shutdown_with_context(address, &self.freeze_local_endpoint_context()?, timeout)

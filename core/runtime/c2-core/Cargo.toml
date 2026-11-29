@@ -36,3 +36,7 @@ bytes = "1"
 h2 = "0.4"
 http = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[[test]]
+name = "fork_safety"
+harness = false

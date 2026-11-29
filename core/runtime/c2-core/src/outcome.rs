@@ -66,6 +66,15 @@ pub struct ShutdownOutcome {
 }
 
 impl ShutdownOutcome {
+    pub(crate) fn forked_process() -> Self {
+        Self {
+            runtime_barrier_error: c2_config::ensure_owner_process()
+                .err()
+                .map(|error| error.to_string()),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn invalid_timeout(error: c2_config::TimeoutError) -> Self {
         Self {
             runtime_barrier_error: Some(format!("shutdown timeout configuration error: {error}")),

@@ -49,6 +49,9 @@ impl IpcSubscribeCancellation {
     }
 
     pub fn cancel(&self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         let call = {
             let mut state = self.state.lock();
             state.requested = true;
@@ -177,6 +180,7 @@ impl IpcTopicSubscription {
     }
 
     pub fn cancel(&self) -> Result<(), IpcError> {
+        c2_config::ensure_owner_process()?;
         self.call.cancel()
     }
 
@@ -206,6 +210,9 @@ impl IpcTopicSubscription {
 
 impl Drop for IpcTopicSubscription {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         let _ = self.call.cancel();
     }
 }
@@ -214,6 +221,9 @@ struct CancelOpeningSubscription(Option<Arc<SubscribeReceive>>);
 
 impl Drop for CancelOpeningSubscription {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         if let Some(call) = &self.0 {
             // If the writer wins publication, it observes this intent after
             // OPEN. If OPEN is withdrawn, there is no request ID to cancel.

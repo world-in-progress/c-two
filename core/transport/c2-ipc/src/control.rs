@@ -129,6 +129,7 @@ async fn exchange(
 fn blocking<T: Send + 'static>(
     future: impl Future<Output = Result<T, IpcError>> + Send + 'static,
 ) -> Result<T, IpcError> {
+    c2_config::ensure_owner_process()?;
     std::thread::Builder::new()
         .name("c2-local-control".into())
         .spawn(move || {

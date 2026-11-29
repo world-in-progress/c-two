@@ -42,9 +42,8 @@ fn encode_segment(s: &str) -> String {
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static RUNTIME_INITIALIZATION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> Result<&'static tokio::runtime::Runtime, HttpError> {
     runtime_with_deadline(c2_config::ConnectDeadline::default())
-        .expect("failed to create c2-http runtime")
 }
 
 pub(crate) fn runtime_with_deadline(
@@ -58,6 +57,7 @@ fn runtime_cell_with_deadline<'a>(
     initialization: &parking_lot::Mutex<()>,
     deadline: c2_config::ConnectDeadline,
 ) -> Result<&'a tokio::runtime::Runtime, HttpError> {
+    c2_config::ensure_owner_process()?;
     super::connect_deadline::check(deadline, "http_runtime_wait")?;
     if let Some(runtime) = cell.get() {
         return Ok(runtime);
@@ -87,11 +87,7 @@ fn runtime_cell_with_deadline<'a>(
         HttpError::Transport(format!("failed to create c2-http runtime: {error}"))
     })?;
     // The coordinator is the sole publication authority for this cell.
-    cell.set(runtime)
-        .expect("runtime initializer holds the coordinator");
-    Ok(cell
-        .get()
-        .expect("runtime initializer must publish before returning"))
+    Ok(cell.get_or_init(|| runtime))
 }
 
 // ── Error type ──────────────────────────────────────────────────────────
@@ -99,6 +95,9 @@ fn runtime_cell_with_deadline<'a>(
 /// Errors returned by [`HttpClient`] operations.
 #[derive(Debug, Error)]
 pub enum HttpError {
+    #[error(transparent)]
+    ForkedProcess(#[from] c2_config::ForkedProcessError),
+
     /// The logical call owner rejected a local guard. Preserve code and details
     /// for the caller's canonical conversion; this is never a transport failure.
     #[error("HTTP local call rejected: {0}")]
@@ -226,6 +225,7 @@ impl HttpClient {
         max_connections: usize,
         policy: &c2_config::ResolvedRelayClientConfig,
     ) -> Result<Self, HttpError> {
+        c2_config::ensure_owner_process()?;
         let tls = crate::relay_tls_config(&policy.tls_trust)?;
         let build = |tls| {
             crate::tls::relay_client_builder_with_tls(policy.use_proxy, tls)
@@ -251,6 +251,7 @@ impl HttpClient {
         mode: HttpUnaryMode<'_>,
         metadata: &CallMetadata,
     ) -> Result<BudgetedBuffer, HttpError> {
+        c2_config::ensure_owner_process()?;
         let (path, call_id) = match mode {
             HttpUnaryMode::Plain => (CALL_PATH, None),
             HttpUnaryMode::Keyed(id) => (KEYED_PATH, Some(id)),
@@ -304,6 +305,7 @@ impl HttpClient {
         call_id: &str,
         metadata: &CallMetadata,
     ) -> Result<c2_wire::rpc::WireCallOutcome, HttpError> {
+        c2_config::ensure_owner_process()?;
         c2_config::validate_call_id(call_id).map_err(HttpError::InvalidInput)?;
         let url = format!(
             "{}{OUTCOME_PATH}?route={}",
@@ -356,6 +358,7 @@ impl HttpClient {
         control: &HttpCallControl,
         metadata: &CallMetadata,
     ) -> Result<HttpResponseStream, HttpError> {
+        c2_config::ensure_owner_process()?;
         let url = format!(
             "{}{CALL_PATH}?route={}&method={}",
             self.base_url,
@@ -431,6 +434,7 @@ impl HttpClient {
         control: &HttpCallControl,
         metadata: &CallMetadata,
     ) -> Result<HttpTopicSubscription, HttpError> {
+        c2_config::ensure_owner_process()?;
         struct CancelOpening(Option<HttpStreamCancellation>);
         impl Drop for CancelOpening {
             fn drop(&mut self) {
@@ -523,12 +527,13 @@ impl HttpClient {
 
     /// Health check — GET /health.
     pub fn health(&self) -> Result<bool, HttpError> {
-        let handle = runtime().handle();
+        let handle = runtime()?.handle();
         handle.block_on(self.health_async())
     }
 
     /// Async health check — GET /health.
     pub async fn health_async(&self) -> Result<bool, HttpError> {
+        c2_config::ensure_owner_process()?;
         let url = format!("{}/health", self.base_url);
         let resp = self
             .control_client
@@ -544,6 +549,7 @@ impl HttpClient {
         &self,
         expected: &ExpectedRouteContract,
     ) -> Result<(), HttpError> {
+        c2_config::ensure_owner_process()?;
         let route = encode_segment(&expected.route_name);
         let url = if matches!(expected.route_name.as_str(), "." | "..") {
             format!("{}/_probe?route={route}", self.base_url)

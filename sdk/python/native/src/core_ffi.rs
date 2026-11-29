@@ -22,7 +22,7 @@ use c2_mem::{RecycledBytes, WritableSlab};
 
 use crate::admission_ffi::{dispatch_in_call_context, metadata_dict};
 use crate::config_ffi::PyConnectAttempt;
-use crate::core_error_ffi::{core_error_to_py, lifecycle_error_to_py};
+use crate::core_error_ffi::{core_error_to_py, ensure_owner_process, lifecycle_error_to_py};
 use crate::local_copy_ffi::PyLocalCopyTracker;
 
 #[pyclass(name = "CoreClient", frozen, skip_from_py_object)]
@@ -44,6 +44,7 @@ impl PyCoreClient {
 
     // Keep this view lock out of preparation, config, materialization and I/O.
     fn client(&self) -> Result<Client, c2_core::Error> {
+        c2_config::ensure_owner_process()?;
         self.inner.lock().clone().ok_or_else(|| {
             LifecycleError::Server(ServerFailure::new("Core client is closed".into())).into()
         })
@@ -63,6 +64,7 @@ struct PyNativeCallBudget {
 #[pymethods]
 impl PyNativeCallBudget {
     fn connect_attempt(&self) -> PyResult<PyConnectAttempt> {
+        ensure_owner_process()?;
         let inner = self.inner.lock();
         let budget = inner
             .as_ref()
@@ -162,6 +164,7 @@ impl PyNativeCallOptions {
     }
 
     fn validate_thread(&self) -> PyResult<()> {
+        ensure_owner_process()?;
         if self.options.effective_timeout(None).is_some() {
             return Err(core_error_to_py(c2_core::Error::Semantic(
                 C2Error::new(
@@ -205,6 +208,7 @@ impl PyNativePreparedCall {
         release_input: bool,
         finish: impl FnOnce(c2_core::EncodedCall) -> Result<R, c2_core::Error> + Send,
     ) -> PyResult<R> {
+        ensure_owner_process()?;
         let mut prepared = py.detach(|| self.take()).ok_or_else(|| {
             PyValueError::new_err("prepared call has already been consumed or closed")
         })?;
@@ -271,6 +275,7 @@ impl PyNativePreparedCall {
 #[pymethods]
 impl PyNativePreparedCall {
     fn charge_input(&self, py: Python<'_>, nbytes: u64) -> PyResult<()> {
+        ensure_owner_process()?;
         // Reattach only after dropping the preparation lock, including errors.
         let result = py.detach(|| {
             self.inner
@@ -318,14 +323,16 @@ impl PyNativePreparedCall {
             .map(crate::stream_ffi::PyCoreResponseStream::new)
     }
 
-    fn close(&self, py: Python<'_>) {
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        ensure_owner_process()?;
         if self.inner.try_lock().is_some_and(|inner| inner.is_none()) {
-            return;
+            return Ok(());
         }
         py.detach(|| {
             let closed = self.inner.lock().take();
             drop(closed);
         });
+        Ok(())
     }
 }
 
@@ -557,14 +564,17 @@ impl PyCoreClient {
         Ok(crate::topic_ffi::PyTopicSubscription::new(subscription))
     }
 
-    fn close(&self) {
+    fn close(&self) -> PyResult<()> {
+        ensure_owner_process()?;
         let closed = self.inner.lock().take();
         drop(closed);
+        Ok(())
     }
 
     #[getter]
-    fn is_connected(&self) -> bool {
-        self.inner.lock().is_some()
+    fn is_connected(&self) -> PyResult<bool> {
+        ensure_owner_process()?;
+        Ok(self.inner.lock().is_some())
     }
 }
 
@@ -1044,6 +1054,7 @@ impl PyWritableSlab {
     }
 
     fn take_unexported(&self) -> PyResult<WritableSlab> {
+        ensure_owner_process()?;
         let mut slab = self.slab.lock();
         if self.exports.load(Ordering::Acquire) != 0 {
             return Err(PyBufferError::new_err("cannot consume an exported slab"));
@@ -1206,6 +1217,7 @@ impl PyResponseSink {
     }
 
     fn try_alloc(&self, len: usize) -> PyResult<Option<WritableSlab>> {
+        ensure_owner_process()?;
         let state = self.state.lock();
         self.ensure_writable(&state)?;
         match state.sink {

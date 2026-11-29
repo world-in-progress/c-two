@@ -180,6 +180,7 @@ impl MemPool {
         name_prefix: String,
         budget: Option<DomainBudget>,
     ) -> Result<Self, String> {
+        c2_config::ensure_owner_process().map_err(|error| error.to_string())?;
         let name_prefix = format!(
             "{name_prefix}_{:08x}{}",
             std::process::id(),

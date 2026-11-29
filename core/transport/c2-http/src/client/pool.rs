@@ -1,6 +1,7 @@
 //! Reference-counted pool of [`HttpClient`] instances.
 
 use c2_config::ResolvedRelayClientConfig;
+use c2_config::{ensure_owner_process, is_forked_child};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -80,6 +81,9 @@ pub(super) struct HttpPoolLease {
 
 impl Drop for HttpPoolLease {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         self.references.release();
     }
 }
@@ -136,6 +140,7 @@ impl HttpClientPool {
         policy: &ResolvedRelayClientConfig,
         deadline: c2_config::ConnectDeadline,
     ) -> Result<(Arc<HttpClient>, Arc<PoolReferences>), HttpError> {
+        ensure_owner_process()?;
         super::connect_deadline::check(deadline, "relay_pool_acquire")?;
         let key = (canonical_base_url(base_url), policy.clone());
 
@@ -170,6 +175,9 @@ impl HttpClientPool {
 
     /// Sweep entries past the grace period.
     pub fn sweep_expired(&self) {
+        if is_forked_child() {
+            return;
+        }
         self.entries
             .lock()
             .retain(|_, entry| !entry.references.expired(self.grace_period));
@@ -177,17 +185,26 @@ impl HttpClientPool {
 
     /// Destroy all clients immediately.
     pub fn shutdown_all(&self) {
+        if is_forked_child() {
+            return;
+        }
         let mut entries = self.entries.lock();
         entries.clear();
     }
 
     /// Number of active entries.
     pub fn active_count(&self) -> usize {
+        if is_forked_child() {
+            return 0;
+        }
         self.entries.lock().len()
     }
 
     /// Reference count for a specific URL.
     pub fn refcount(&self, base_url: &str) -> usize {
+        if is_forked_child() {
+            return 0;
+        }
         let entries = self.entries.lock();
         let url = canonical_base_url(base_url);
         entries
@@ -204,8 +221,12 @@ static GLOBAL_HTTP_POOL: OnceLock<HttpClientPool> = OnceLock::new();
 
 impl HttpClientPool {
     /// Return the process-level singleton.
-    pub fn instance() -> &'static HttpClientPool {
-        GLOBAL_HTTP_POOL.get_or_init(|| HttpClientPool::new(c2_config::IDLE_CONNECTION_TIMEOUT))
+    pub fn instance() -> Result<&'static HttpClientPool, HttpError> {
+        ensure_owner_process()?;
+        Ok(
+            GLOBAL_HTTP_POOL
+                .get_or_init(|| HttpClientPool::new(c2_config::IDLE_CONNECTION_TIMEOUT)),
+        )
     }
 }
 
@@ -307,15 +328,15 @@ mod tests {
 
     #[test]
     fn test_pool_singleton() {
-        let p1 = HttpClientPool::instance() as *const HttpClientPool;
-        let p2 = HttpClientPool::instance() as *const HttpClientPool;
+        let p1 = HttpClientPool::instance().unwrap() as *const HttpClientPool;
+        let p2 = HttpClientPool::instance().unwrap() as *const HttpClientPool;
         assert_eq!(p1, p2, "singleton must return the same instance");
     }
 
     #[test]
     fn singleton_recycles_idle_connections_on_the_shared_idle_timeout() {
         assert_eq!(
-            HttpClientPool::instance().grace_period,
+            HttpClientPool::instance().unwrap().grace_period,
             c2_config::IDLE_CONNECTION_TIMEOUT
         );
     }

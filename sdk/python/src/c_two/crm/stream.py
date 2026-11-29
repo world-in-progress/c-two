@@ -1,6 +1,8 @@
 """Python iteration and codec glue around native server-stream call records."""
 from __future__ import annotations
 
+from c_two import _native
+
 import contextvars
 import inspect
 from collections.abc import Generator, Iterator
@@ -97,6 +99,7 @@ class Stream(Iterator[T], Generic[T]):
         return self
 
     def __next__(self) -> T:
+        _native.ensure_owner_process()
         from .transferable import (
             HeldResult, _cleanup_preserving_primary, _client_output_error,
             _invalidate_and_release_held_response, _is_native_response_owner,
@@ -168,6 +171,7 @@ class Stream(Iterator[T], Generic[T]):
         return value
 
     def close(self, timeout: float | None = 30.0) -> StreamCloseReceipt:
+        _native.ensure_owner_process()
         receipt = _native_call(self._native.close, timeout)
         failure = receipt['error']
         if failure is not None:
@@ -182,9 +186,12 @@ class Stream(Iterator[T], Generic[T]):
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:
+        _native.ensure_owner_process()
         _native_call(self._native.cancel)
 
     def __del__(self) -> None:
+        if _native.is_forked_child():
+            return
         native = getattr(self, '_native', None)
         if native is not None:
             native.cancel()

@@ -537,13 +537,12 @@ pub(crate) fn lifecycle_error_to_py(error: LifecycleError) -> PyErr {
         unreachable!("wrapped value stays a lifecycle error");
     };
     let message = error.to_string();
-    local_error(
-        "lifecycle",
-        message,
-        error.local_io_cause(),
-        |value| {
-            set_attr(value, "_transport_phase", phase);
-            match &error {
+    local_error("lifecycle", message, error.local_io_cause(), |value| {
+        set_attr(value, "_transport_phase", phase);
+        match &error {
+            LifecycleError::ForkedProcess(_) => {
+                set_attr(value, "lifecycle_kind", "forked_process");
+            }
             LifecycleError::RuntimeRetired => {
                 set_attr(value, "lifecycle_kind", "runtime_retired");
             }
@@ -719,4 +718,14 @@ where
     V: IntoPyObject<'py>,
 {
     let _ = value.setattr(name, item);
+}
+
+#[pyo3::pyfunction]
+pub(crate) fn ensure_owner_process() -> PyResult<()> {
+    c2_config::ensure_owner_process().map_err(|error| lifecycle_error_to_py(error.into()))
+}
+
+#[pyo3::pyfunction]
+pub(crate) fn is_forked_child() -> bool {
+    c2_config::is_forked_child()
 }

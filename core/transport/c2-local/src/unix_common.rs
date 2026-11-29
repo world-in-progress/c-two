@@ -800,7 +800,7 @@ impl<'a> BoundSocketGuard<'a> {
 
 impl Drop for BoundSocketGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed && !c2_config::is_forked_child() {
             // Rollback is best effort: the original initialization error is the
             // result the caller must see. An unprovable entry stays in place and
             // remains visible as Unverified rather than being guessed away.

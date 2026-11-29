@@ -741,6 +741,9 @@ impl Future for ReserveFuture<'_> {
 
 impl Drop for ReserveFuture<'_> {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         let waker = self
             .budget
             .shared
@@ -812,6 +815,9 @@ impl Future for ReserveVecFuture<'_> {
 
 impl Drop for ReserveVecFuture<'_> {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         let waker = self
             .budget
             .shared
@@ -920,6 +926,9 @@ impl MemoryReservation {
 
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         self.shared.release_memory(self.bytes);
     }
 }
@@ -988,6 +997,9 @@ impl From<Vec<u8>> for RecycledBytes {
 
 impl Drop for RecycledBytes {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         if let Some(shared) = self.budget.as_ref().and_then(Weak::upgrade) {
             shared.recycle_vec(std::mem::take(&mut self.bytes));
         }
@@ -1037,6 +1049,9 @@ impl BudgetedBuffer {
 
 impl Drop for BudgetedBuffer {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         if let Some(mut reservation) = self.reservation.take() {
             reservation.release_and_recycle(std::mem::take(&mut self.bytes));
         }
@@ -1072,6 +1087,9 @@ impl FileSpillReservation {
 
 impl Drop for FileSpillReservation {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         self.shared.lock().file_spill.release(self.bytes);
     }
 }
@@ -1084,6 +1102,9 @@ pub struct ControlOperationPermit {
 
 impl Drop for ControlOperationPermit {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         self.shared.lock().active_control_operations -= 1;
     }
 }
@@ -1097,6 +1118,9 @@ pub struct OperationPermit {
 
 impl Drop for OperationPermit {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         let mut state = self.shared.lock();
         state.operations.used_operations = state
             .operations

@@ -35,6 +35,8 @@ Usage::
 """
 from __future__ import annotations
 
+from c_two import _native
+
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, TYPE_CHECKING
@@ -90,6 +92,8 @@ class _FollowingLocalRoute:
         self.target = None
 
     def __del__(self):
+        if _native.is_forked_child():
+            return
         target = self.target
         if isinstance(target, CRMProxy):
             target.terminate()
@@ -264,6 +268,7 @@ class CRMProxy:
 
     def start_call_budget(self):
         """Start the deadline after native local admission rejects a call."""
+        _native.ensure_owner_process()
         if self._following_local is None:
             return None
         from ..._native import NativeCallOptions
@@ -272,6 +277,7 @@ class CRMProxy:
 
     def resolve_for_call(self, budget=None) -> CRMProxy:
         """Capture the current target before choosing direct or encoded dispatch."""
+        _native.ensure_owner_process()
         state = self._following_local
         if state is None:
             return self
@@ -353,6 +359,7 @@ class CRMProxy:
         return target
 
     def _remote_snapshot(self, remote, budget) -> CRMProxy:
+        _native.ensure_owner_process()
         with self._close_lock:
             if self._closed:
                 raise _closed_proxy_error()
@@ -399,6 +406,7 @@ class CRMProxy:
 
     def with_call_options(self, *, timeout=_UNSET, metadata=_UNSET) -> CRMProxy:
         """Create an independent connection view with Core-owned call options."""
+        _native.ensure_owner_process()
         from ..._native import NativeCallOptions
 
         with self._close_lock:
@@ -425,6 +433,7 @@ class CRMProxy:
 
     def begin_call(self, method_name: str):
         """Reserve the Core operation before Python input serialization."""
+        _native.ensure_owner_process()
         with self._close_lock:
             if self._closed:
                 raise _closed_proxy_error()
@@ -440,6 +449,7 @@ class CRMProxy:
 
     def _outcome_target(self) -> CRMProxy:
         """Resolve the encoded route for an outcome operation."""
+        _native.ensure_owner_process()
         with self._close_lock:
             if self._closed:
                 raise _closed_proxy_error()
@@ -487,6 +497,7 @@ class CRMProxy:
         return _native_call(self._client.query_call, call_id, self._call_budget)
 
     def _admit_local(self, target, operation, method_index):
+        _native.ensure_owner_process()
         from ..._native import NativeCallOptions
 
         options = self._call_options or NativeCallOptions()
@@ -501,6 +512,7 @@ class CRMProxy:
 
     def begin_stream(self, method_name: str):
         """Reserve the native stream call before encoding its input."""
+        _native.ensure_owner_process()
         with self._close_lock:
             if self._closed:
                 raise _closed_proxy_error()
@@ -513,6 +525,7 @@ class CRMProxy:
         return _PreparedStream(_native_call(self._client.begin_stream, method_name))
 
     def open_direct_stream(self, method_name: str, args: tuple, *, output):
+        _native.ensure_owner_process()
         from ..._native import NativeCallOptions
         from ...crm.stream import _ResourceStream
         with self._close_lock:
@@ -575,6 +588,7 @@ class CRMProxy:
         ``hold=True`` retains each delivery's local copy, yielding
         ``Delivery[HeldResult[T]]`` whose ``.value`` owns the release.
         """
+        _native.ensure_owner_process()
         from ..topic import Subscription
 
         with self._close_lock:
@@ -650,6 +664,7 @@ class CRMProxy:
         Raises :class:`NotImplementedError` in thread-local mode — use
         :meth:`call_direct` instead.
         """
+        _native.ensure_owner_process()
         with self._close_lock:
             if self._closed:
                 raise _closed_proxy_error()
@@ -667,6 +682,7 @@ class CRMProxy:
 
         Raises :class:`NotImplementedError` in IPC mode.
         """
+        _native.ensure_owner_process()
         with self._close_lock:
             if self._closed:
                 raise _closed_proxy_error()
@@ -724,6 +740,7 @@ class CRMProxy:
 
     def connection_observation(self):
         """Read the current physical IPC connection without acquiring another."""
+        _native.ensure_owner_process()
         with self._close_lock:
             if self._closed:
                 raise _closed_proxy_error()
@@ -740,6 +757,7 @@ class CRMProxy:
 
     def terminate(self) -> None:
         """Release the proxy and invoke cleanup callback if set."""
+        _native.ensure_owner_process()
         with self._close_lock:
             if self._closed:
                 return
@@ -808,6 +826,7 @@ class _PreparedClient:
         self._prepared = prepared
 
     def call(self, method_name, data=None, *, release_input: bool = False):
+        _native.ensure_owner_process()
         payload = data if data is not None else b''
         if release_input:
             return _native_call(self._prepared.call, payload, release_input=True)
@@ -849,6 +868,7 @@ class _PreparedStream:
 
 def connection_observation(proxy):
     """Observe connection facts; logical proxy close need not close a shared IPC stream."""
+    _native.ensure_owner_process()
     client = getattr(proxy, 'client', None)
     if not isinstance(client, CRMProxy):
         raise TypeError('cc.connection_observation() requires a connected CRM instance')
@@ -883,6 +903,7 @@ def with_call_options(proxy, *, timeout=_UNSET, metadata=_UNSET):
     path default and ``timeout=None`` for unlimited waiting. Metadata entries
     overlay the parent view, and ``metadata=None`` clears them.
     """
+    _native.ensure_owner_process()
     client = getattr(proxy, 'client', None)
     if not isinstance(client, CRMProxy):
         raise TypeError('cc.with_call_options() requires a connected CRM instance')

@@ -315,6 +315,9 @@ pub(crate) struct ActiveSubscriberGuard {
 
 impl Drop for ActiveSubscriberGuard {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         if self.barrier.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.barrier.drained_notify.notify_waiters();
         }
@@ -1148,6 +1151,9 @@ impl LocalTopicSubscription {
 
 impl Drop for LocalTopicSubscription {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         self.cancel();
         let mut cursor = self.cursor.lock();
         cursor.settle(TopicCloseCause::ConsumerCancelled.into_error());

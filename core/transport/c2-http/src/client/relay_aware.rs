@@ -172,6 +172,7 @@ impl RelayAwareHttpClient {
         config: RelayAwareClientConfig,
         budget: DomainBudget,
     ) -> Result<Self, HttpError> {
+        c2_config::ensure_owner_process()?;
         c2_contract::validate_expected_route_contract(&expected)
             .map_err(|err| HttpError::InvalidInput(err.to_string()))?;
         // HTTP construction must not require a local logon SID or resolve an IPC
@@ -183,7 +184,7 @@ impl RelayAwareHttpClient {
             http_only: false,
             anchor_allows_local_ipc: relay_anchor_allows_local_ipc(control.base_url()),
             control,
-            pool: HttpClientPool::instance(),
+            pool: HttpClientPool::instance()?,
             expected,
             config,
             current: Mutex::new(None),
@@ -241,7 +242,7 @@ impl RelayAwareHttpClient {
         data: &[u8],
         metadata: &CallMetadata,
     ) -> Result<Vec<u8>, HttpError> {
-        super::http_client::runtime()
+        super::http_client::runtime()?
             .handle()
             .block_on(self.call_async(method_name, data, metadata))
     }
@@ -443,7 +444,7 @@ impl RelayAwareHttpClient {
     }
 
     pub fn connect(&self) -> Result<(), HttpError> {
-        super::http_client::runtime()
+        super::http_client::runtime()?
             .handle()
             .block_on(self.connect_async())
     }
@@ -512,6 +513,7 @@ impl RelayAwareHttpClient {
         fallback_denied_when_only_excluded: bool,
         deadline: c2_config::ConnectDeadline,
     ) -> Result<RelayResolvedTarget, HttpError> {
+        c2_config::ensure_owner_process()?;
         let attempts = self.config.max_attempts.max(1);
         let mut last_error = None;
 
@@ -677,6 +679,7 @@ impl RelayAwareHttpClient {
     }
 
     fn selected_http_target(&self) -> Result<SelectedHttpTarget, HttpError> {
+        c2_config::ensure_owner_process()?;
         self.current.lock().clone().ok_or_else(|| {
             HttpError::InvalidInput("HTTP route target has not been acquired".into())
         })
@@ -1149,7 +1152,7 @@ mod tests {
                 .as_url(),
             data_url
         );
-        assert_eq!(HttpClientPool::instance().refcount(&data_url), 0);
+        assert_eq!(HttpClientPool::instance().unwrap().refcount(&data_url), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         registry_handle.abort();
         data_handle.abort();
@@ -1219,7 +1222,7 @@ mod tests {
                 .unwrap_err(),
             "relay_probe",
         );
-        assert_eq!(HttpClientPool::instance().refcount(&data_url), 0);
+        assert_eq!(HttpClientPool::instance().unwrap().refcount(&data_url), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         stall_probe.store(false, Ordering::SeqCst);
         client
@@ -1227,7 +1230,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(probes.load(Ordering::SeqCst), 2);
-        assert_eq!(HttpClientPool::instance().refcount(&data_url), 0);
+        assert_eq!(HttpClientPool::instance().unwrap().refcount(&data_url), 0);
         registry_handle.abort();
         data_handle.abort();
     }

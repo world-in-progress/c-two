@@ -3,6 +3,7 @@
 use crate::client::IpcError;
 use crate::sync_client::SyncClient;
 use c2_config::{ConnectDeadline, DomainLimits, IDLE_CONNECTION_TIMEOUT, LocalEndpointContext};
+use c2_config::{ensure_owner_process, is_forked_child};
 use c2_local::ConnectionObservation;
 use c2_mem::{DomainBudget, DomainSnapshot, MemPool};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -136,6 +137,9 @@ impl std::ops::Deref for ClientLease {
 
 impl Drop for PoolReference {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         if self.counted {
             self.references.release();
         }
@@ -291,6 +295,9 @@ struct FreshClient {
 }
 impl Drop for FreshClient {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         if self.published {
             self.record.finish();
         } else if let Some(client) = self.client.take() {
@@ -374,6 +381,9 @@ impl PendingConnectionOwner {
 
 impl Drop for PendingConnectionOwner {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         if !self.finished {
             self.finish(&Err(IpcError::Pool(
                 "client pool connection attempt interrupted".into(),
@@ -557,6 +567,7 @@ impl ClientPool {
     /// factory's frozen backing budget. Its retirement cannot seal another endpoint.
     #[doc(hidden)]
     pub fn fork_endpoint_scope(&self, deadline: ConnectDeadline) -> Result<Self, IpcError> {
+        ensure_owner_process()?;
         {
             let state = connect_lock(&self.state, deadline, "pool_scope_wait")?;
             if state.epoch.is_none() {
@@ -575,6 +586,9 @@ impl ClientPool {
     /// Seal a native endpoint's whole cache, including unsuccessful route preparations.
     #[doc(hidden)]
     pub fn deactivate_endpoint_scope(&self) {
+        if is_forked_child() {
+            return;
+        }
         let detached = {
             let mut state = self.state.lock();
             state.epoch = None;
@@ -590,6 +604,9 @@ impl ClientPool {
 
     #[doc(hidden)]
     pub async fn close_endpoint_scope(&self) {
+        if is_forked_child() {
+            return;
+        }
         self.deactivate_endpoint_scope();
         let records = self
             .state
@@ -608,6 +625,7 @@ impl ClientPool {
     }
 
     pub fn endpoint_context(&self) -> Result<&LocalEndpointContext, IpcError> {
+        ensure_owner_process()?;
         self.endpoint_context
             .as_ref()
             .map_err(|error| IpcError::Config(error.clone()))
@@ -628,6 +646,7 @@ impl ClientPool {
         address: &str,
         deadline: ConnectDeadline,
     ) -> Result<ClientLease, IpcError> {
+        ensure_owner_process()?;
         let epoch;
         let budget;
         let fresh;
@@ -786,6 +805,9 @@ impl ClientPool {
         result.map(|client| reference.into_lease(client))
     }
     pub fn release_if_same(&self, address: &str, client: &Arc<SyncClient>) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.state
             .lock()
             .entries
@@ -793,6 +815,9 @@ impl ClientPool {
             .is_some_and(|entry| Arc::ptr_eq(&entry.client, client) && entry.references.release())
     }
     pub fn discard_if_same(&self, address: &str, client: &Arc<SyncClient>) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.discard_if_same_with_deadline(address, client, ConnectDeadline::default())
             .unwrap_or(false)
     }
@@ -802,6 +827,7 @@ impl ClientPool {
         client: &Arc<SyncClient>,
         deadline: ConnectDeadline,
     ) -> Result<bool, IpcError> {
+        ensure_owner_process()?;
         let detached = {
             let mut state = connect_lock(&self.state, deadline, "pool_discard_wait")?;
             if !state
@@ -818,6 +844,9 @@ impl ClientPool {
         Ok(true)
     }
     pub fn sweep_expired(&self) {
+        if is_forked_child() {
+            return;
+        }
         Self::sweep_expired_state(&self.state, self.grace_period);
     }
 
@@ -871,6 +900,9 @@ impl ClientPool {
         }
     }
     pub fn prepare_seal(&self, deadline: Instant) -> Option<ClientPoolSeal<'_>> {
+        if is_forked_child() {
+            return None;
+        }
         self.state
             .try_lock_until(deadline)
             .map(|state| ClientPoolSeal {
@@ -892,6 +924,14 @@ impl ClientPool {
         timeout: Duration,
         observed: &mut ObservedCloses,
     ) -> ClientCacheCloseReport {
+        if let Err(error) = ensure_owner_process() {
+            return ClientCacheCloseReport {
+                detached: 0,
+                unconfirmed: Vec::new(),
+                error: Some(error.to_string()),
+                abnormal: Vec::new(),
+            };
+        }
         let deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(Instant::now);
@@ -948,9 +988,15 @@ impl ClientPool {
         report
     }
     pub fn active_count(&self) -> usize {
+        if is_forked_child() {
+            return 0;
+        }
         self.state.lock().entries.len()
     }
     pub fn refcount(&self, address: &str) -> usize {
+        if is_forked_child() {
+            return 0;
+        }
         self.state
             .lock()
             .entries
@@ -958,12 +1004,18 @@ impl ClientPool {
             .map_or(0, |entry| entry.references.count.load(Ordering::Acquire))
     }
     pub fn has_client(&self, address: &str) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.state.lock().entries.contains_key(address)
     }
 }
 
 impl Drop for ClientPool {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         if let Some(sweeper) = self.sweeper.get_mut().take() {
             sweeper.abort();
         }

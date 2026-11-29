@@ -3,6 +3,7 @@
 //! Performs handshake, then multiplexes concurrent requests over
 //! a single local connection using request IDs.
 
+use c2_config::{ensure_owner_process, is_forked_child};
 use parking_lot::{Mutex as StdMutex, RwLock};
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -261,6 +262,9 @@ impl RequestBlock {
 }
 impl Drop for RequestBlock {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         if let Some(handle) = self.handle.get_mut().take() {
             self.pool.write().release_handle(handle);
         }
@@ -357,6 +361,7 @@ impl IpcCallControl {
 /// IPC client error.
 #[derive(Debug)]
 pub enum IpcError {
+    ForkedProcess(c2_config::ForkedProcessError),
     /// Call-site policy rejected this unpublished call. Retains the canonical
     /// code, message, and details; it is not a connection or route failure.
     LocalCallRejected(C2Error),
@@ -410,9 +415,16 @@ pub enum IpcError {
     PoolRetired,
 }
 
+impl From<c2_config::ForkedProcessError> for IpcError {
+    fn from(error: c2_config::ForkedProcessError) -> Self {
+        Self::ForkedProcess(error)
+    }
+}
+
 impl std::fmt::Display for IpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ForkedProcess(error) => error.fmt(f),
             Self::LocalCallRejected(error) => write!(f, "IPC local call rejected: {error}"),
             Self::CallRejected(error) => write!(f, "IPC call not executed: {error}"),
             Self::Io(e) | Self::Connect(e) => write!(f, "IPC I/O error: {e}"),
@@ -470,6 +482,7 @@ impl IpcError {
 impl std::error::Error for IpcError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::ForkedProcess(error) => Some(error),
             Self::Io(error) | Self::Connect(error) => Some(error),
             Self::ResponseFailure(error) => Some(error.as_ref()),
             _ => None,
@@ -687,14 +700,23 @@ impl RouteDirectory {
     }
 
     fn route_table(&self, name: &str) -> Option<MethodTable> {
+        if is_forked_child() {
+            return None;
+        }
         self.routes.get(name).cloned()
     }
 
     fn has_route(&self, name: &str) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.routes.contains_key(name)
     }
 
     fn route_names(&self) -> Vec<String> {
+        if is_forked_child() {
+            return Vec::new();
+        }
         self.routes.keys().cloned().collect()
     }
 
@@ -858,6 +880,9 @@ impl SendGuard {
 }
 impl Drop for SendGuard {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         let (unpublished, rid) = {
             let mut state = self.state.lock();
             (state.cancel(), state.request_id())
@@ -1205,6 +1230,7 @@ impl IpcClient {
 
     /// Resolve a new role-domain budget from explicit limits.
     pub fn with_limits(address: &str, limits: DomainLimits) -> Result<Self, IpcError> {
+        ensure_owner_process()?;
         limits
             .validate()
             .map_err(|error| IpcError::Config(error.to_string()))?;
@@ -1213,6 +1239,7 @@ impl IpcClient {
 
     /// Create a new IPC client from an address whose pools charge `budget`.
     pub fn with_budget(address: &str, budget: DomainBudget) -> Result<Self, IpcError> {
+        ensure_owner_process()?;
         Self::from_address_and_budget(address, budget)
     }
 
@@ -1233,6 +1260,7 @@ impl IpcClient {
     /// budget. The caller resolves the endpoint context; this transport never
     /// reads environment roots.
     pub fn with_endpoint(endpoint: LocalEndpoint) -> Result<Self, IpcError> {
+        ensure_owner_process()?;
         Self::with_endpoint_and_budget_inner(
             Ok(endpoint),
             DomainBudget::from_limits(&DomainLimits::default()),
@@ -1244,6 +1272,7 @@ impl IpcClient {
         endpoint: LocalEndpoint,
         budget: DomainBudget,
     ) -> Result<Self, IpcError> {
+        ensure_owner_process()?;
         Self::with_endpoint_and_budget_inner(Ok(endpoint), budget)
     }
 
@@ -1291,6 +1320,7 @@ impl IpcClient {
 
     /// The endpoint frozen at construction, retained across close and reconnect.
     pub fn local_endpoint(&self) -> Result<&LocalEndpoint, IpcError> {
+        ensure_owner_process()?;
         self.endpoint
             .as_ref()
             .map_err(|error| IpcError::Config(error.clone()))
@@ -1358,6 +1388,7 @@ impl IpcClient {
         &mut self,
         deadline: ConnectDeadline,
     ) -> Result<(), IpcError> {
+        ensure_owner_process()?;
         CONNECT_OPERATION_DEADLINE
             .scope(deadline, self.connect_attempt(deadline))
             .await
@@ -1953,6 +1984,7 @@ impl IpcClient {
         call_id: &str,
         metadata: &CallMetadata,
     ) -> Result<ResponseData, crate::IpcCallError> {
+        ensure_owner_process().map_err(|error| pre_dispatch_call_error(error.into()))?;
         self.receive_recovery(binding, method_name, call_id, None, metadata)
             .await
     }
@@ -2015,6 +2047,7 @@ impl IpcClient {
         timeout: std::time::Duration,
         metadata: &CallMetadata,
     ) -> Result<rpc::WireCallOutcome, IpcError> {
+        ensure_owner_process()?;
         self.query_call_identity_with_deadline(
             identity,
             call_id,
@@ -2112,6 +2145,7 @@ impl IpcClient {
         &self,
         data_size: usize,
     ) -> Result<Option<c2_mem::WritableSlab>, IpcError> {
+        ensure_owner_process()?;
         if data_size as u64 <= SHM_THRESHOLD || !self.negotiated_shm_request.load(Ordering::Acquire)
         {
             return Ok(None);
@@ -2153,6 +2187,7 @@ impl IpcClient {
         control: &IpcCallControl,
         metadata: &CallMetadata,
     ) -> Result<ResponseData, crate::IpcCallError> {
+        ensure_owner_process().map_err(|error| pre_dispatch_call_error(error.into()))?;
         let (method_idx, identity, max_payload_size) = binding
             .call_target_for(method_name)
             .map_err(pre_dispatch_call_error)?;
@@ -2229,6 +2264,7 @@ impl IpcClient {
     where
         B: AsRef<[u8]> + Send + 'static,
     {
+        ensure_owner_process().map_err(|error| pre_dispatch_call_error(error.into()))?;
         let (method_idx, identity, max_payload_size) = binding
             .call_target_for(method_name)
             .map_err(pre_dispatch_call_error)?;
@@ -2356,6 +2392,7 @@ impl IpcClient {
         B: AsRef<[u8]> + Send + 'static,
         E: Display + Send + 'static,
     {
+        ensure_owner_process().map_err(|error| pre_dispatch_call_error(error.into()))?;
         let (method_idx, identity, max_payload_size) = binding
             .call_target_for(method_name)
             .map_err(pre_dispatch_call_error)?;
@@ -3194,11 +3231,17 @@ impl IpcClient {
 
     /// Get the method table for a route.
     pub fn route_table(&self, name: &str) -> Option<MethodTable> {
+        if is_forked_child() {
+            return None;
+        }
         self.route_directory.read().route_table(name)
     }
 
     /// Whether the cached route table contains a route.
     pub fn has_route(&self, name: &str) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.route_directory.read().has_route(name)
     }
 
@@ -3207,6 +3250,7 @@ impl IpcClient {
         &self,
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<(), IpcError> {
+        ensure_owner_process()?;
         c2_contract::validate_expected_route_contract(expected)
             .map_err(|err| IpcError::ContractMismatch(err.to_string()))?;
         let table = connect_directory_read(&self.route_directory)?
@@ -3297,6 +3341,7 @@ impl IpcClient {
 
     /// Rebuild the route directory from the connected server catalog.
     pub async fn rebuild_route_catalog(&self) -> Result<(), IpcError> {
+        ensure_owner_process()?;
         self.rebuild_route_directory().await
     }
 
@@ -3305,6 +3350,7 @@ impl IpcClient {
         &self,
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<(), IpcError> {
+        ensure_owner_process()?;
         self.lookup_route_contract(expected).await
     }
 
@@ -3314,6 +3360,7 @@ impl IpcClient {
         expected: &c2_contract::ExpectedRouteContract,
         deadline: ConnectDeadline,
     ) -> Result<RouteBinding, IpcError> {
+        ensure_owner_process()?;
         with_connect_deadline(deadline, "route_acquire", self.acquire_route(expected)).await
     }
 
@@ -3322,6 +3369,7 @@ impl IpcClient {
         &self,
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<RouteBinding, IpcError> {
+        ensure_owner_process()?;
         let mut delays = ROUTE_PUBLICATION_LOOKUP_RETRY_DELAYS_MS.iter();
         loop {
             self.lookup_route_contract_for_acquire(expected).await?;
@@ -3347,6 +3395,7 @@ impl IpcClient {
         &self,
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<RouteRecordWire, IpcError> {
+        ensure_owner_process()?;
         c2_contract::validate_expected_route_contract(expected)
             .map_err(|err| IpcError::ContractMismatch(err.to_string()))?;
         let response = self
@@ -3391,6 +3440,9 @@ impl IpcClient {
 
     /// CRM tag advertised by a route, if present.
     pub fn route_contract(&self, route_name: &str) -> Option<c2_contract::ExpectedRouteContract> {
+        if is_forked_child() {
+            return None;
+        }
         self.route_directory
             .read()
             .route_table(route_name)
@@ -3406,6 +3458,9 @@ impl IpcClient {
 
     /// Maximum logical payload size advertised by a route, if present.
     pub fn route_max_payload_size(&self, route_name: &str) -> Option<u64> {
+        if is_forked_child() {
+            return None;
+        }
         self.route_directory
             .read()
             .route_table(route_name)
@@ -3423,6 +3478,7 @@ impl IpcClient {
         route_name: &str,
         registration_token: &str,
     ) -> Result<PendingRouteAttestation, IpcError> {
+        ensure_owner_process()?;
         let payload = encode_pending_route_attestation_request(route_name, registration_token)
             .map_err(IpcError::Protocol)?;
         let payload = self
@@ -3442,10 +3498,16 @@ impl IpcClient {
 
     /// Get all route names.
     pub fn route_names(&self) -> Vec<String> {
+        if is_forked_child() {
+            return Vec::new();
+        }
         self.route_directory.read().route_names()
     }
 
     pub fn is_connected(&self) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.driver
             .read()
             .as_ref()
@@ -3455,6 +3517,9 @@ impl IpcClient {
     /// The current physical connection, including its terminal record. This
     /// does not connect/reconnect; a client with no physical connection has None.
     pub fn connection_observation(&self) -> Option<ConnectionObservation> {
+        if is_forked_child() {
+            return None;
+        }
         self.connection
             .read()
             .as_ref()
@@ -3463,6 +3528,9 @@ impl IpcClient {
 
     /// Close the client.
     pub async fn close(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         self.close_shared().await;
     }
 
@@ -3471,10 +3539,16 @@ impl IpcClient {
     /// Deactivate business admission and observe the original connection.
     /// A timeout leaves its writer, remote reads and loans with their driver.
     pub async fn close_shared(&self) {
+        if is_forked_child() {
+            return;
+        }
         let _ = self.close_shared_bounded(DEFAULT_CLOSE_TIMEOUT).await;
     }
 
     pub async fn close_shared_bounded(&self, timeout: std::time::Duration) -> bool {
+        if is_forked_child() {
+            return false;
+        }
         self.deactivate();
         let closed = match self.connection_observation() {
             Some(observation) => observation.wait_closed(Some(timeout)).await.is_some(),
@@ -3488,6 +3562,9 @@ impl IpcClient {
 
     /// Stop new calls and loans while sent calls finish on this connection.
     pub fn deactivate(&self) {
+        if is_forked_child() {
+            return;
+        }
         if let Some(conn) = self.driver.read().as_ref() {
             conn.deactivate();
         }
@@ -3548,6 +3625,9 @@ impl IpcClient {
 
 impl Drop for IpcClient {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         self.deactivate();
     }
 }
@@ -3613,6 +3693,9 @@ struct ReceiveCleanup {
 }
 impl Drop for ReceiveCleanup {
     fn drop(&mut self) {
+        if is_forked_child() {
+            return;
+        }
         if !self.finished {
             self.registry.cleanup_connection(self.conn_id);
             self.conn

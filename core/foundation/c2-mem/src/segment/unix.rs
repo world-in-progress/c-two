@@ -26,6 +26,7 @@ impl ShmRegion {
     ///
     /// The caller is responsible for any size rounding (e.g. page-align).
     pub fn create(name: &str, size: usize) -> Result<Self, String> {
+        c2_config::ensure_owner_process().map_err(|error| error.to_string())?;
         if size == 0 || size > isize::MAX as usize {
             return Err("shared memory size must be between 1 and isize::MAX".to_string());
         }
@@ -166,6 +167,7 @@ impl Drop for ShmRegion {
         unsafe {
             libc::munmap(self.base as *mut libc::c_void, self.size);
             if self.is_owner
+                && !c2_config::is_forked_child()
                 && let Ok(c_name) = CString::new(self.name.as_str())
             {
                 libc::shm_unlink(c_name.as_ptr());

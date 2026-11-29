@@ -32,6 +32,8 @@ to one default :class:`Runtime`; explicit instances use the same implementation.
 """
 from __future__ import annotations
 
+from c_two import _native
+
 import atexit
 import logging
 import signal
@@ -108,6 +110,7 @@ def _connect_native_call(operation, *args, **kwargs):
 @contextmanager
 def _connect_lock(lock, connect_attempt, stage: str):
     """The native attempt owns timing; Python only releases its acquired lock."""
+    _native.ensure_owner_process()
     if connect_attempt is None:
         lock.acquire()
     else:
@@ -156,9 +159,13 @@ class Runtime:
     ``shutdown`` preserves the existing session-replacement behavior, so this
     object can be configured and used again. Endpoint directories remain owned
     by their caller; Runtime never removes them.
+
+    Constructing a Runtime binds C-Two to the current process. Use spawn,
+    fork before initializing C-Two, or exec after fork.
     """
 
     def __init__(self) -> None:
+        _native.ensure_owner_process()
         from c_two._native import RuntimeSession
 
         self._lock = threading.Lock()
@@ -171,6 +178,7 @@ class Runtime:
 
     def set_local_endpoint(self, *, root: str | None = None) -> None:
         """Forward the code root to Core's endpoint resolver."""
+        _native.ensure_owner_process()
         if root is not None and not isinstance(root, str):
             raise TypeError('root must be a str or None')
         with self._lock:
@@ -178,6 +186,7 @@ class Runtime:
 
     def set_relay_anchor(self, address: str | None) -> None:
         """Set the relay anchor override or clear it with None."""
+        _native.ensure_owner_process()
         if isinstance(address, str):
             address = address.strip()
             if not address:
@@ -216,6 +225,7 @@ class Runtime:
         Omitted fields keep their overrides. Pass ``admission_hook=None`` to clear
         the hook or pass the same callable again to keep it on a frozen Host.
         """
+        _native.ensure_owner_process()
         self._runtime_session.update_server_config(
             _UNSET, server_id, startup_timeout, max_payload_size, max_execution_workers,
             memory_budget_bytes, file_spill_budget_bytes, max_outstanding_calls,
@@ -230,6 +240,7 @@ class Runtime:
         max_outstanding_calls: int | None | _Unset = _UNSET,
     ) -> None:
         """Update client capacity. Omitted fields keep their overrides; None inherits."""
+        _native.ensure_owner_process()
         self._runtime_session.update_client_config(
             _UNSET, memory_budget_bytes, file_spill_budget_bytes, max_outstanding_calls,
         )
@@ -246,6 +257,7 @@ class Runtime:
 
     @contextmanager
     def _active_binding(self):
+        _native.ensure_owner_process()
         with self._lock:
             session = self._runtime_session
             if not session.retired:
@@ -257,25 +269,30 @@ class Runtime:
 
     def start(self) -> None:
         """Start this instance's Host and await its native readiness/PONG."""
+        _native.ensure_owner_process()
         with self._active_binding():
             self._ensure_server_bridge().start()
 
     def local_endpoint_context(self):
         """Read this instance's native context without creating or freezing it."""
+        _native.ensure_owner_process()
         with self._lock:
             return self._runtime_session.local_endpoint_context()
 
     def connection_events(self):
         """Subscribe to this session's native physical connection events."""
+        _native.ensure_owner_process()
         with self._lock:
             return self._runtime_session.connection_events()
 
     def memory_stats(self) -> MemoryStats:
         """Observe role-domain memory and local holds."""
+        _native.ensure_owner_process()
         return self._runtime_session.memory_stats()
 
     def call_execution_snapshot(self) -> CallExecutionSnapshot:
         """Observe role-domain operation slots."""
+        _native.ensure_owner_process()
         return self._runtime_session.call_execution_snapshot()
 
     def register(
@@ -321,6 +338,7 @@ class Runtime:
             The registration handle. The Runtime keeps the route alive;
             dropping the returned object never unregisters it.
         """
+        _native.ensure_owner_process()
         crm_contract_identity(crm_class)
         validate_resource_conformance(
             crm_class,
@@ -452,6 +470,7 @@ class Runtime:
             A CRM instance with ``.client`` set to an
             :class:`CRMProxy`.
         """
+        _native.ensure_owner_process()
         from c_two._native import ConnectAttempt
 
         attempt = _connect_native_call(ConnectAttempt, timeout_seconds=timeout)
@@ -459,6 +478,7 @@ class Runtime:
 
     def _connect(self, crm_class: type[CRM], *, name: str, address: str | None, attempt) -> CRM:
         # Module-level connect creates this same attempt before the default lock.
+        _native.ensure_owner_process()
         _connect_native_call(attempt.check, 'python_contract')
         expected_contract = crm_contract(crm_class)
         topic_bindings = {
@@ -618,6 +638,7 @@ class Runtime:
         name:
             The routing name used during :func:`register`.
         """
+        _native.ensure_owner_process()
         with self._lock:
             server = self._server
         if server is None:
@@ -630,25 +651,30 @@ class Runtime:
 
     def server_address(self) -> str | None:
         """IPC address of the auto-created server, or ``None``."""
+        _native.ensure_owner_process()
         return self._runtime_session.server_address
 
     def server_id(self) -> str | None:
         """Server identity of the auto-created server, or ``None``."""
+        _native.ensure_owner_process()
         return self._runtime_session.server_id
 
     def server_credential(self) -> EndpointCredential | None:
         """Credential captured from the bound listener, if one is present."""
+        _native.ensure_owner_process()
         return self._runtime_session.server_credential
 
     @property
     def names(self) -> list[str]:
         """List of currently registered routing names."""
+        _native.ensure_owner_process()
         with self._lock:
             server = self._server
         return server.names if server is not None else []
 
     def shutdown(self, *, timeout: float = 30.0) -> ShutdownOutcome:
         """Consume native shutdown; retain the session until Core proves completion."""
+        _native.ensure_owner_process()
         with self._lock:
             server = self._server
             runtime_session = self._runtime_session
@@ -727,6 +753,7 @@ class Runtime:
             Maximum seconds this caller waits for shutdown after a signal.
             The native cleanup continues when the budget expires.
         """
+        _native.ensure_owner_process()
         self._runtime_session.validate_shutdown_timeout(shutdown_timeout)
         if self._serve_stop is not None:
             return  # idempotent
@@ -798,6 +825,7 @@ class Runtime:
 
     def _native_host_terminated(self) -> bool:
         """Whether the Core host reached its structured terminal outcome."""
+        _native.ensure_owner_process()
         with self._lock:
             server = self._server
         if server is None:
@@ -833,10 +861,12 @@ class Runtime:
 
     def lifecycle_snapshot(self) -> LifecycleSnapshot | None:
         """Read the current native Host lifecycle, if any."""
+        _native.ensure_owner_process()
         return self._runtime_session.native_lifecycle_snapshot()
 
     def shutdown_outcome(self) -> ShutdownOutcome | None:
         """Read the current native Host terminal outcome, if any."""
+        _native.ensure_owner_process()
         return self._runtime_session.native_terminal_outcome()
 
 
@@ -849,6 +879,7 @@ _default_runtime_lock = threading.Lock()
 
 
 def _get_default_runtime(*, connect_attempt=None) -> Runtime:
+    _native.ensure_owner_process()
     global _default_runtime
     if _default_runtime is None:
         with _connect_lock(_default_runtime_lock, connect_attempt, 'registry_init_wait'):
@@ -860,6 +891,8 @@ def _get_default_runtime(*, connect_attempt=None) -> Runtime:
 
 
 def _reset_default_runtime() -> None:
+    if _native.is_forked_child():
+        return
     global _default_runtime
     with _default_runtime_lock:
         instance = _default_runtime
@@ -978,6 +1011,7 @@ def close(crm: object) -> None:
 
     The proxy carries its own native client and release callback.
     """
+    _native.ensure_owner_process()
     proxy = getattr(crm, 'client', None)
     if not isinstance(proxy, CRMProxy):
         raise TypeError('cc.close() requires a connected CRM instance')

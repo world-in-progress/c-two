@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use c2_config::{CallMetadata, CallOptions, ConnectDeadline, ConnectOptions};
+use c2_config::{
+    CallMetadata, CallOptions, ConnectDeadline, ConnectOptions, ensure_owner_process,
+    is_forked_child,
+};
 use c2_http::client::{HttpCallControl, HttpResponseStream, HttpStreamCancellation};
 use c2_ipc::IpcCallControl;
 
@@ -47,6 +50,7 @@ pub enum Connect {
 
 /// The transport path selected and verified before a [`Client`] is returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum ObservedPath {
     DirectIpc,
     ExplicitRelay,
@@ -127,6 +131,7 @@ struct ClientConnection {
     runtime: Runtime,
     acquire: ClientAcquire,
     current: RwLock<Arc<ClientTarget>>,
+    observed_path: AtomicU8,
     refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -353,7 +358,14 @@ impl ClientConnection {
                     deadline,
                     || Arc::new(target),
                 )?;
-                let previous = std::mem::replace(&mut *owner.current.write(), target.clone());
+                let previous = {
+                    let mut current = owner.current.write();
+                    let previous = std::mem::replace(&mut *current, target.clone());
+                    owner
+                        .observed_path
+                        .store(target.observed_path as u8, Ordering::Relaxed);
+                    previous
+                };
                 drop(previous);
                 Ok(target)
             })
@@ -398,6 +410,9 @@ impl fmt::Debug for Client {
 impl Client {
     #[doc(hidden)]
     pub fn ipc_server_identity(&self) -> Option<c2_wire::handshake::ServerIdentity> {
+        if is_forked_child() {
+            return None;
+        }
         match &self.inner.current.read().transport {
             ClientInner::Ipc(client) => client.client.server_identity().cloned(),
             ClientInner::Http(..) => None,
@@ -407,6 +422,7 @@ impl Client {
     /// Observe this physical IPC connection without connecting or reconnecting.
     /// Other logical views may share it; closing one view need not end it.
     pub fn connection_observation(&self) -> Result<c2_local::ConnectionObservation, Error> {
+        ensure_owner_process()?;
         match &self.inner.current.read().transport {
             ClientInner::Ipc(client) => client.client.connection_observation().ok_or_else(|| {
                 c2_error::C2Error::new(
@@ -428,7 +444,15 @@ impl Client {
     }
 
     pub fn observed_path(&self) -> ObservedPath {
-        self.inner.current.read().observed_path
+        match self.inner.observed_path.load(Ordering::Relaxed) {
+            path if path == ObservedPath::DirectIpc as u8 => ObservedPath::DirectIpc,
+            path if path == ObservedPath::ExplicitRelay as u8 => ObservedPath::ExplicitRelay,
+            path if path == ObservedPath::RelayAwareLocalIpc as u8 => {
+                ObservedPath::RelayAwareLocalIpc
+            }
+            path if path == ObservedPath::RelayAwareRelay as u8 => ObservedPath::RelayAwareRelay,
+            _ => unreachable!("only a published ObservedPath is stored"),
+        }
     }
 
     /// Immutable policy view sharing the exact route and connection acquisition.
@@ -505,6 +529,7 @@ impl Client {
         budget: CallBudget,
         call_id: Option<&str>,
     ) -> Result<PreparedCall, Error> {
+        ensure_owner_process()?;
         let target = self.inner.current.read().clone();
         self.prepare_unary(method, budget, target, call_id)
     }
@@ -543,6 +568,7 @@ impl Client {
 
     #[doc(hidden)]
     pub fn begin_recover(&self, method: &str, call_id: &str) -> Result<EncodedCall, Error> {
+        ensure_owner_process()?;
         validate_call_id(call_id)?;
         let target = self.inner.current.read().clone();
         let budget = CallBudget::new(self.options.clone(), target.path_default)?;
@@ -553,6 +579,7 @@ impl Client {
 
     /// Read the bound registration's current snapshot without taking a business slot.
     pub fn query_call(&self, call_id: &str) -> Result<CallOutcome, Error> {
+        ensure_owner_process()?;
         validate_call_id(call_id)?;
         let target = self.inner.current.read().clone();
         let budget = CallBudget::new(self.options.clone(), target.path_default)?;
@@ -617,6 +644,7 @@ impl Client {
         method: &str,
         budget: CallBudget,
     ) -> Result<PreparedCall, Error> {
+        ensure_owner_process()?;
         self.prepare_with_budget(method, budget, self.inner.current.read().clone(), true)
     }
 
@@ -641,6 +669,7 @@ impl Client {
         options: crate::SubscribeOptions,
         call_options: CallOptions,
     ) -> Result<crate::CoreTopicSubscription, Error> {
+        ensure_owner_process()?;
         let runtime = crate::call_execution::shared_executor()?;
         runtime.block_on(self.subscribe_async(topic, options, call_options))
     }
@@ -652,6 +681,7 @@ impl Client {
         options: crate::SubscribeOptions,
         call_options: CallOptions,
     ) -> Result<crate::CoreTopicSubscription, Error> {
+        ensure_owner_process()?;
         c2_contract::validate_contract_text_field("topic_name", topic).map_err(|error| {
             Error::Semantic(c2_error::C2Error::new(
                 c2_error::ErrorCode::ProtocolViolation,
@@ -862,6 +892,7 @@ impl PreparedCall {
 
     #[doc(hidden)]
     pub async fn charge_input_async(&mut self, nbytes: u64) -> Result<(), Error> {
+        ensure_owner_process()?;
         self.preparing.charge_input_async(nbytes).await
     }
 
@@ -870,6 +901,7 @@ impl PreparedCall {
     /// charge the resulting length; this checks the original deadline. It is
     /// not a hard-real-time guarantee for synchronous user serialization.
     pub fn charge_input(&mut self, nbytes: u64) -> Result<(), Error> {
+        ensure_owner_process()?;
         self.preparing.charge_input(nbytes)
     }
 
@@ -877,6 +909,7 @@ impl PreparedCall {
     /// A slab attempt replaces any provisional byte reservation. If it falls
     /// back, the normal input charge must precede owned materialization.
     pub fn try_alloc_request_slab(&mut self, nbytes: usize) -> Result<Option<WritableSlab>, Error> {
+        ensure_owner_process()?;
         self.preparing
             .scope()
             .check_pre_dispatch()
@@ -902,6 +935,7 @@ impl PreparedCall {
 
     /// Hand off an already encoded slab, whose SHM backing is already charged.
     pub fn encode_slab(mut self, slab: WritableSlab) -> Result<EncodedCall, Error> {
+        ensure_owner_process()?;
         self.preparing
             .scope()
             .check_pre_dispatch()
@@ -926,6 +960,7 @@ impl PreparedCall {
     where
         M: FnOnce() -> Result<Vec<u8>, Error> + Send + 'static,
     {
+        ensure_owner_process()?;
         self.charge_input(
             u64::try_from(nbytes)
                 .map_err(|_| LifecycleError::Configuration("input length exceeds u64".into()))?,
@@ -947,6 +982,7 @@ impl PreparedCall {
     /// Borrowed entry: charge before making the owned native copy.
     /// Rust cannot hand a borrowed slice to a detached continuation.
     pub fn encode_slice(mut self, request: &[u8]) -> Result<EncodedCall, Error> {
+        ensure_owner_process()?;
         self.charge_input(
             u64::try_from(request.len())
                 .map_err(|_| LifecycleError::Configuration("input length exceeds u64".into()))?,
@@ -1010,6 +1046,7 @@ impl EncodedCall {
     }
 
     pub fn stream(self) -> Result<CoreResponseStream, Error> {
+        ensure_owner_process()?;
         let (started, scope, cancellation, http_cancellation) =
             self.start_stream(false, c2_ipc::IpcStreamCancellation::new())?;
         Ok(CoreResponseStream::new(
@@ -1066,6 +1103,7 @@ impl EncodedCall {
         ),
         Error,
     > {
+        ensure_owner_process()?;
         let PreparedCall {
             mut preparing,
             inner,
@@ -1156,6 +1194,7 @@ impl EncodedCall {
     }
 
     pub fn call_owned(self) -> Result<Vec<u8>, Error> {
+        ensure_owner_process()?;
         let call_id = self.prepared.unary_mode.call_id().cloned();
         self.start_unary(false, |response, _| match response {
             UnaryResponse::Ipc(response) => response
@@ -1168,6 +1207,7 @@ impl EncodedCall {
     }
 
     pub fn call_held(self) -> Result<HeldResponse, Error> {
+        ensure_owner_process()?;
         let call_id = self.prepared.unary_mode.call_id().cloned();
         self.start_held(false)?
             .wait()
@@ -1213,6 +1253,7 @@ impl EncodedCall {
         original: bool,
         finish: fn(UnaryResponse, &DomainBudget) -> Result<R, Error>,
     ) -> Result<crate::call_execution::ExecutingCall<R>, Error> {
+        ensure_owner_process()?;
         let PreparedCall {
             preparing,
             inner,
@@ -1619,6 +1660,9 @@ impl EndpointAcquisition {
 
 impl NativeEndpointContext {
     pub fn deactivate(&self) {
+        if is_forked_child() {
+            return;
+        }
         self.source.pool.deactivate_endpoint_scope();
     }
     pub async fn close(&self) {
@@ -1629,6 +1673,7 @@ impl NativeEndpointContext {
         expected: ExpectedRouteContract,
         attempt: &crate::ConnectAttempt,
     ) -> Result<Client, Error> {
+        ensure_owner_process()?;
         validate_expected_route_contract(&expected)?;
         self.source.runtime.ensure_active_with_attempt(attempt)?;
         let acquire = ClientAcquire::Endpoint(self.source.clone());
@@ -1650,6 +1695,7 @@ impl Runtime {
         expected_identity: Option<c2_wire::handshake::ServerIdentity>,
         attempt: &crate::ConnectAttempt,
     ) -> Result<NativeEndpointContext, Error> {
+        ensure_owner_process()?;
         c2_config::LocalEndpoint::validate_address(address)
             .map_err(|error| LifecycleError::Configuration(error.to_string()))?;
         let pool_domain = self
@@ -1678,6 +1724,7 @@ impl Runtime {
         mode: Connect,
         options: ConnectOptions,
     ) -> Result<Client, Error> {
+        ensure_owner_process()?;
         let attempt = crate::ConnectAttempt::start(options)?;
         self.connect_with_attempt(expected, mode, &attempt)
     }
@@ -1690,6 +1737,7 @@ impl Runtime {
         mode: Connect,
         attempt: &crate::ConnectAttempt,
     ) -> Result<Client, Error> {
+        ensure_owner_process()?;
         (|| {
             let deadline = attempt.deadline();
             crate::connect_deadline::check(deadline, "connect_start")?;
@@ -1743,6 +1791,7 @@ impl Runtime {
                 expected,
                 runtime: self.clone(),
                 acquire,
+                observed_path: AtomicU8::new(target.observed_path as u8),
                 current: RwLock::new(Arc::new(target)),
                 refresh: Arc::new(tokio::sync::Mutex::new(())),
             }),
@@ -2017,7 +2066,8 @@ fn retain_local_ipc_cause(mut resolution: Error, direct: &Error) -> Error {
 fn local_candidate_failure_is_terminal(error: &Error) -> bool {
     matches!(
         error,
-        Error::ProtocolVersionMismatch { .. } | Error::Lifecycle(LifecycleError::RuntimeRetired)
+        Error::ProtocolVersionMismatch { .. }
+            | Error::Lifecycle(LifecycleError::RuntimeRetired | LifecycleError::ForkedProcess(_))
     ) || matches!(
         error,
         Error::Semantic(error)

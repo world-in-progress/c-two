@@ -221,6 +221,9 @@ impl AsRef<[u8]> for WritableSlab {
 
 impl Drop for WritableSlab {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         if let Some(handle) = self.handle.take() {
             self.pool.write().release_handle(handle);
         }
@@ -374,6 +377,9 @@ impl Clone for SealedShmBlock {
 
 impl Drop for SealedShmBlock {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         self.inner.release_one();
     }
 }

@@ -269,6 +269,9 @@ impl PeerRead {
 
 impl Drop for PeerRead {
     fn drop(&mut self) {
+        if c2_config::is_forked_child() {
+            return;
+        }
         let Some(cache) = self.cache.upgrade() else {
             return;
         };
