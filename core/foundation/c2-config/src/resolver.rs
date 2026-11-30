@@ -24,6 +24,10 @@ const OUTCOME_MAX_ENTRIES: &str = "C2_OUTCOME_MAX_ENTRIES";
 const OUTCOME_MAX_RETAINED_BYTES: &str = "C2_OUTCOME_MAX_RETAINED_BYTES";
 const RELAY_BIND: &str = "C2_RELAY_BIND";
 const RELAY_EDGE_BIND: &str = "C2_RELAY_EDGE_BIND";
+const RELAY_EDGE_MAX_CONNECTIONS: &str = "C2_RELAY_EDGE_MAX_CONNECTIONS";
+const RELAY_EDGE_MAX_CONCURRENT_STREAMS: &str = "C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS";
+const RELAY_EDGE_IDLE_TIMEOUT_SECS: &str = "C2_RELAY_EDGE_IDLE_TIMEOUT_SECS";
+const RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS: &str = "C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS";
 const RELAY_TLS_CERT: &str = "C2_RELAY_TLS_CERT";
 const RELAY_TLS_KEY: &str = "C2_RELAY_TLS_KEY";
 const RELAY_TLS_AUTO: &str = "C2_RELAY_TLS_AUTO";
@@ -61,6 +65,10 @@ const ENV_KEYS: &[&str] = &[
     OUTCOME_MAX_RETAINED_BYTES,
     RELAY_BIND,
     RELAY_EDGE_BIND,
+    RELAY_EDGE_MAX_CONNECTIONS,
+    RELAY_EDGE_MAX_CONCURRENT_STREAMS,
+    RELAY_EDGE_IDLE_TIMEOUT_SECS,
+    RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS,
     RELAY_TLS_CERT,
     RELAY_TLS_KEY,
     RELAY_TLS_AUTO,
@@ -194,6 +202,28 @@ impl EnvCatalog {
         Ok(self.raw(key)?.and_then(nonempty))
     }
 
+    fn positive_timeout(
+        &self,
+        key: &str,
+        explicit: Option<f64>,
+    ) -> Result<Option<Duration>, ConfigError> {
+        let invalid = || ConfigError::new(format!("{key} must be a positive timeout in seconds"));
+        let seconds = match explicit {
+            Some(seconds) => seconds,
+            None => {
+                let Some(value) = self.raw(key)? else {
+                    return Ok(None);
+                };
+                value.trim().parse().map_err(|_| invalid())?
+            }
+        };
+        let timeout = crate::timeout_from_seconds(seconds).map_err(|_| invalid())?;
+        if timeout.is_zero() {
+            return Err(invalid());
+        }
+        Ok(Some(timeout))
+    }
+
     fn integer<T: FromStr>(
         &self,
         key: &str,
@@ -276,6 +306,10 @@ pub struct BridgeConfigOverrides {
 #[derive(Clone, Default)]
 pub struct RelayConfigOverrides {
     pub bind: Option<String>,
+    pub edge_max_connections: Option<usize>,
+    pub edge_max_concurrent_streams: Option<u32>,
+    pub edge_idle_timeout_secs: Option<f64>,
+    pub request_body_idle_timeout_secs: Option<f64>,
     pub edge_bind: Option<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -508,6 +542,27 @@ impl ConfigResolver {
         let config = RelayConfig {
             bind,
             edge_bind: text(overrides.edge_bind, RELAY_EDGE_BIND)?,
+            edge_max_connections: catalog
+                .integer(RELAY_EDGE_MAX_CONNECTIONS, overrides.edge_max_connections)?
+                .unwrap_or(defaults.edge_max_connections),
+            edge_max_concurrent_streams: catalog
+                .integer(
+                    RELAY_EDGE_MAX_CONCURRENT_STREAMS,
+                    overrides.edge_max_concurrent_streams,
+                )?
+                .unwrap_or(defaults.edge_max_concurrent_streams),
+            edge_idle_timeout: catalog
+                .positive_timeout(
+                    RELAY_EDGE_IDLE_TIMEOUT_SECS,
+                    overrides.edge_idle_timeout_secs,
+                )?
+                .unwrap_or(defaults.edge_idle_timeout),
+            request_body_idle_timeout: catalog
+                .positive_timeout(
+                    RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS,
+                    overrides.request_body_idle_timeout_secs,
+                )?
+                .unwrap_or(defaults.request_body_idle_timeout),
             tls_cert: catalog_path(overrides.tls_cert, RELAY_TLS_CERT, catalog)?,
             tls_key: catalog_path(overrides.tls_key, RELAY_TLS_KEY, catalog)?,
             tls_auto: catalog_bool(overrides.tls_auto, RELAY_TLS_AUTO, catalog)?,

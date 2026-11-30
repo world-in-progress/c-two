@@ -24,6 +24,10 @@ Rust Core 按 **显式代码或 CLI 覆盖 > 进程环境变量 > `.env` > 默�
 | `C2_OUTCOME_MAX_RETAINED_BYTES` | `min(64 MiB, server.M / 4)` | Host 的 `outcome_max_retained_bytes`，范围为 0 到 `server.M`。设为 0 时仅保留元数据。 |
 | `C2_RELAY_BIND` | `127.0.0.1:8080` | `c3 relay --bind` / `-b` |
 | `C2_RELAY_EDGE_BIND` | 未设置 | `c3 relay --edge-bind` |
+| `C2_RELAY_EDGE_MAX_CONNECTIONS` | 512 | `c3 relay --edge-max-connections` |
+| `C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS` | 128 | `c3 relay --edge-max-concurrent-streams` |
+| `C2_RELAY_EDGE_IDLE_TIMEOUT_SECS` | 60 | `c3 relay --edge-idle-timeout-secs` |
+| `C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS` | 30 | `c3 relay --request-body-idle-timeout-secs` |
 | `C2_RELAY_TLS_CERT`, `C2_RELAY_TLS_KEY` | 未设置 | `--tls-cert`, `--tls-key` |
 | `C2_RELAY_TLS_AUTO` | `false` | `--tls-auto` |
 | `C2_RELAY_TLS_SAN` | 空 | `--tls-san` |
@@ -64,13 +68,15 @@ Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`
 
 ## Relay 与 c3
 
-独立 relay 启动时解析一个 `relay` 域。内存、文件溢出和调用槽覆盖业务转发及其上游 IPC 存储，跨物理连接和重连共用。`c3 relay --dry-run` 校验并显示有效的 `M`、`F`、`N`，不启动监听。`--upstream`（`-u`）仅通过 CLI 指定路由及上游身份。见 [c3 relay](../../cli/README.md#relay)。
+独立 relay 启动时解析一个 `relay` 域。内存、文件溢出和调用槽覆盖业务转发及其上游 IPC 存储，跨物理连接和重连共用。`c3 relay --dry-run` 校验并显示有效的 `M`、`F`、`N` 和请求体空闲超时，无需启动监听。配置了公网边缘面时也显示边缘限制。`--upstream`（`-u`）仅通过 CLI 指定路由及上游身份。见 [c3 relay](../../cli/README.md#relay)。
 
 本机控制入口仅接受回环地址。可选的业务边缘入口接受发现和 RPC。边缘默认在非回环地址启用持久化自签 TLS，在回环地址使用明文。显式证书和私钥必须成对设置。显式证书、`--tls-auto` 和 `--insecure-plaintext` 互斥。SAN 用于自动证书。状态目录保存自动证书和 iroh 端点私钥。
 
 `c3 bridge` 通过 HTTPS 提供节点会合与密文转发，默认在 UDP 7842 提供 QUIC 地址发现。它在私有状态目录中保存自签证书 `bridge-cert.pem`、私钥 `bridge-key.pem` 和自动生成的 `bridge-token`。跳板 token 仅用于准入，集群密钥只用于 relay 端点间互证，二者必须不同。启动输出包含可复制的跳板 URL 和 token。Dry-run 仅显示凭据的设置状态，且不创建文件或监听套接字。见 [c3 bridge](../../cli/README.md#bridge)。
 
 跳板 URL 形如 `https://host:8443?pin=<64-lower-hex>&quic=off`。自动生成的证书使用叶证书 DER 的 SHA-256 指纹校验，省略 `pin` 时按 WebPKI 验证。省略 `quic` 时采用 7842，或填写其他端口或 `off`。配置跳板、集群密钥或 `iroh://` seed 会启用 iroh。无跳板的 seed 必须附加 `@<ip:port>`。Relay 在 `~/.c3-relay` 或指定状态目录下持久化 `mesh-key.ed25519`，未显式指定 relay ID 时从端点身份派生。通过 iroh 的控制请求与数据请求使用独立的 QUIC 连接。跨机 relay 经 iroh 加入 Mesh 9 并交换路由。使用同一跳板时，可用启动时输出的 `iroh://<endpoint-id>` 作为 seed。直连时使用 `iroh://<endpoint-id>@<ip:port>`，其中地址必须可达。HTTP seed 用于回环组网。SDK 配置 HTTP(S) relay 锚点。发现响应返回 `proxy_via_anchor: true` 时，SDK 沿用该 URL 和 TLS 信任配置，由锚点转发到持有路由的 relay。见 [ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)。
+
+公网边缘面达到 TCP 连接上限后暂停接受新连接。TLS 握手、明文 HTTP/2 前言探测以及 HTTP/2 握手各自最多等待 10 秒或连接空闲超时，取较小值。HTTP/1.1 以连接空闲超时限制读取请求头的等待，HTTP/2 只在没有活跃流时启动连接空闲计时。以上连接限制只作用于公网边缘面。请求体空闲超时作用于 relay 业务请求的上传和要求读取空体的请求。上传只有收到非空字节才算进展。Host 执行及响应下载不受这两个空闲超时影响。四项设置均须为正数。
 
 ## 固定传输常量
 

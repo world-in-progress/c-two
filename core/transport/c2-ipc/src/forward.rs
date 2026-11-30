@@ -1173,9 +1173,7 @@ impl IpcClient {
             )));
         }
         let data_size = checked_payload_len_usize(data_len).map_err(pre_dispatch_call_error)?;
-        let request_block = self
-            .forward_request_block(data_size)
-            .map_err(pre_dispatch_call_error)?;
+        let shm_candidate = self.forward_request_pool(data_size);
         let (send, mut rx) = self
             .begin_pending(PendingKind::Call(CallMode::ServerStream), limit)
             .map_err(pre_dispatch_call_error)?;
@@ -1206,7 +1204,7 @@ impl IpcClient {
                 (identity, index, CallMode::ServerStream, None),
                 data_size,
                 chunk_size,
-                request_block,
+                shm_candidate,
                 chunks,
                 stop_upload,
                 send_reservation,
@@ -1314,9 +1312,7 @@ impl IpcClient {
             open_metadata_len(&identity, call_id, metadata).map_err(pre_dispatch_call_error)?;
         let chunk_size = request_chunk_size(data_size, send_reservation.bytes(), metadata_len)
             .map_err(pre_dispatch_call_error)?;
-        let request_block = self
-            .forward_request_block(data_size)
-            .map_err(pre_dispatch_call_error)?;
+        let shm_candidate = self.forward_request_pool(data_size);
         let pending_kind = match call_id {
             Some(_) => PendingKind::Call(CallMode::KeyedUnary),
             None => PendingKind::Call(CallMode::Unary),
@@ -1341,7 +1337,7 @@ impl IpcClient {
                 (identity, index, CallMode::Unary, call_id),
                 data_size,
                 chunk_size,
-                request_block,
+                shm_candidate,
                 chunks,
                 stop_upload,
                 send_reservation,
@@ -1366,13 +1362,13 @@ impl IpcClient {
             .map_err(|_| dispatch_uncertain_call_error(IpcError::Closed))?
     }
 
-    fn forward_request_block(&self, data_size: usize) -> Result<Option<RequestBlock>, IpcError> {
+    fn forward_request_pool(&self, data_size: usize) -> Option<Arc<RwLock<MemPool>>> {
         if choose_request_transport(self.shm_request_available(), data_size)
             == RequestTransportKind::Buddy
         {
-            self.try_alloc_request_block(data_size)
+            self.select_request_pool()
         } else {
-            Ok(None)
+            None
         }
     }
 
@@ -1383,7 +1379,7 @@ impl IpcClient {
         open: (RouteCallIdentity, u16, CallMode, Option<String>),
         data_size: usize,
         chunk_size: usize,
-        request_block: Option<RequestBlock>,
+        mut shm_candidate: Option<Arc<RwLock<MemPool>>>,
         chunks: S,
         mut stop_upload: watch::Receiver<bool>,
         send_reservation: MemoryReservation,
@@ -1392,50 +1388,118 @@ impl IpcClient {
     where
         S: Stream<Item = Result<B, E>> + Send,
         B: AsRef<[u8]> + Send,
-        E: Display + Send,
+        E: Display + Send + 'static,
     {
         let (identity, method_idx, mode, call_id) = open;
+        let open = (&identity, method_idx, mode, call_id.as_deref());
         let send_reservation = Arc::new(send_reservation);
-        if let Some(block) = request_block {
-            // This allocation belongs to the original request pool. Fill it
-            // directly while the source owns each charged input chunk; no
-            // whole-input scratch buffer or loan exists before source EOF.
-            let mut written = 0usize;
-            futures_util::pin_mut!(chunks);
-            loop {
-                if *stop_upload.borrow() {
-                    return Ok(());
-                }
-                let next = tokio::select! {
-                    changed = stop_upload.changed() => {
-                        if changed.is_err() || *stop_upload.borrow() { return Ok(()); }
-                        continue;
-                    }
-                    next = chunks.next() => next,
-                };
-                let Some(next) = next else { break };
-                if *stop_upload.borrow() {
-                    return Ok(());
-                }
-                let source = next.map_err(stream_error)?;
-                let data = source.as_ref();
-                let next_written = written
-                    .checked_add(data.len())
-                    .filter(|n| *n <= data_size)
-                    .ok_or_else(|| {
-                        IpcError::Config("request stream exceeded declared content length".into())
-                    })?;
-                block.write_at(written, data)?;
-                written = next_written;
-            }
+        let mut frame = Self::forward_frame_prefix(open, data_size, 0, chunk_size, metadata)?;
+        if data_size == 0 {
+            return conn
+                .submit_owned(
+                    frame,
+                    WriteRequest::Business(Vec::new()),
+                    state,
+                    None,
+                    send_reservation,
+                )
+                .await;
+        }
+
+        let initial_cap = data_size.min(chunk_size);
+        let mut prefix_len = frame.len();
+        let mut block: Option<RequestBlock> = None;
+        let mut written = 0;
+        let mut part = 0;
+        futures_util::pin_mut!(chunks);
+        while let Some(next) = tokio::select! {
+            biased;
+            _ = stop_upload.wait_for(|stop| *stop) => return Ok(()),
+            next = chunks.next() => next,
+        } {
             if *stop_upload.borrow() {
                 return Ok(());
             }
-            if written != data_size {
-                return Err(IpcError::Config(format!(
-                    "request stream ended at {written} bytes, expected {data_size}"
-                )));
+            let source = next.map_err(stream_error)?;
+            let mut data = source.as_ref();
+            if data.len() > data_size - written {
+                return Err(IpcError::Config(
+                    "request stream exceeded declared content length".into(),
+                ));
             }
+            while !data.is_empty() {
+                if *stop_upload.borrow() {
+                    return Ok(());
+                }
+                if let Some(block) = &block {
+                    block.write_at(written, data)?;
+                    written += data.len();
+                    break;
+                }
+
+                let target = if part == 0 { initial_cap } else { chunk_size };
+                let take = (target - (frame.len() - prefix_len)).min(data.len());
+                frame.extend_from_slice(&data[..take]);
+                data = &data[take..];
+                written += take;
+                if frame.len() - prefix_len < target {
+                    continue;
+                }
+
+                // The first copy window must contain real input before we
+                // attempt a full SHM allocation. Its bytes already have the
+                // inline prefix needed to fall back without another copy.
+                if let Some(pool) = shm_candidate.take() {
+                    if *stop_upload.borrow() {
+                        return Ok(());
+                    }
+                    let allocation = pool.write().alloc_shm_handle(data_size);
+                    if let Ok(handle) = allocation {
+                        let allocated = RequestBlock::new(pool, handle);
+                        allocated.write_at(0, &frame[prefix_len..])?;
+                        frame = Vec::new();
+                        block = Some(allocated);
+                        continue;
+                    }
+                }
+                if data_size <= chunk_size {
+                    // Verify source completion before publishing a whole value.
+                    break;
+                }
+                let request = if part == 0 {
+                    WriteRequest::Business(Vec::new())
+                } else {
+                    WriteRequest::CallContinuation(
+                        conn.core.prepare_call_record().map_err(core_error)?,
+                    )
+                };
+                conn.submit_owned(
+                    frame,
+                    request,
+                    state.clone(),
+                    None,
+                    send_reservation.clone(),
+                )
+                .await?;
+                part += 1;
+                frame = if written < data_size {
+                    Self::forward_frame_prefix(open, data_size, part, chunk_size, metadata)?
+                } else {
+                    Vec::new()
+                };
+                prefix_len = frame.len();
+            }
+        }
+        if *stop_upload.borrow() {
+            return Ok(());
+        }
+        if written != data_size {
+            return Err(IpcError::Config(format!(
+                "request stream ended at {written} bytes, expected {data_size}"
+            )));
+        }
+
+        if let Some(block) = block {
             let loan = block.prepare(&conn)?;
             let alloc = block.allocation();
             let descriptor = BuddyPayload {
@@ -1473,182 +1537,13 @@ impl IpcClient {
                 )
                 .await;
         }
-        if data_size == 0 {
-            let frame = match call_id.as_deref() {
-                Some(call_id) => rpc::encode_open_keyed_draft_frame(
-                    &identity,
-                    method_idx,
-                    call_id,
-                    metadata,
-                    ValuePart::whole(ValueStorage::Inline(&[])),
-                ),
-                None => rpc::encode_open_draft_frame(
-                    &identity,
-                    method_idx,
-                    mode,
-                    metadata,
-                    ValuePart::whole(ValueStorage::Inline(&[])),
-                ),
-            }
-            .map_err(|error| IpcError::Protocol(error.to_string()))?;
-            conn.submit_owned(
-                frame,
-                WriteRequest::Business(Vec::new()),
-                state,
-                None,
-                send_reservation,
-            )
-            .await?;
-            return Ok(());
-        }
-        if data_size <= chunk_size {
-            let mut frame = match call_id.as_deref() {
-                Some(call_id) => rpc::encode_open_keyed_inline_draft_prefix(
-                    &identity,
-                    method_idx,
-                    call_id,
-                    metadata,
-                    ChunkPosition::Whole,
-                    data_size,
-                ),
-                None => rpc::encode_open_inline_draft_prefix(
-                    &identity,
-                    method_idx,
-                    mode,
-                    metadata,
-                    ChunkPosition::Whole,
-                    data_size,
-                ),
-            }
-            .map_err(|error| IpcError::Protocol(error.to_string()))?;
-            let frame_len = frame.len() + data_size;
-            futures_util::pin_mut!(chunks);
-            loop {
-                let next = loop {
-                    if *stop_upload.borrow() {
-                        return Ok(());
-                    }
-                    tokio::select! {
-                        changed = stop_upload.changed() => {
-                            if changed.is_err() || *stop_upload.borrow() { return Ok(()); }
-                        }
-                        next = chunks.next() => break next,
-                    }
-                };
-                let Some(next) = next else { break };
-                if *stop_upload.borrow() {
-                    return Ok(());
-                }
-                let source = next.map_err(stream_error)?;
-                if frame.len() + source.as_ref().len() > frame_len {
-                    return Err(IpcError::Config(
-                        "request stream exceeded declared content length".into(),
-                    ));
-                }
-                frame.extend_from_slice(source.as_ref());
-            }
-            if frame.len() != frame_len {
-                return Err(IpcError::Config(
-                    "request stream ended before declared content length".into(),
-                ));
-            }
-            return conn
-                .submit_owned(
-                    frame,
-                    WriteRequest::Business(Vec::new()),
-                    state,
-                    None,
-                    send_reservation,
-                )
-                .await;
-        }
-        let mut written = 0usize;
-        let mut part = 0usize;
-        let mut frame = Self::forward_frame_prefix(
-            (&identity, method_idx, mode, call_id.as_deref()),
-            data_size,
-            part,
-            chunk_size,
-            metadata,
-        )?;
-        let mut filled = 0usize;
-        futures_util::pin_mut!(chunks);
-        loop {
-            let next = loop {
-                if *stop_upload.borrow() {
-                    return Ok(());
-                }
-                tokio::select! {
-                    changed = stop_upload.changed() => {
-                        if changed.is_err() || *stop_upload.borrow() { return Ok(()); }
-                    }
-                    next = chunks.next() => break next,
-                }
-            };
-            let Some(next) = next else { break };
-            if *stop_upload.borrow() {
-                return Ok(());
-            }
-            let source = next.map_err(stream_error)?;
-            let mut data = source.as_ref();
-            written = written
-                .checked_add(data.len())
-                .filter(|n| *n <= data_size)
-                .ok_or_else(|| {
-                    IpcError::Config("request stream exceeded declared content length".into())
-                })?;
-            while !data.is_empty() {
-                let take = (chunk_size - filled).min(data.len());
-                frame.extend_from_slice(&data[..take]);
-                data = &data[take..];
-                filled += take;
-                if filled == chunk_size {
-                    let request = if part == 0 {
-                        WriteRequest::Business(Vec::new())
-                    } else {
-                        WriteRequest::CallContinuation(
-                            conn.core.prepare_call_record().map_err(core_error)?,
-                        )
-                    };
-                    conn.submit_owned(
-                        frame,
-                        request,
-                        state.clone(),
-                        None,
-                        send_reservation.clone(),
-                    )
-                    .await?;
-                    part += 1;
-                    filled = 0;
-                    frame = if part * chunk_size < data_size {
-                        Self::forward_frame_prefix(
-                            (&identity, method_idx, mode, call_id.as_deref()),
-                            data_size,
-                            part,
-                            chunk_size,
-                            metadata,
-                        )?
-                    } else {
-                        Vec::new()
-                    };
-                }
-            }
-        }
-        if *stop_upload.borrow() {
-            return Ok(());
-        }
-        if written != data_size {
-            return Err(IpcError::Config(format!(
-                "request stream ended at {written} bytes, expected {data_size}"
-            )));
-        }
-        if filled > 0 {
+        if !frame.is_empty() {
             let request = if part == 0 {
                 WriteRequest::Business(Vec::new())
             } else {
                 WriteRequest::CallContinuation(conn.core.prepare_call_record().map_err(core_error)?)
             };
-            conn.submit_owned(frame, request, state, None, send_reservation.clone())
+            conn.submit_owned(frame, request, state, None, send_reservation)
                 .await?;
         }
         Ok(())
@@ -1662,16 +1557,21 @@ impl IpcClient {
         metadata: &CallMetadata,
     ) -> Result<Vec<u8>, IpcError> {
         let value_bytes = chunk_size.min(data_size - part * chunk_size);
-        if part == 0 {
+        let mut frame = if part == 0 {
+            let position = if data_size <= chunk_size {
+                ChunkPosition::Whole
+            } else {
+                ChunkPosition::First {
+                    total_bytes: data_size as u64,
+                }
+            };
             match open.3 {
                 Some(call_id) => rpc::encode_open_keyed_inline_draft_prefix(
                     open.0,
                     open.1,
                     call_id,
                     metadata,
-                    ChunkPosition::First {
-                        total_bytes: data_size as u64,
-                    },
+                    position,
                     value_bytes,
                 ),
                 None => rpc::encode_open_inline_draft_prefix(
@@ -1679,16 +1579,16 @@ impl IpcClient {
                     open.1,
                     open.2,
                     metadata,
-                    ChunkPosition::First {
-                        total_bytes: data_size as u64,
-                    },
+                    position,
                     value_bytes,
                 ),
             }
         } else {
             rpc::encode_open_continuation_draft_prefix(value_bytes)
         }
-        .map_err(|error| IpcError::Protocol(error.to_string()))
+        .map_err(|error| IpcError::Protocol(error.to_string()))?;
+        frame.reserve_exact(value_bytes);
+        Ok(frame)
     }
 }
 

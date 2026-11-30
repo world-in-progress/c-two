@@ -27,7 +27,7 @@ use crate::relay::peer_client::PeerHttpClient;
 use crate::relay::router;
 use crate::relay::state::{RegisterCommitResult, RelayState, UnregisterResult};
 use crate::relay::tls::EdgeTls;
-use crate::relay::transport::{HttpListener, ListenerSurface};
+use crate::relay::transport::{EdgeLimits, HttpListener, ListenerSurface};
 use c2_config::{
     ConfigResolver, ConfigSources, DomainLimitsOverrides, EnvCatalog, LocalEndpointContext,
     LocalEndpointOptions, RelayBridgeSpec, RelayConfig,
@@ -717,6 +717,7 @@ impl RelayServer {
                     surface: ListenerSurface::LocalControl,
                     tls: None,
                     memory_budget,
+                    edge_limits: None,
                 },
             )];
             if let Some((listener, tls)) = edge {
@@ -727,6 +728,12 @@ impl RelayServer {
                         surface: ListenerSurface::PublicEdge,
                         tls,
                         memory_budget,
+                        edge_limits: Some(EdgeLimits {
+                            max_connections: state.config().edge_max_connections,
+                            max_concurrent_streams: state.config().edge_max_concurrent_streams,
+                            handshake_timeout: state.config().effective_edge_handshake_timeout(),
+                            idle_timeout: state.config().edge_idle_timeout,
+                        }),
                     },
                 ));
             }

@@ -18,6 +18,10 @@ fn relay_help_exposes_current_options() {
     for flag in [
         "--bind",
         "--edge-bind",
+        "--edge-max-connections",
+        "--edge-max-concurrent-streams",
+        "--edge-idle-timeout-secs",
+        "--request-body-idle-timeout-secs",
         "--tls-cert",
         "--tls-key",
         "--tls-auto",
@@ -127,7 +131,11 @@ fn relay_domain_environment_ignores_retired_settings() {
         .stdout(predicate::str::contains("ipc_shm_backing_budget_bytes").not())
         .stdout(predicate::str::contains("call_payload_buffer_budget_bytes").not())
         .stdout(predicate::str::contains("remote_payload_chunk_size").not())
-        .stdout(predicate::str::contains("idle_timeout").not());
+        .stdout(
+            predicate::str::is_match("(?m)^idle_timeout=")
+                .unwrap()
+                .not(),
+        );
 }
 
 #[test]
@@ -478,4 +486,40 @@ fn relay_dry_run_enforces_listener_and_tls_modes() {
             .stdout(predicate::str::contains(format!("edge_tls_mode={mode}")))
             .stdout(predicate::str::contains(format!("advertise_url={url}")));
     }
+}
+
+#[test]
+fn relay_dry_run_reports_effective_edge_and_upload_limits() {
+    let mut cmd = isolated_relay_command();
+    cmd.env("C2_RELAY_EDGE_MAX_CONNECTIONS", "9")
+        .env("C2_RELAY_EDGE_IDLE_TIMEOUT_SECS", "2.5")
+        .args([
+            "relay",
+            "--edge-bind",
+            "127.0.0.1:0",
+            "--edge-max-connections",
+            "4",
+            "--edge-max-concurrent-streams",
+            "7",
+            "--request-body-idle-timeout-secs",
+            "0.125",
+            "--dry-run",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("edge_max_connections=4\n"))
+        .stdout(predicate::str::contains("edge_max_concurrent_streams=7\n"))
+        .stdout(predicate::str::contains("edge_idle_timeout_secs=2.5\n"))
+        .stdout(predicate::str::contains(
+            "request_body_idle_timeout_secs=0.125\n",
+        ));
+
+    isolated_relay_command()
+        .args(["relay", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "request_body_idle_timeout_secs=30\n",
+        ))
+        .stdout(predicate::str::contains("edge_max_connections").not());
 }

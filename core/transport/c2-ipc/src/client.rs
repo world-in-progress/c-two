@@ -16,7 +16,7 @@ use c2_local::{
 };
 use futures_util::{Stream, StreamExt};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 /// One kernel read of the response stream covers the header and payload reads
 /// of consecutive small frames. A transport read buffer, not a payload budget:
@@ -763,6 +763,7 @@ pub(crate) struct PendingResponse {
     pub(crate) state: Arc<StdMutex<SendState>>,
     reply_chunks: Option<ValueReceive>,
     pub(crate) kind: PendingKind,
+    control_permit: Option<OwnedSemaphorePermit>,
     /// Reply-value cap for this call, from the resolved route binding's
     /// advertised `max_payload_size`. Controls cannot reference a route and
     /// carry the default bound.
@@ -774,6 +775,7 @@ pub(crate) struct PendingResponse {
 }
 impl PendingResponse {
     pub(crate) fn complete(self, result: Result<ResponseData, IpcError>) {
+        drop(self.control_permit);
         if let Some(forward) = self.forward {
             forward.transport_failed(result.err().unwrap_or_else(|| {
                 IpcError::Protocol("unary response for forwarded stream".into())
@@ -999,10 +1001,15 @@ pub(crate) fn request_chunk_count(data_len: usize, chunk_size: usize) -> Result<
     Ok(total_chunks)
 }
 
-fn stream_error<E: Display>(err: E) -> IpcError {
-    IpcError::Io(std::io::Error::other(format!(
-        "request body stream error: {err}"
-    )))
+fn stream_error<E: Display + 'static>(err: E) -> IpcError {
+    let kind = (&err as &dyn std::any::Any)
+        .downcast_ref::<std::io::Error>()
+        .filter(|source| source.kind() == std::io::ErrorKind::TimedOut)
+        .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+    IpcError::Io(std::io::Error::new(
+        kind,
+        format!("request body stream error: {err}"),
+    ))
 }
 
 fn pre_dispatch_call_error(source: IpcError) -> crate::sync_client::IpcCallError {
@@ -1099,6 +1106,28 @@ where
     Ok(data)
 }
 
+type RouteLookupKey = c2_contract::ExpectedRouteContract;
+type RouteLookupReceiver = watch::Receiver<Option<Result<(), IpcError>>>;
+type RouteLookups = StdMutex<HashMap<RouteLookupKey, RouteLookupReceiver>>;
+
+struct RouteLookupFlight<'a> {
+    lookups: &'a RouteLookups,
+    key: &'a RouteLookupKey,
+    receiver: RouteLookupReceiver,
+}
+
+impl Drop for RouteLookupFlight<'_> {
+    fn drop(&mut self) {
+        let mut lookups = self.lookups.lock();
+        if lookups
+            .get(self.key)
+            .is_some_and(|rx| rx.same_channel(&self.receiver))
+        {
+            lookups.remove(self.key);
+        }
+    }
+}
+
 /// Multiplexed client. Background I/O owns the physical connection after
 /// deactivation; business references and copied responses do not own its loans.
 pub struct IpcClient {
@@ -1106,6 +1135,8 @@ pub struct IpcClient {
     driver: RwLock<Option<Arc<ClientConnection>>>,
     pending: Arc<StdMutex<PendingMap>>,
     pub(crate) route_directory: Arc<RwLock<RouteDirectory>>,
+    control_inflight: Arc<Semaphore>,
+    inflight_route_lookups: Arc<RouteLookups>,
     pub(crate) server_identity: Option<c2_wire::handshake::ServerIdentity>,
     pub(crate) server_pool: StdMutex<Option<Arc<RwLock<ServerPoolState>>>>,
     connection: RwLock<Option<ConnectionPublisher>>,
@@ -1150,6 +1181,8 @@ impl IpcClient {
             driver: RwLock::new(None),
             pending: Arc::new(StdMutex::new(PendingMap::default())),
             route_directory: Arc::new(RwLock::new(RouteDirectory::new())),
+            control_inflight: Arc::new(Semaphore::new(1)),
+            inflight_route_lookups: Arc::default(),
             server_identity: None,
             server_pool: StdMutex::new(None),
             connection: RwLock::new(None),
@@ -1341,8 +1374,17 @@ impl IpcClient {
 
     fn begin_control(
         &self,
+        permit: OwnedSemaphorePermit,
     ) -> Result<(SendGuard, oneshot::Receiver<Result<ResponseData, IpcError>>), IpcError> {
-        self.begin_pending(PendingKind::Control, DEFAULT_MAX_PAYLOAD_SIZE)
+        let (send, rx) = self.begin_pending(PendingKind::Control, DEFAULT_MAX_PAYLOAD_SIZE)?;
+        // Dropping a draft returns the slot. Once written, the pending record
+        // holds it through the reply even if the lookup waiter detaches.
+        self.pending
+            .lock()
+            .unpublished_mut(&send.state)
+            .ok_or(IpcError::Closed)?
+            .control_permit = Some(permit);
+        Ok((send, rx))
     }
 
     fn begin_pending(
@@ -1361,6 +1403,7 @@ impl IpcClient {
             tx: Some(tx),
             state: state.clone(),
             reply_chunks: None,
+            control_permit: None,
             kind,
             max_payload_size,
             upload_stop: None,
@@ -3205,7 +3248,13 @@ impl IpcClient {
         payload: Vec<u8>,
         description: &str,
     ) -> Result<Vec<u8>, IpcError> {
-        let (send, mut rx) = self.begin_control()?;
+        let permit = self
+            .control_inflight
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| IpcError::Closed)?;
+        let (send, mut rx) = self.begin_control(permit)?;
         let control = send.conn.core.prepare_control_frame().map_err(core_error)?;
         let bytes = frame::encode_frame(0, flags::FLAG_CTRL, &payload);
         let written = send
@@ -3266,6 +3315,50 @@ impl IpcClient {
     }
 
     async fn lookup_route_contract(
+        &self,
+        expected: &c2_contract::ExpectedRouteContract,
+    ) -> Result<(), IpcError> {
+        loop {
+            let (mut rx, leader) = {
+                let mut lookups = self.inflight_route_lookups.lock();
+                match lookups.get(expected) {
+                    Some(rx) => (rx.clone(), None),
+                    None => {
+                        let (tx, rx) = watch::channel(None);
+                        lookups.insert(expected.clone(), rx.clone());
+                        (rx, Some(tx))
+                    }
+                }
+            };
+            if let Some(tx) = leader {
+                let flight = RouteLookupFlight {
+                    lookups: &self.inflight_route_lookups,
+                    key: expected,
+                    receiver: rx,
+                };
+                let result = self.lookup_route_contract_wire(expected).await;
+                drop(flight);
+                tx.send_replace(Some(
+                    result
+                        .as_ref()
+                        .copied()
+                        .map_err(stream::clone_observation_error),
+                ));
+                return result;
+            }
+            if let Ok(result) = rx.wait_for(Option::is_some).await {
+                return result
+                    .as_ref()
+                    .expect("lookup published a result")
+                    .as_ref()
+                    .copied()
+                    .map_err(stream::clone_observation_error);
+            }
+            // The leader was cancelled before publishing its result.
+        }
+    }
+
+    async fn lookup_route_contract_wire(
         &self,
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<(), IpcError> {

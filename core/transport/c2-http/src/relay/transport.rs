@@ -1,6 +1,6 @@
 //! Relay HTTP connection drivers.
 
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -44,12 +44,23 @@ pub(super) enum TransportKind {
     IrohHttp1,
 }
 
+type ConnectionError = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Clone, Copy)]
+pub(super) struct EdgeLimits {
+    pub(super) max_connections: usize,
+    pub(super) max_concurrent_streams: u32,
+    pub(super) handshake_timeout: Duration,
+    pub(super) idle_timeout: Duration,
+}
+
 #[derive(Clone)]
 pub(super) struct HttpListener {
     pub(super) app: Router,
     pub(super) surface: ListenerSurface,
     pub(super) tls: Option<TlsAcceptor>,
     pub(super) memory_budget: u64,
+    pub(super) edge_limits: Option<EdgeLimits>,
 }
 
 impl HttpListener {
@@ -60,7 +71,9 @@ impl HttpListener {
                 biased;
                 _ = stop.cancelled() => break,
                 _ = connections.join_next(), if !connections.is_empty() => {}
-                result = listener.accept() => match result {
+                result = listener.accept(),
+                    if self.edge_limits.is_none_or(|limits| connections.len() < limits.max_connections) =>
+                match result {
                     Ok((stream, addr)) => {
                         let driver = self.clone();
                         let stop = stop.clone();
@@ -84,17 +97,29 @@ impl HttpListener {
         connections.join_all().await;
     }
 
+    async fn handshake<T, E: Into<ConnectionError>>(
+        &self,
+        handshake: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, ConnectionError> {
+        match self.edge_limits {
+            Some(limits) => tokio::time::timeout(limits.handshake_timeout, handshake)
+                .await?
+                .map_err(Into::into),
+            None => handshake.await.map_err(Into::into),
+        }
+    }
+
     async fn serve_connection(
         self,
         stream: TcpStream,
         addr: SocketAddr,
         stop: CancellationToken,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), ConnectionError> {
         stream.set_nodelay(true)?;
         if let Some(tls) = &self.tls {
             let stream = tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
-                result = tls.accept(stream) => result?,
+                result = self.handshake(tls.accept(stream)) => result?,
             };
             if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
                 self.serve_h2(stream, addr, stop).await?;
@@ -104,7 +129,7 @@ impl HttpListener {
         } else {
             let (stream, is_h2) = tokio::select! {
                 _ = stop.cancelled() => return Ok(()),
-                result = detect_plaintext(stream) => result?,
+                result = self.handshake(detect_plaintext(stream)) => result?,
             };
             if is_h2 {
                 self.serve_h2(stream, addr, stop).await?;
@@ -152,6 +177,11 @@ impl HttpListener {
             inner: stream,
             active: active.clone(),
         };
+        let mut builder = hyper::server::conn::http1::Builder::new();
+        builder.timer(TokioTimer::new());
+        if let Some(limits) = self.edge_limits {
+            builder.header_read_timeout(limits.idle_timeout);
+        }
         let service = hyper::service::service_fn(move |request| {
             let control: Arc<ResponseStreamControl> = Arc::default();
             if let Some(prev) = active.lock().replace(control.clone()) {
@@ -166,11 +196,7 @@ impl HttpListener {
                 )
             }
         });
-        let mut conn = std::pin::pin!(
-            hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .serve_connection(TokioIo::new(stream), service)
-        );
+        let mut conn = std::pin::pin!(builder.serve_connection(TokioIo::new(stream), service));
         tokio::select! {
             result = &mut conn => result,
             _ = stop.cancelled() => {
@@ -185,7 +211,7 @@ impl HttpListener {
         stream: T,
         addr: SocketAddr,
         stop: CancellationToken,
-    ) -> Result<(), h2::Error>
+    ) -> Result<(), ConnectionError>
     where
         T: AsyncRead + AsyncWrite + Unpin,
     {
@@ -198,14 +224,27 @@ impl HttpListener {
             .initial_window_size(stream_window)
             .initial_connection_window_size(stream_window * 16)
             .max_send_buffer_size(H2_FRAME_BYTES);
+        if let Some(limits) = self.edge_limits {
+            builder.max_concurrent_streams(limits.max_concurrent_streams);
+        }
         let mut conn = tokio::select! {
             _ = stop.cancelled() => return Ok(()),
-            result = builder.handshake(stream) => result?,
+            result = self.handshake(builder.handshake(stream)) => result?,
         };
         let mut requests = JoinSet::new();
         let mut stopping = false;
+        let mut idle = false;
+        let mut idle_sleep = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
         loop {
+            let idle_limits = self
+                .edge_limits
+                .filter(|_| requests.is_empty() && !stopping);
+            if let Some(limits) = idle_limits.filter(|_| !idle) {
+                idle_sleep.set(tokio::time::sleep(limits.idle_timeout));
+            }
+            idle = idle_limits.is_some();
             tokio::select! {
+                biased;
                 _ = stop.cancelled(), if !stopping => {
                     stopping = true;
                     conn.graceful_shutdown();
@@ -223,13 +262,20 @@ impl HttpListener {
                     Some(Err(error)) => {
                         drop(conn);
                         requests.join_all().await;
-                        return Err(error);
+                        return Err(error.into());
                     }
                     None => {
                         drop(conn);
                         requests.join_all().await;
                         return Ok(());
                     }
+                },
+                _ = &mut idle_sleep, if idle => {
+                    let limits = idle_limits.expect("idle timer is enabled");
+                    conn.abrupt_shutdown(h2::Reason::NO_ERROR);
+                    let flush_timeout = Duration::from_millis(250).min(limits.handshake_timeout);
+                    let _ = tokio::time::timeout(flush_timeout, poll_fn(|cx| conn.poll_closed(cx))).await;
+                    return Ok(());
                 }
             }
         }

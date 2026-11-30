@@ -103,7 +103,7 @@ Start a relay:
 c3 relay --bind 127.0.0.1:8080
 ```
 
-The loopback listener serves Host registration, administration, local Mesh 9 peers, discovery and RPC. Add `--edge-bind` for external clients or a reverse proxy. The edge listener serves discovery and RPC without exposing local IPC addresses or server instance identity, even on a loopback bind.
+The loopback listener serves Host registration, administration, local Mesh 9 peers, discovery and RPC. Add `--edge-bind` for external clients or a reverse proxy. On the public edge, clients can resolve and probe a known contract and use RPC. The edge serves only `{"status":"ok"}` from `/health`. Use the loopback listener for `/_routes` and for the route names in `/health`.
 
 Useful options:
 
@@ -111,6 +111,10 @@ Useful options:
 |---|---|---:|---|
 | `--bind`, `-b` | `C2_RELAY_BIND` | `127.0.0.1:8080` | Loopback HTTP control address. Port `0` selects a free port. |
 | `--edge-bind` | `C2_RELAY_EDGE_BIND` | unset | Optional business and discovery listen address. A non-loopback address defaults to TLS. |
+| `--edge-max-connections` | `C2_RELAY_EDGE_MAX_CONNECTIONS` | 512 | Accepted TCP connections on the public edge. |
+| `--edge-max-concurrent-streams` | `C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS` | 128 | Concurrent HTTP/2 streams per edge connection. |
+| `--edge-idle-timeout-secs` | `C2_RELAY_EDGE_IDLE_TIMEOUT_SECS` | 60 | HTTP/1.1 header read and HTTP/2 connection idle timeout in seconds. |
+| `--request-body-idle-timeout-secs` | `C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS` | 30 | Time in seconds allowed between nonempty request body chunks. |
 | `--tls-cert`, `--tls-key` | `C2_RELAY_TLS_CERT`, `C2_RELAY_TLS_KEY` | unset | Edge PEM certificate chain and private key. Supply both. |
 | `--tls-auto` | `C2_RELAY_TLS_AUTO` | false | Select a persistent self-signed certificate, including on loopback. |
 | `--tls-san` | `C2_RELAY_TLS_SAN` | empty | Comma-separated additional DNS names and IP addresses for automatic TLS. |

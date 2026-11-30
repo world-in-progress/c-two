@@ -254,6 +254,30 @@ async fn zero_memory_budget_immediately_refuses_even_a_zero_byte_call() {
 }
 
 #[tokio::test]
+async fn one_byte_budget_refuses_positive_length_before_reading_the_body() {
+    let fixture = Fixture::start("adm-one-byte", 1, 0, 1).await;
+    let mut request = call_request("/_c2/calls/call?route=output&method=produce");
+    request
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, "1".parse().unwrap());
+    request
+        .headers_mut()
+        .insert(header::EXPECT, "100-continue".parse().unwrap());
+    *request.body_mut() = Body::from_stream(futures::stream::poll_fn(|_| {
+        panic!("a positive-length call requires bytes in both copy windows");
+        #[allow(unreachable_code)]
+        std::task::Poll::<Option<std::io::Result<Bytes>>>::Pending
+    }));
+    let response = build_local_router(fixture.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    capacity_refusal(response).await;
+    assert_eq!(fixture.state.call_execution_snapshot().used_operations, 0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn unary_response_holds_slot_through_eof_abort_and_last_transport_frame() {
     let fixture = Fixture::start("adm-slot", 4 * RESPONSE_BYTES as u64, 0, 1).await;
     let app = build_local_router(fixture.state.clone());
@@ -263,7 +287,19 @@ async fn unary_response_holds_slot_through_eof_abort_and_last_transport_frame() 
             .oneshot(call_request("/_c2/calls/call?route=output&method=produce"))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        if response.status() != StatusCode::OK {
+            let status = response.status();
+            let body = to_bytes(
+                response.into_body(),
+                crate::http_wire::MAX_CONTROL_ERROR_BYTES,
+            )
+            .await
+            .unwrap();
+            panic!(
+                "expected a unary response, got {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
         assert_eq!(fixture.state.call_execution_snapshot().used_operations, 1);
 
         let mut body = response.into_body().into_data_stream();

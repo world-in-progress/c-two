@@ -77,8 +77,7 @@ fn copy_window(carrier: Carrier) -> u64 {
     }
 }
 
-// Allow an unchanged carrier: admission retains the input and reserves both
-// direction windows before IPC starts. The upload itself is capped by H.
+// Leave room for both copy windows and any SHM backing the carrier needs.
 fn forwarding_budget(carrier: Carrier, input_len: usize) -> u64 {
     input_len as u64 + 2 * copy_window(carrier)
 }
@@ -88,14 +87,12 @@ fn concurrent_forwarding_budget(input_len: usize) -> u64 {
     2 * (input_len as u64 + input_len.min(copy_cap as usize) as u64 + copy_cap)
 }
 
-// The forwarding admission plan retains input and claims a fair-share window
-// for upload + download (full cap when 2x headroom exists, else half of the
-// remaining available budget).
-fn fair_share_window(budget: u64, input: u64) -> (u64, u64) {
+// Unknown-length preparation retains received bytes before choosing its windows.
+fn fair_share_window(budget: u64, input: u64, retained: u64) -> (u64, u64) {
     let copy_cap = c2_config::REMOTE_PAYLOAD_CHUNK_SIZE.min(c2_config::CHUNK_SIZE);
     let upload_cap = input.min(copy_cap);
     let upload_min = u64::from(upload_cap != 0);
-    let avail = budget - input;
+    let avail = budget - retained;
     let max_window = upload_cap.saturating_add(copy_cap).min(avail);
     let window = if avail >= max_window.saturating_mul(2) {
         max_window
@@ -117,12 +114,12 @@ fn fair_share_window(budget: u64, input: u64) -> (u64, u64) {
 }
 
 fn initial_forwarding_charge(budget: u64, input: u64) -> u64 {
-    let (upload, download) = fair_share_window(budget, input);
+    let (upload, download) = fair_share_window(budget, input, input);
     input + upload + download
 }
 
 fn download_window(carrier: Carrier, input_len: usize) -> u64 {
-    fair_share_window(forwarding_budget(carrier, input_len), input_len as u64).1
+    fair_share_window(forwarding_budget(carrier, input_len), input_len as u64, 0).1
 }
 
 // A domain sized so the derived response pool keeps its buddy tiers (pooled
@@ -362,7 +359,7 @@ async fn request_capacity_rejection(socket: std::net::SocketAddr, input_len: usi
     // Capacity is decided from headers before Body is polled. An eager,
     // separately written upload can race Hyper closing an unread H1 body and
     // lose the response to a TCP reset. Use the real H1 continue handshake:
-    // advertise the full input charge, but do not send it without a 100.
+    // Declare a positive body, then wait for the server's response.
     // This rejection-only helper requires a complete final response; a 100,
     // reset, EOF or timeout remains a failure, never an excuse to retry.
     let head = request_head(
@@ -874,7 +871,7 @@ async fn capacity_rejection_case(kind: CapacityRequest) {
             Arc::new(NoopDisseminator),
             LocalEndpointContext::default_for_platform().unwrap(),
             DomainBudget::from_limits(&DomainLimits {
-                memory_budget_bytes: input_len as u64,
+                memory_budget_bytes: 1,
                 file_spill_budget_bytes: 0,
                 max_outstanding_calls: operations,
             }),
@@ -1289,6 +1286,25 @@ impl Fixture {
         bytes: u64,
         input_len: usize,
     ) -> Self {
+        Self::start_configured(
+            carrier,
+            operations,
+            bytes,
+            input_len,
+            Default::default(),
+            server_budget(carrier),
+        )
+        .await
+    }
+
+    async fn start_configured(
+        carrier: Carrier,
+        operations: u64,
+        bytes: u64,
+        input_len: usize,
+        relay_config: RelayConfig,
+        host_budget: DomainBudget,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = listener.local_addr().unwrap();
         let url = format!("http://{socket}");
@@ -1296,7 +1312,7 @@ impl Fixture {
             Arc::new(RelayConfig {
                 relay_id: unique_id(),
                 advertise_url: url.clone(),
-                ..RelayConfig::default()
+                ..relay_config
             }),
             Arc::new(NoopDisseminator),
             LocalEndpointContext::default_for_platform().unwrap(),
@@ -1328,7 +1344,7 @@ impl Fixture {
                     server_id: id.clone(),
                     server_instance_id: format!("{id}-instance"),
                 },
-                server_budget(carrier),
+                host_budget,
             )
             .unwrap(),
         );
@@ -2092,11 +2108,13 @@ async fn h1_partial_upload_source_fault_refunds_without_dispatch_or_withdrawal()
             } else {
                 bounded(upload.write_all(&[7; 8])).await.unwrap();
             }
-            // Both framings admit the input plus both fair-share direction
-            // windows atomically.
-            let first_input = if unknown { 8 } else { INPUT_LEN as u64 };
-            let expected_charge =
-                initial_forwarding_charge(forwarding_budget(Carrier::Inline, INPUT_LEN), first_input);
+            let budget = forwarding_budget(Carrier::Inline, INPUT_LEN);
+            let expected_charge = if unknown {
+                initial_forwarding_charge(budget, 8)
+            } else {
+                let (upload, download) = fair_share_window(budget, INPUT_LEN as u64, 0);
+                upload + download
+            };
             eventually(|| {
                 fixture
                     .state
@@ -2259,12 +2277,27 @@ async fn h1_unknown_chunk_growth_rejects_before_takeover_and_dispatch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h1_chunked_source_fault_reclaims_the_published_ipc_transaction() {
+    chunked_upload_failure(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h1_chunked_upload_timeout_after_open_reports_dispatch_uncertainty() {
+    chunked_upload_failure(true).await;
+}
+
+async fn chunked_upload_failure(timeout: bool) {
     let length = CHUNKED_INPUT_LEN;
-    let fixture = Fixture::start_with_input_len(
+    let fixture = Fixture::start_configured(
         Carrier::Chunked,
         1,
         forwarding_budget(Carrier::Chunked, length),
         length,
+        if timeout {
+            upload_config()
+        } else {
+            RelayConfig::default()
+        },
+        server_budget(Carrier::Chunked),
     )
     .await;
     let result = AssertUnwindSafe(async {
@@ -2289,18 +2322,32 @@ async fn h1_chunked_source_fault_reclaims_the_published_ipc_transaction() {
         assert_eq!(fixture.probe.calls[1].load(Ordering::SeqCst), 0);
         assert_eq!(fixture.state.forwarding.snapshot().used_operations, 1);
 
-        bounded(upload.shutdown()).await.unwrap();
-        let mut wire_reply = Vec::new();
-        if let Err(error) = bounded(upload.read_to_end(&mut wire_reply)).await {
-            assert!(
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::UnexpectedEof
-                ),
-                "unexpected HTTP fault: {error}"
-            );
+        if timeout {
+            let reply = bounded(read_framed_reply(&mut upload)).await.unwrap();
+            assert!(reply.starts_with(b"HTTP/1.1 502 "));
+            let end = reply
+                .windows(4)
+                .position(|part| part == b"\r\n\r\n")
+                .unwrap();
+            let body = &reply[end + 4..];
+            let error = c2_error::C2Error::from_json_bytes(body).unwrap();
+            assert_eq!(error.code, c2_error::ErrorCode::ResourceUnavailable);
+            assert_eq!(error.details["dispatch_phase"], "dispatch_uncertain");
+            assert!(crate::decode_control_error(502, body).is_none());
+        } else {
+            bounded(upload.shutdown()).await.unwrap();
+            let mut wire_reply = Vec::new();
+            if let Err(error) = bounded(upload.read_to_end(&mut wire_reply)).await {
+                assert!(
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::UnexpectedEof
+                    ),
+                    "unexpected HTTP fault: {error}"
+                );
+            }
         }
         eventually(|| fixture.state.forwarding.published_source_faults() == before_faults + 1)
             .await;
@@ -2373,9 +2420,9 @@ async fn disconnect_during_ipc_write_preserves_same_client(pause_point: WriterPa
         let held = fixture.state.forwarding.snapshot();
         assert_eq!(held.used_operations, 1);
         let held_payload = fixture.state.forwarding.budget().clone().snapshot().memory;
-        let (expected_upload, expected_download) = fair_share_window(5 * LEN as u64, LEN as u64);
+        let (expected_upload, expected_download) = fair_share_window(5 * LEN as u64, LEN as u64, 0);
         assert_eq!(held_payload.used_bytes, expected_upload + expected_download, "upload and download windows stay charged while the native writer is parked");
-        assert_eq!(held_payload.peak_bytes, LEN as u64 + expected_upload + expected_download, "input and both direction windows are atomically charged under B");
+        assert_eq!(held_payload.peak_bytes, expected_upload + expected_download, "only the copy windows are charged for inline forwarding");
         assert_eq!(fixture.client.pending_len_for_test(), 2);
         assert!(fixture.client.is_connected(), "waiter departure must preserve the started IPC write");
         let rejected = fixture.request_capacity_rejection(LEN).await;
@@ -2441,7 +2488,9 @@ async fn unary_body_last_bytes_reference_refunds_download_window() {
     use tower::ServiceExt;
 
     const LEN: usize = 32;
-    let mut fixture = Fixture::start_with_input_len(Carrier::Inline, 1, 5 * LEN as u64, LEN).await;
+    let memory_limit = 5 * LEN as u64;
+    let expected_download = fair_share_window(memory_limit, LEN as u64, 0).1;
+    let mut fixture = Fixture::start_with_input_len(Carrier::Inline, 1, memory_limit, LEN).await;
     fixture.release(1);
     let budget = fixture.state.forwarding.budget().clone();
     let result = AssertUnwindSafe(async {
@@ -2462,7 +2511,7 @@ async fn unary_body_last_bytes_reference_refunds_download_window() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["content-length"], LEN.to_string());
         assert_eq!(fixture.state.forwarding.snapshot().used_operations, 1);
-        assert_eq!(budget.snapshot().memory.used_bytes, LEN as u64);
+        assert_eq!(budget.snapshot().memory.used_bytes, expected_download);
         let mut body = response.into_body().into_data_stream();
         let bytes = bounded(body.next()).await.unwrap().unwrap();
         assert_eq!(bytes.as_ref(), &[1; LEN]);
@@ -2474,14 +2523,14 @@ async fn unary_body_last_bytes_reference_refunds_download_window() {
         assert_eq!(fixture.state.forwarding.snapshot().used_operations, 1);
         assert_eq!(
             budget.snapshot().memory.used_bytes,
-            LEN as u64,
-            "completed Body must leave its copied storage charged to surviving Bytes"
+            expected_download,
+            "surviving Bytes retain the download window after the response body is dropped"
         );
         drop(clone);
         assert_eq!(
             budget.snapshot().memory.used_bytes,
-            LEN as u64,
-            "a slice retains the complete original allocation"
+            expected_download,
+            "the final slice retains the full download window"
         );
         drop(slice);
         assert_eq!(fixture.state.forwarding.snapshot().used_operations, 0);
@@ -2695,7 +2744,7 @@ async fn h1_admitted_unknown_upload_can_finish_after_operation_admission_closes(
                 .snapshot()
                 .memory
                 .used_bytes
-                == fair_share_window(forwarding_budget(Carrier::Inline, INPUT_LEN), 8).1
+                == fair_share_window(forwarding_budget(Carrier::Inline, INPUT_LEN), 8, 8).1
         })
         .await;
         fixture.release(1);
@@ -2741,6 +2790,446 @@ async fn h1_admitted_unknown_upload_can_finish_after_operation_admission_closes(
     })
     .catch_unwind()
     .await;
+    fixture.stop().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+const BODY_IDLE: Duration = Duration::from_millis(250);
+
+fn expected_http_request(builder: http::request::Builder) -> http::request::Builder {
+    builder
+        .header("x-c2-expected-crm-ns", "test.echo")
+        .header("x-c2-expected-crm-name", "Echo")
+        .header("x-c2-expected-crm-ver", "0.1.0")
+        .header("x-c2-expected-abi-hash", TEST_ABI_HASH)
+        .header("x-c2-expected-signature-hash", TEST_SIGNATURE_HASH)
+}
+
+async fn assert_same_upstream(fixture: &Fixture) {
+    let (lease, _, _) = bounded(fixture.state.acquire_upstream_for_route(&fixture.entry))
+        .await
+        .unwrap_or_else(|_| panic!("attested upstream must still be available"));
+    assert!(Arc::ptr_eq(&fixture.client, &lease.client()));
+    assert!(fixture.client.is_connected());
+}
+
+async fn start_fixture_edge(
+    fixture: &Fixture,
+) -> (
+    std::net::SocketAddr,
+    tokio_util::sync::CancellationToken,
+    JoinHandle<()>,
+) {
+    use super::transport::{EdgeLimits, HttpListener, ListenerSurface};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let config = fixture.state.config();
+    let http = HttpListener {
+        app: super::router::build_edge_router(fixture.state.clone()),
+        surface: ListenerSurface::PublicEdge,
+        tls: None,
+        memory_budget: fixture.state.domain_snapshot().memory.limit_bytes,
+        edge_limits: Some(EdgeLimits {
+            max_connections: config.edge_max_connections,
+            max_concurrent_streams: config.edge_max_concurrent_streams,
+            handshake_timeout: config.effective_edge_handshake_timeout(),
+            idle_timeout: config.edge_idle_timeout,
+        }),
+    };
+    let task = tokio::spawn(http.serve(listener, stop.clone()));
+    (addr, stop, task)
+}
+
+fn upload_config() -> RelayConfig {
+    RelayConfig {
+        request_body_idle_timeout: BODY_IDLE,
+        edge_idle_timeout: BODY_IDLE,
+        ..RelayConfig::default()
+    }
+}
+
+fn assert_body_timeout(bytes: &[u8]) {
+    let error = crate::decode_control_error(408, bytes).unwrap();
+    assert_eq!(error.code, c2_error::ErrorCode::CallDeadlineExceeded);
+    assert_eq!(error.details["stage"], "request_body_read");
+    assert_eq!(error.details["dispatch_phase"], "pre_dispatch");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h1_stalled_uploads_bound_memory_and_leave_the_ipc_connection_available() {
+    let memory = c2_config::DEFAULT_MAX_PAYLOAD_SIZE;
+    let fixture = Fixture::start_configured(
+        Carrier::Inline,
+        4,
+        memory,
+        32,
+        upload_config(),
+        server_budget(Carrier::Inline),
+    )
+    .await;
+    let result = AssertUnwindSafe(async {
+        for (framing, first_body) in [
+            (format!("Content-Length: {}", memory - 2), vec![]),
+            ("Content-Length: 4294967296".into(), vec![7; 64]),
+            (
+                format!("Content-Length: {}", 2 * c2_config::CHUNK_SIZE),
+                vec![7; 64],
+            ),
+            (
+                "Transfer-Encoding: chunked".into(),
+                b"4\r\nbody\r\n".to_vec(),
+            ),
+        ] {
+            let mut stalled = bounded(tokio::net::TcpStream::connect(fixture.socket))
+                .await
+                .unwrap();
+            let mut head = fixture.head("target", &framing).into_bytes();
+            head.extend_from_slice(&first_body);
+            stalled.write_all(&head).await.unwrap();
+            eventually(|| fixture.state.domain_snapshot().memory.used_bytes != 0).await;
+            assert_eq!(fixture.state.forwarding.snapshot().used_operations, 1);
+            let used = fixture.state.domain_snapshot().memory.used_bytes;
+            assert!(
+                used <= 2 * c2_config::CHUNK_SIZE + 4,
+                "{framing}: {used} bytes"
+            );
+            assert_eq!(fixture.probe.calls[1].load(Ordering::SeqCst), 0);
+
+            let mut sibling = bounded(tokio::net::TcpStream::connect(fixture.socket))
+                .await
+                .unwrap();
+            let mut ping = fixture.head("ping", "Content-Length: 32").into_bytes();
+            ping.extend_from_slice(&[7; 32]);
+            sibling.write_all(&ping).await.unwrap();
+            let reply = tokio::time::timeout(BODY_IDLE / 2, read_framed_reply(&mut sibling))
+                .await
+                .expect("a sibling must finish within the stalled upload's deadline")
+                .unwrap();
+            assert!(reply.starts_with(b"HTTP/1.1 200 "));
+            eventually(|| fixture.state.forwarding.snapshot().used_operations == 1).await;
+
+            let reply = bounded(read_framed_reply(&mut stalled)).await.unwrap();
+            assert!(
+                reply.starts_with(b"HTTP/1.1 408 "),
+                "{}",
+                String::from_utf8_lossy(&reply)
+            );
+            let end = reply
+                .windows(4)
+                .position(|part| part == b"\r\n\r\n")
+                .unwrap();
+            assert_body_timeout(&reply[end + 4..]);
+            eventually(|| fixture.state.domain_snapshot().memory.used_bytes == 0).await;
+            assert_eq!(fixture.state.forwarding.snapshot().used_operations, 0);
+            assert_eq!(fixture.probe.calls[1].load(Ordering::SeqCst), 0);
+            assert_same_upstream(&fixture).await;
+        }
+    })
+    .catch_unwind()
+    .await;
+    fixture.stop().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_edge_h1_and_h2_unary_calls_outlive_upload_and_edge_idle_timeouts() {
+    let mut fixture = Fixture::start_configured(
+        Carrier::Inline,
+        4,
+        1024 * 1024,
+        32,
+        upload_config(),
+        server_budget(Carrier::Inline),
+    )
+    .await;
+    let (edge, stop, task) = start_fixture_edge(&fixture).await;
+    let result = AssertUnwindSafe(async {
+        for (index, (method, version)) in [
+            ("other", http::Version::HTTP_11),
+            ("target", http::Version::HTTP_2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let builder = reqwest::Client::builder().no_proxy().timeout(STEP);
+            let client = if version == http::Version::HTTP_2 {
+                builder.http2_prior_knowledge()
+            } else {
+                builder.http1_only()
+            }
+            .build()
+            .unwrap();
+            let parts = expected_http_request(http::Request::builder())
+                .body(())
+                .unwrap();
+            let mut call = Box::pin(
+                client
+                    .post(format!(
+                        "http://{edge}{}?route=grid&method={method}",
+                        crate::CALL_PATH
+                    ))
+                    .headers(parts.headers().clone())
+                    .body(vec![7; 32])
+                    .send(),
+            );
+            let entered = fixture.probe.entered[index].notified();
+            tokio::select! {
+                response = &mut call => panic!("call ended before entering Host: {response:?}"),
+                _ = bounded(entered) => {}
+            }
+            assert!(
+                tokio::time::timeout(4 * BODY_IDLE, &mut call)
+                    .await
+                    .is_err()
+            );
+            fixture.release(index);
+            let response = bounded(call).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.version(), version);
+            assert_eq!(
+                bounded(response.bytes()).await.unwrap(),
+                vec![index as u8; 32]
+            );
+        }
+        assert_same_upstream(&fixture).await;
+    })
+    .catch_unwind()
+    .await;
+    fixture.release(0);
+    fixture.release(1);
+    stop.cancel();
+    bounded(task).await.unwrap();
+    fixture.stop().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h2_empty_data_frames_do_not_extend_the_upload_deadline() {
+    use axum::body::Bytes;
+    let fixture = Fixture::start_configured(
+        Carrier::Inline,
+        4,
+        1024 * 1024,
+        32,
+        upload_config(),
+        server_budget(Carrier::Inline),
+    )
+    .await;
+    let (addr, stop, driver) = start_fixture_edge(&fixture).await;
+    let result = AssertUnwindSafe(async {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
+        let reader = tokio::spawn(conn);
+        let request = expected_http_request(
+            http::Request::post(format!(
+                "http://{addr}{}?route=grid&method=target",
+                crate::CALL_PATH
+            ))
+            .version(http::Version::HTTP_2),
+        )
+        .header("content-length", "32")
+        .body(())
+        .unwrap();
+        let (response, mut upload) = send.send_request(request, false).unwrap();
+        tokio::pin!(response);
+        let mut tick = tokio::time::interval(BODY_IDLE / 8);
+        let response = tokio::time::timeout(3 * BODY_IDLE, async {
+            loop {
+                tokio::select! {
+                    biased;
+                    response = &mut response => break response.unwrap(),
+                    _ = tick.tick() => {
+                        if upload.send_data(Bytes::new(), false).is_err() {
+                            break response.await.unwrap();
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("empty DATA frames must not keep the upload alive");
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        let mut body = response.into_body();
+        let mut bytes = Vec::new();
+        while let Some(part) = bounded(body.data()).await {
+            bytes.extend_from_slice(&part.unwrap());
+        }
+        assert_body_timeout(&bytes);
+        assert_eq!(fixture.probe.calls[1].load(Ordering::SeqCst), 0);
+        assert_same_upstream(&fixture).await;
+        drop((send, upload, body));
+        bounded(reader).await.unwrap().unwrap();
+    })
+    .catch_unwind()
+    .await;
+    stop.cancel();
+    bounded(driver).await.unwrap();
+    fixture.stop().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_and_invalid_h2_topic_confirms_leave_outcome_controls_free() {
+    let fixture = Fixture::start_configured(
+        Carrier::Inline,
+        64,
+        1024 * 1024,
+        32,
+        upload_config(),
+        server_budget(Carrier::Inline),
+    )
+    .await;
+    let (addr, stop, driver) = start_fixture_edge(&fixture).await;
+    let result = AssertUnwindSafe(async {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
+        let reader = tokio::spawn(conn);
+        let confirm = || {
+            expected_http_request(
+                http::Request::post(format!(
+                    "http://{addr}{}?route=grid&topic=state",
+                    crate::TOPIC_CONFIRM_PATH
+                ))
+                .version(http::Version::HTTP_2),
+            )
+            .header("x-c2-relay-origin-only", "1")
+            .header("x-c2-expected-registration", "0".repeat(64))
+            .header("x-c2-topic-upstream-token", "0".repeat(32))
+            .body(())
+            .unwrap()
+        };
+        let permits = fixture.state.outcome_queries.available_permits();
+        assert_eq!(permits, 64);
+
+        let stalled: Vec<_> = (0..65)
+            .map(|_| send.send_request(confirm(), false).unwrap())
+            .collect();
+        let invalid: Vec<_> = (0..4)
+            .map(|_| send.send_request(confirm(), true).unwrap())
+            .collect();
+        let outcome = expected_http_request(
+            http::Request::get(format!("http://{addr}{}?route=grid", crate::OUTCOME_PATH))
+                .version(http::Version::HTTP_2),
+        )
+        .header("x-c2-call-id", "before-any-call")
+        .body(())
+        .unwrap();
+        let (query, _) = send.send_request(outcome, true).unwrap();
+        let outcome = tokio::time::timeout(BODY_IDLE / 2, query)
+            .await
+            .expect("the outcome query must finish while topic bodies are stalled")
+            .unwrap();
+        assert_eq!(outcome.status(), StatusCode::OK);
+        assert_eq!(fixture.state.outcome_queries.available_permits(), permits);
+
+        for (response, _) in invalid {
+            let response = bounded(response).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let mut body = response.into_body();
+            let bytes = bounded(body.data()).await.unwrap().unwrap();
+            assert_eq!(
+                crate::decode_control_error(503, &bytes).unwrap().code,
+                c2_error::ErrorCode::ResourceClosed
+            );
+        }
+        for (response, upload) in stalled {
+            let response = bounded(response).await.unwrap();
+            assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+            let mut body = response.into_body();
+            let bytes = bounded(body.data()).await.unwrap().unwrap();
+            assert_body_timeout(&bytes);
+            drop(upload);
+        }
+        drop(send);
+        bounded(reader).await.unwrap().unwrap();
+    })
+    .catch_unwind()
+    .await;
+    stop.cancel();
+    bounded(driver).await.unwrap();
+    fixture.stop().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_http_calls_reuse_one_host_connection_without_control_overflow() {
+    use axum::body::Bytes;
+    const CALLS: u64 = 128;
+    let fixture = Fixture::start_configured(
+        Carrier::Inline,
+        CALLS,
+        32 * 1024 * 1024,
+        32,
+        RelayConfig::default(),
+        DomainBudget::from_limits(&DomainLimits {
+            max_outstanding_calls: CALLS,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let (addr, stop, driver) = start_fixture_edge(&fixture).await;
+    let result = AssertUnwindSafe(async {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
+        let reader = tokio::spawn(conn);
+        let request = || {
+            expected_http_request(
+                http::Request::post(format!(
+                    "http://{addr}{}?route=grid&method=ping",
+                    crate::CALL_PATH
+                ))
+                .version(http::Version::HTTP_2),
+            )
+            .header("content-length", "32")
+            .body(())
+            .unwrap()
+        };
+
+        let mut calls = Vec::new();
+        for _ in 0..CALLS {
+            bounded(std::future::poll_fn(|cx| send.poll_ready(cx)))
+                .await
+                .unwrap();
+            let (response, mut upload) = send.send_request(request(), false).unwrap();
+            upload
+                .send_data(Bytes::from_static(&[7; 32]), true)
+                .unwrap();
+            calls.push(async move {
+                let response = response.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let mut body = response.into_body();
+                let mut bytes = Vec::new();
+                while let Some(part) = body.data().await {
+                    bytes.extend_from_slice(&part.unwrap());
+                }
+                assert_eq!(bytes, vec![2; 32]);
+            });
+        }
+        bounded(futures::future::join_all(calls)).await;
+        assert_eq!(
+            fixture.probe.calls[2].load(Ordering::SeqCst),
+            CALLS as usize
+        );
+        assert_same_upstream(&fixture).await;
+        drop(send);
+        bounded(reader).await.unwrap().unwrap();
+    })
+    .catch_unwind()
+    .await;
+    stop.cancel();
+    bounded(driver).await.unwrap();
     fixture.stop().await;
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);

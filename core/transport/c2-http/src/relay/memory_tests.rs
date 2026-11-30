@@ -37,7 +37,9 @@ use super::test_support::{NoopDisseminator, TEST_ABI_HASH, TEST_SIGNATURE_HASH};
 use super::types::RouteEntry;
 
 const PAYLOAD_LEN: usize = 32 * 1024;
+const HTTP_PAYLOAD_LEN: usize = c2_config::CHUNK_SIZE as usize + 128;
 const REPLY_LEN: usize = 2 * c2_config::CHUNK_SIZE as usize;
+const HTTP_REPLY_LEN: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(10);
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -144,6 +146,18 @@ struct Upstream {
 
 impl Upstream {
     async fn start(state: &RelayState, name: &str, marker: u8, large_reply: bool) -> Self {
+        Self::start_with_payload_lengths(state, name, marker, large_reply, PAYLOAD_LEN, REPLY_LEN)
+            .await
+    }
+
+    async fn start_with_payload_lengths(
+        state: &RelayState,
+        name: &str,
+        marker: u8,
+        large_reply: bool,
+        payload_len: usize,
+        reply_len: usize,
+    ) -> Self {
         let id = unique_id();
         let address = format!("ipc://{id}");
         // This domain can copy a request into local bytes but cannot allocate
@@ -156,13 +170,13 @@ impl Upstream {
                     server_id: id.clone(),
                     server_instance_id: format!("{id}-i"),
                 },
-                budget(2 * PAYLOAD_LEN as u64, 0),
+                budget((payload_len + PAYLOAD_LEN) as u64, 0),
             )
             .unwrap(),
         );
         let probe = Arc::new(Probe {
-            expected: payload(PAYLOAD_LEN, marker),
-            reply: payload(REPLY_LEN, marker),
+            expected: payload(payload_len, marker),
+            reply: payload(reply_len, marker),
             large_reply,
             calls: AtomicUsize::new(0),
         });
@@ -545,13 +559,13 @@ async fn exercise_http_upload(
     upstream: &Upstream,
     original_client: &Arc<IpcClient>,
     address: std::net::SocketAddr,
-    charge: u64,
+    shm_charge: u64,
 ) {
     let mut upload = bounded(tokio::net::TcpStream::connect(address))
         .await
         .unwrap();
     let mut head = format!(
-        "POST /_c2/calls/call?route=http&method=probe HTTP/1.1\r\nHost: {address}\r\nContent-Length: {PAYLOAD_LEN}\r\nConnection: close\r\n"
+        "POST /_c2/calls/call?route=http&method=probe HTTP/1.1\r\nHost: {address}\r\nContent-Length: {HTTP_PAYLOAD_LEN}\r\nConnection: close\r\n"
     );
     for (key, value) in &http_headers(&upstream.entry) {
         head.push_str(&format!(
@@ -562,18 +576,29 @@ async fn exercise_http_upload(
     }
     head.push_str("\r\n");
     bounded(upload.write_all(head.as_bytes())).await.unwrap();
-    // Explicit HTTP framing: send 64 of the declared body bytes, then EOF.
+    const FIRST: usize = c2_config::CHUNK_SIZE as usize + 64;
+    let copy_windows = 2 * c2_config::CHUNK_SIZE;
     bounded(upload.write_all(&upstream.probe.expected[..64]))
         .await
         .unwrap();
     bounded(async {
-        while state.domain_snapshot().memory.used_bytes < charge {
+        while original_client.pending_len_for_test() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(state.domain_snapshot().memory.used_bytes, copy_windows);
+    bounded(upload.write_all(&upstream.probe.expected[64..FIRST]))
+        .await
+        .unwrap();
+    bounded(async {
+        while state.domain_snapshot().memory.used_bytes < copy_windows + shm_charge {
             tokio::task::yield_now().await;
         }
     })
     .await;
     let live = snapshot(&state, "HTTP-upload-before-publication");
-    assert_eq!(live.memory.used_bytes, charge);
+    assert_eq!(live.memory.used_bytes, copy_windows + shm_charge);
     assert_eq!(upstream.probe.calls.load(Ordering::SeqCst), 0);
     assert!(
         state
@@ -651,6 +676,11 @@ async fn exercise_http_upload(
     );
     assert_eq!(binding.route_name(), upstream.entry.name);
     assert_eq!(upstream.probe.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state.domain_snapshot().operations.used_operations, 0);
+    // SAFETY: observing allocation counters leaves the original pool unchanged.
+    let pool = unsafe { original_client.request_pool_for_test() }.unwrap();
+    assert_eq!(pool.read().stats().alloc_count, 0);
+    drop(pool);
     drop(lease);
     let mut idle = state.evict_idle(0);
     assert_eq!(
@@ -688,7 +718,10 @@ async fn exercise_http_upload(
     );
     assert_eq!(upstream.probe.calls.load(Ordering::SeqCst), 1);
     let complete = snapshot(&state, "HTTP-complete-call-consumed-response");
-    assert_eq!(complete.file_spill.peak_bytes, REPLY_LEN as u64);
+    assert_eq!(
+        complete.file_spill.peak_bytes,
+        upstream.probe.reply.len() as u64
+    );
     assert_eq!(complete.file_spill.used_bytes, 0);
     let idle = state.evict_idle(0);
     assert_eq!(idle.len(), 1);
@@ -715,12 +748,20 @@ async fn exercise_http_upload(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_http_incomplete_upload_and_completed_call_refund_after_idle_close() {
-    let dedicated = DedicatedSegment::required_shm_size(PAYLOAD_LEN).unwrap() as u64;
-    let budget_limit = dedicated + 2 * PAYLOAD_LEN as u64 + c2_config::CHUNK_SIZE;
-    let fair_window = (budget_limit - PAYLOAD_LEN as u64) / 2;
-    let charge = dedicated + PAYLOAD_LEN as u64 + fair_window;
-    let state = state(budget_limit, REPLY_LEN as u64);
-    let upstream = Upstream::start(&state, "http", 113, true).await;
+    let dedicated = DedicatedSegment::required_shm_size(HTTP_PAYLOAD_LEN).unwrap() as u64;
+    let budget_limit = dedicated + 4 * c2_config::CHUNK_SIZE;
+    // The first upload needs both copy windows and dedicated SHM.
+    // The larger reply must reassemble in the file spill budget.
+    let state = state(budget_limit, HTTP_REPLY_LEN as u64);
+    let upstream = Upstream::start_with_payload_lengths(
+        &state,
+        "http",
+        113,
+        true,
+        HTTP_PAYLOAD_LEN,
+        HTTP_REPLY_LEN,
+    )
+    .await;
     // Keep the original acquired client so an unnoticed eviction/replacement
     // cannot masquerade as survival of the HTTP upload's connection.
     let (lease, original_client, _) = upstream.acquire(&state).await;
@@ -744,7 +785,7 @@ async fn actual_http_incomplete_upload_and_completed_call_refund_after_idle_clos
         &upstream,
         &original_client,
         address,
-        charge,
+        dedicated,
     ))
     .catch_unwind()
     .await;

@@ -6,6 +6,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub const EDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_RELAY_EDGE_MAX_CONNECTIONS: usize = 512;
+pub const DEFAULT_RELAY_EDGE_MAX_CONCURRENT_STREAMS: u32 = 128;
+pub const DEFAULT_RELAY_EDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_RELAY_REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayEdgeTlsMode {
     ExplicitCert,
@@ -22,6 +28,10 @@ pub struct RelayConfig {
     pub bind: String,
     /// Optional business and discovery listener.
     pub edge_bind: Option<String>,
+    pub edge_max_connections: usize,
+    pub edge_max_concurrent_streams: u32,
+    pub edge_idle_timeout: Duration,
+    pub request_body_idle_timeout: Duration,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub tls_auto: bool,
@@ -58,6 +68,10 @@ impl Default for RelayConfig {
             domain_limits: crate::DomainLimits::default(),
             bind: "127.0.0.1:8080".into(),
             edge_bind: None,
+            edge_max_connections: DEFAULT_RELAY_EDGE_MAX_CONNECTIONS,
+            edge_max_concurrent_streams: DEFAULT_RELAY_EDGE_MAX_CONCURRENT_STREAMS,
+            edge_idle_timeout: DEFAULT_RELAY_EDGE_IDLE_TIMEOUT,
+            request_body_idle_timeout: DEFAULT_RELAY_REQUEST_BODY_IDLE_TIMEOUT,
             tls_cert: None,
             tls_key: None,
             tls_auto: false,
@@ -94,6 +108,10 @@ impl fmt::Debug for RelayConfig {
 }
 
 impl RelayConfig {
+    pub fn effective_edge_handshake_timeout(&self) -> Duration {
+        self.edge_idle_timeout.min(EDGE_HANDSHAKE_TIMEOUT)
+    }
+
     pub fn iroh_enabled(&self) -> bool {
         self.bridge.is_some()
             || self.cluster_secret.is_some()
@@ -161,6 +179,23 @@ impl RelayConfig {
         }
         let bridge = self.validate_iroh()?;
         self.edge_tls_mode()?;
+        if self.edge_max_connections == 0 {
+            return Err("--edge-max-connections must be positive".into());
+        }
+        if self.edge_max_concurrent_streams == 0 {
+            return Err("--edge-max-concurrent-streams must be positive".into());
+        }
+        for (flag, timeout) in [
+            ("--edge-idle-timeout-secs", self.edge_idle_timeout),
+            (
+                "--request-body-idle-timeout-secs",
+                self.request_body_idle_timeout,
+            ),
+        ] {
+            if timeout.is_zero() || crate::validate_timeout(timeout).is_err() {
+                return Err(format!("{flag} must be a positive timeout in range"));
+            }
+        }
         if !self.advertise_url.is_empty() {
             let valid = url::Url::parse(&self.advertise_url)
                 .ok()
