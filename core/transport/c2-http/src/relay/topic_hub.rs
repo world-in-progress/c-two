@@ -1375,6 +1375,17 @@ impl BodyState {
                     }
                     let selection = {
                         let mut state = self.hub.inner.lock();
+                        let now_abandoned = self.control.is_consumer_requested();
+                        let now_lifecycle = self.control.cause() == Some(CancelCause::Lifecycle);
+                        let now_cancelled =
+                            now_abandoned || (now_lifecycle && !self.shutdown.is_cancelled());
+                        if (now_abandoned && !abandoned)
+                            || (now_lifecycle && !lifecycle)
+                            || (now_cancelled && !cancelled)
+                        {
+                            drop(state);
+                            continue;
+                        }
                         if let Some(error) = &self.pending_terminal {
                             let last_is_pending = state
                                 .last_hold
@@ -1977,6 +1988,12 @@ async fn run_source(relay: Arc<RelayState>, hub: Arc<Hub>, mut source: TopicSour
         cancellation("relay_shutdown")
     } else if let Some(error) = pending_error {
         error
+    } else if cancelled == Some(CancelCause::Consumer) {
+        match terminal {
+            Ok(Some(error)) => error,
+            Ok(None) => cancellation("consumer_cancelled"),
+            Err(error) => error,
+        }
     } else {
         match terminal {
             Ok(Some(error)) => error,
@@ -3273,5 +3290,179 @@ mod tests {
         table.remove(&new);
         assert!(table.hubs.lock().is_empty());
         drop(guard);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selecting_rechecks_consumer_cancellation_after_acquiring_hub_lock() {
+        let domain = ForwardingDomain::new(DomainBudget::from_limits(
+            &c2_config::DomainLimits::default(),
+        ));
+        let hub = Arc::new(Hub {
+            key: HubKey {
+                scope: HubScope::Local {
+                    instance: "i".into(),
+                    route_uid: "r".into(),
+                },
+                topic: "state".into(),
+            },
+            inner: Mutex::new(HubState::default()),
+            changed: Arc::new(Notify::new()),
+            budget_changed: Arc::new(Notify::new()),
+            file_segments: Arc::new(AtomicUsize::new(0)),
+            latest_budgets: Arc::new(LatestBudgets::default()),
+        });
+        let mut sub = body(hub.clone(), &domain, 1, WireLagPolicy::Skip);
+        let control = sub.control.clone();
+        let _ready = sub.next().await.unwrap().unwrap();
+
+        // Hold hub.inner so sub.next() passes its pre-lock cancellation check
+        // with cancelled == false and blocks on acquiring hub.inner.
+        let next = {
+            let mut guard = hub.inner.lock();
+            let next = tokio::spawn(async move { sub.next().await });
+            std::thread::sleep(Duration::from_millis(20));
+            control.cancel(CancelCause::Consumer);
+            guard.terminal = Some(C2Error::new(
+                ErrorCode::ProtocolViolation,
+                "synthetic hub terminal",
+            ));
+            next
+        };
+
+        let bytes = tokio::time::timeout(Duration::from_secs(2), next)
+            .await
+            .expect("subscriber did not finish")
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let terminal =
+            topic_wire::decode_terminal(&bytes[topic_wire::RECORD_HEADER_LEN..]).unwrap();
+        assert_eq!(terminal.status, Status::Failed);
+        assert_eq!(terminal.error.code, ErrorCode::CallCancelled);
+        assert_eq!(terminal.error.details["cause"], "consumer_cancelled");
+    }
+
+    #[tokio::test]
+    async fn remote_consumer_cancel_drain_records_consumer_cancelled_not_protocol_violation() {
+        use axum::routing::{delete, post};
+
+        const UPSTREAM_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        const WAIT: Duration = Duration::from_secs(2);
+        let host = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (route, expected) = remote_test_route(host.local_addr().unwrap());
+        let finish = Arc::new(Notify::new());
+        let origin = axum::Router::new()
+            .route(
+                crate::TOPIC_SUBSCRIBE_PATH,
+                post({
+                    let finish = finish.clone();
+                    move || async {
+                        let stream = futures::stream::once(async move {
+                            finish.notified().await;
+                            let mut bytes = topic_wire::ready(1).unwrap();
+                            bytes.extend(topic_wire::terminal(&Terminal {
+                                status: Status::Failed,
+                                complete_items: 0,
+                                error: cancellation("consumer_cancelled"),
+                            }));
+                            Ok::<_, std::io::Error>(Bytes::from(bytes))
+                        });
+                        Response::builder()
+                            .header(header::CONTENT_TYPE, topic_wire::MEDIA_TYPE)
+                            .header("x-c2-call-token", UPSTREAM_TOKEN)
+                            .header(
+                                super::super::topic_remote::REGISTRATION_HEADER,
+                                "a".repeat(64),
+                            )
+                            .header(TOPIC_ADMISSION_REQUIRED_HEADER, "0")
+                            .header(TOPIC_HEAD_SEQ_HEADER, "0")
+                            .body(Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/_calls/{token}",
+                delete({
+                    let finish = finish.clone();
+                    move || {
+                        let finish = finish.clone();
+                        async move {
+                            finish.notify_waiters();
+                            StatusCode::NO_CONTENT
+                        }
+                    }
+                }),
+            );
+        let origin_task = tokio::spawn(async move { axum::serve(host, origin).await.unwrap() });
+        let state = test_state_for_client();
+        state.with_route_table_mut(|table| assert!(table.register_route(route.clone())));
+        let sub = tokio::time::timeout(
+            WAIT,
+            remote_test_subscription(
+                state.clone(),
+                route,
+                expected,
+                state.forwarding.admit_subscription().unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let token = sub.headers()["x-c2-call-token"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let hub = state
+            .topics
+            .hubs
+            .lock()
+            .values()
+            .next()
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        let mut body = sub.into_body().into_data_stream();
+        let ready = tokio::time::timeout(WAIT, body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.as_ref(), topic_wire::ready(1).unwrap());
+
+        assert!(state.forwarding.cancel_stream(&token, CancelCause::Consumer));
+        let bytes = tokio::time::timeout(WAIT, body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let terminal =
+            topic_wire::decode_terminal(&bytes[topic_wire::RECORD_HEADER_LEN..]).unwrap();
+        assert_eq!(terminal.error.code, ErrorCode::CallCancelled);
+        assert_eq!(terminal.error.details["cause"], "consumer_cancelled");
+
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let notified = hub.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if hub.inner.lock().upstream_done {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("remote hub did not finish upstream drain");
+        let hub_terminal = hub
+            .inner
+            .lock()
+            .terminal
+            .clone()
+            .expect("hub terminal recorded");
+        assert_eq!(hub_terminal.code, ErrorCode::CallCancelled);
+        assert_eq!(hub_terminal.details["cause"], "consumer_cancelled");
+
+        origin_task.abort();
     }
 }

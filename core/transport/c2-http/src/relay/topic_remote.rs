@@ -391,6 +391,9 @@ impl HttpTopicUpstream {
         Ok(slice.into_buffer(bytes))
     }
 
+    /// Drain any remaining HTTP body chunks after the hub stops reading.
+    /// When the caller broke out of `next_record`/`read_chunk` on consumer
+    /// cancellation before decoding a wire terminal, returns `Ok(None)`.
     pub(crate) async fn completion(&mut self) -> Result<Option<C2Error>, C2Error> {
         while let Some(chunk) = self
             .response
