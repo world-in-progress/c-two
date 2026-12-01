@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
 use std::task::{Context, Poll};
 
@@ -69,42 +69,53 @@ impl<T> Drop for ForwardingWaiter<T> {
     }
 }
 
-/// One coalesced intent per call. The first cause keeps its meaning.
+/// One coalesced intent per call. The first cause keeps its meaning while a
+/// subsequent consumer cancel still sets the consumer-requested bit atomically.
 pub(crate) struct StreamCancellation {
-    cause: AtomicU8,
-    consumer_requested: AtomicBool,
+    // 0 = none, 1 = consumer, 2 = lifecycle, 3 = lifecycle + consumer requested.
+    state: AtomicU8,
     changed: Notify,
 }
 
 impl StreamCancellation {
+    const NONE: u8 = 0;
+    const CONSUMER: u8 = 1;
+    const LIFECYCLE: u8 = 2;
+    const LIFECYCLE_AND_CONSUMER: u8 = 3;
+
     fn new() -> Self {
         Self {
-            cause: AtomicU8::new(0),
-            consumer_requested: AtomicBool::new(false),
+            state: AtomicU8::new(Self::NONE),
             changed: Notify::new(),
         }
     }
 
     pub(crate) fn cancel(&self, cause: c2_wire::rpc::CancelCause) {
-        let value = match cause {
-            c2_wire::rpc::CancelCause::Consumer => 1,
-            c2_wire::rpc::CancelCause::Lifecycle => 2,
-        };
-        let first = self
-            .cause
-            .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
+        let updated = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| match cause {
+                c2_wire::rpc::CancelCause::Consumer => match current {
+                    Self::NONE => Some(Self::CONSUMER),
+                    Self::LIFECYCLE => Some(Self::LIFECYCLE_AND_CONSUMER),
+                    _ => None,
+                },
+                c2_wire::rpc::CancelCause::Lifecycle => match current {
+                    Self::NONE => Some(Self::LIFECYCLE),
+                    _ => None,
+                },
+            })
             .is_ok();
-        let consumer = cause == c2_wire::rpc::CancelCause::Consumer
-            && !self.consumer_requested.swap(true, Ordering::AcqRel);
-        if first || consumer {
+        if updated {
             self.changed.notify_waiters();
         }
     }
 
     pub(crate) fn cause(&self) -> Option<c2_wire::rpc::CancelCause> {
-        match self.cause.load(Ordering::Acquire) {
-            1 => Some(c2_wire::rpc::CancelCause::Consumer),
-            2 => Some(c2_wire::rpc::CancelCause::Lifecycle),
+        match self.state.load(Ordering::Acquire) {
+            Self::CONSUMER => Some(c2_wire::rpc::CancelCause::Consumer),
+            Self::LIFECYCLE | Self::LIFECYCLE_AND_CONSUMER => {
+                Some(c2_wire::rpc::CancelCause::Lifecycle)
+            }
             _ => None,
         }
     }
@@ -122,7 +133,10 @@ impl StreamCancellation {
     }
 
     pub(crate) fn is_consumer_requested(&self) -> bool {
-        self.consumer_requested.load(Ordering::Acquire)
+        matches!(
+            self.state.load(Ordering::Acquire),
+            Self::CONSUMER | Self::LIFECYCLE_AND_CONSUMER
+        )
     }
 
     pub(crate) async fn wait_consumer_requested(&self) {
@@ -402,5 +416,38 @@ mod tests {
         domain.drain().await;
         assert_eq!(domain.snapshot().used_operations, 0);
         assert_eq!(domain.budget().snapshot().memory.used_bytes, 0);
+    }
+
+    #[test]
+    fn stream_cancellation_publishes_first_cause_and_consumer_flag_atomically() {
+        let consumer_first = StreamCancellation::new();
+        assert_eq!(consumer_first.cause(), None);
+        assert!(!consumer_first.is_consumer_requested());
+        consumer_first.cancel(c2_wire::rpc::CancelCause::Consumer);
+        assert_eq!(
+            consumer_first.cause(),
+            Some(c2_wire::rpc::CancelCause::Consumer)
+        );
+        assert!(consumer_first.is_consumer_requested());
+        consumer_first.cancel(c2_wire::rpc::CancelCause::Lifecycle);
+        assert_eq!(
+            consumer_first.cause(),
+            Some(c2_wire::rpc::CancelCause::Consumer)
+        );
+        assert!(consumer_first.is_consumer_requested());
+
+        let lifecycle_first = StreamCancellation::new();
+        lifecycle_first.cancel(c2_wire::rpc::CancelCause::Lifecycle);
+        assert_eq!(
+            lifecycle_first.cause(),
+            Some(c2_wire::rpc::CancelCause::Lifecycle)
+        );
+        assert!(!lifecycle_first.is_consumer_requested());
+        lifecycle_first.cancel(c2_wire::rpc::CancelCause::Consumer);
+        assert_eq!(
+            lifecycle_first.cause(),
+            Some(c2_wire::rpc::CancelCause::Lifecycle)
+        );
+        assert!(lifecycle_first.is_consumer_requested());
     }
 }
