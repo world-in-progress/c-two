@@ -1,3 +1,12 @@
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader},
+    process::{Child, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 
@@ -83,4 +92,96 @@ fn relay_dry_run_redacts_mesh_credentials() {
         .stdout(predicate::str::contains("bridge_token=set"))
         .stdout(predicate::str::contains("cluster_secret=set"))
         .stdout(predicate::str::contains("-password").not());
+}
+
+struct BridgeProcess(Child);
+
+impl Drop for BridgeProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn bridge_startup_reports_generated_token_file_without_printing_token() {
+    assert_bridge_startup(None);
+}
+
+#[test]
+fn bridge_startup_reports_configured_token_without_printing_token() {
+    assert_bridge_startup(Some("configured-bridge-test-token"));
+}
+
+fn assert_bridge_startup(configured_token: Option<&str>) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("bridge");
+    let stderr_path = dir.path().join("stderr");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_c3"));
+    for (key, _) in std::env::vars() {
+        if key.starts_with("C2_") || key == "RUST_LOG" {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("C2_ENV_FILE", "")
+        .args([
+            "bridge",
+            "--bind",
+            "127.0.0.1:0",
+            "--quic-bind",
+            "off",
+            "--state-dir",
+        ])
+        .arg(&state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(File::create(&stderr_path).unwrap());
+    if let Some(token) = configured_token {
+        command.args(["--token", token]);
+    }
+    let mut bridge = BridgeProcess(command.spawn().unwrap());
+    let stdout_pipe = bridge.0.stdout.take().unwrap();
+    let (ready, announcement) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut stdout = String::new();
+        for line in BufReader::new(stdout_pipe).lines() {
+            let line = line.unwrap();
+            if line == "Press Ctrl+C to stop." {
+                let _ = ready.send(());
+            }
+            stdout.push_str(&line);
+            stdout.push('\n');
+        }
+        stdout
+    });
+    let started = announcement.recv_timeout(Duration::from_secs(10));
+    drop(bridge);
+    let stdout = reader.join().unwrap();
+    let stderr = fs::read_to_string(stderr_path).unwrap();
+    started.unwrap_or_else(|err| {
+        panic!("bridge did not announce startup ({err}): stdout={stdout:?} stderr={stderr:?}")
+    });
+
+    let token_path = state.join("bridge-token");
+    let token = if let Some(token) = configured_token {
+        assert!(stdout.contains("Bridge token: using configured value"));
+        assert!(!token_path.exists());
+        token.to_owned()
+    } else {
+        assert!(stdout.contains(&format!(
+            "Bridge token stored in {} (owner-only file)",
+            token_path.display()
+        )));
+        let token = fs::read_to_string(token_path).unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(
+            token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        token
+    };
+    assert!(!stdout.contains(&token), "bridge token leaked to stdout");
+    assert!(!stderr.contains(&token), "bridge token leaked to stderr");
 }

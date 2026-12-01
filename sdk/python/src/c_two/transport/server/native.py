@@ -260,7 +260,7 @@ class NativeServerBridge:
                     f'{", ".join(unknown_initial)}',
                 )
             try:
-                _outcome, native_concurrency, native_registration = (
+                outcome, native_concurrency, native_registration = (
                     self._runtime_session.register_route(
                         routing_name,
                         dispatcher,
@@ -292,6 +292,22 @@ class NativeServerBridge:
                 raise
             slot.scheduler = Scheduler(native_concurrency, method_index, registration=native_registration)
             self._slots[routing_name] = slot
+        if outcome.get('relay_registered'):
+            pickle_inputs = [
+                item['method']
+                for item in portability_diagnostics
+                if item['code'] == 'python_only_pickle' and item['position'] == 'input'
+            ]
+            if pickle_inputs:
+                logger.warning(
+                    'Relay route %r (CRM %s) accepts pickle input for: %s. '
+                    'Deserializing untrusted pickle input permits arbitrary code execution on the Host. '
+                    'Use an explicit @cc.transfer(...) binding or authenticate callers before dispatch '
+                    'and allow only fully trusted Python peers.',
+                    routing_name,
+                    crm_name,
+                    ', '.join(pickle_inputs),
+                )
         return native_registration
 
     def unregister_crm(self, name: str) -> dict[str, Any]:

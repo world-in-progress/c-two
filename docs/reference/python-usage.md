@@ -8,7 +8,7 @@ The [0.12.0 release notes](../releases/0.12.0.md) describe migration from 0.11.0
 
 ## Portable payloads (FastDB)
 
-Portable methods use the explicit FastDB binding below.
+Use an explicit `@cc.transfer(...)` binding for portable FastDB data. Python methods and topics with a payload but no explicit binding default to Python-only pickle. Deserializing untrusted pickle bytes can execute arbitrary code in the receiving process: the Host for method inputs, the caller for outputs, and the subscriber for topics. Use pickle only between fully trusted Python peers. Never expose a CRM that accepts pickle inputs to callers you do not fully trust. On successful relay registration, the Python SDK warns when the CRM has any pickle input methods.
 
 Methods that must move structured data across language boundaries bind an explicit FastDB specification. FastDB Core owns the nested payload semantics — validation, canonical identity, binary layout, builders, views, invalidation, and payload-only codegen — while C-Two owns the outer contract, routing, transport, and lifetimes:
 

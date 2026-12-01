@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+};
 
 use anyhow::{Result, anyhow};
 use c2_config::{BridgeConfigOverrides, ConfigResolver, ConfigSources, EnvCatalog};
@@ -31,7 +34,6 @@ pub struct BridgeArgs {
 }
 
 pub fn run(args: BridgeArgs) -> Result<()> {
-    let catalog = EnvCatalog::load(ConfigSources::from_process())?;
     let config = ConfigResolver::resolve_bridge(
         BridgeConfigOverrides {
             bind: args.bind,
@@ -41,7 +43,7 @@ pub fn run(args: BridgeArgs) -> Result<()> {
             state_dir: args.state_dir,
             token: args.token,
         },
-        &catalog,
+        &EnvCatalog::load(ConfigSources::from_process())?,
     )?;
     if args.dry_run {
         println!("bind={}", config.bind);
@@ -70,6 +72,13 @@ pub fn run(args: BridgeArgs) -> Result<()> {
         return Ok(());
     }
 
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     ctrlc::set_handler(move || {
         let _ = tx.try_send(());
@@ -92,8 +101,16 @@ pub fn run(args: BridgeArgs) -> Result<()> {
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
             println!("C-Two bridge certificate sha256:{hex}");
-            println!("Bridge token: {}", bridge.token());
+            if let Some(path) = bridge.token_path() {
+                println!(
+                    "Bridge token stored in {} (owner-only file)",
+                    path.display()
+                );
+            } else {
+                println!("Bridge token: using configured value");
+            }
             println!("Press Ctrl+C to stop.");
+            io::stdout().flush()?;
             tokio::select! {
                 result = bridge.wait() => result.map_err(anyhow::Error::msg),
                 _ = rx.recv() => bridge.stop().await.map_err(anyhow::Error::msg),

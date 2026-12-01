@@ -58,7 +58,7 @@ C-Two 升级 `c3 relay` 边缘传输并引入跨 NAT 加密组网，在 0.x 阶�
 
 - **`c3 bridge`（`iroh-relay 1.5.0` `server` feature）：**
   - 默认 0 参数即可启动：`--bind`（默认 `0.0.0.0:8443`）、`--quic-bind`（默认 `0.0.0.0:7842`，传 `off` 关闭 QAD UDP）、`--tls-cert/--tls-key` 或在 `--state-dir`（默认 `~/.c3-bridge`）持久化自动自签证书；
-  - 默认强制私有准入，复用 `iroh-relay` 原生 `Authorization: Bearer`（`RelayConfig::with_auth_token` / `ClientRequest::auth_token()`）与 `--token`（未指定时自动生成持久化，Unix `0600` / Windows TokenUser ACL），在 `AccessControl::on_connect`（101 与身份握手后、入转发表前）拒绝未授权节点；启动打印可直接复用的 `--bridge` 模板串（含自签 `?pin=<64hex>` 与非默认 `&quic=` 参数）和 token。
+  - 默认强制私有准入，复用 `iroh-relay` 原生 `Authorization: Bearer`（`RelayConfig::with_auth_token` / `ClientRequest::auth_token()`）与 `--token`（未指定时自动生成持久化，Unix `0600` / Windows TokenUser ACL），在 `AccessControl::on_connect`（101 与身份握手后、入转发表前）拒绝未授权节点；启动打印可直接复用的 `--bridge` 模板串（含自签 `?pin=<64hex>` 与非默认 `&quic=` 参数），凭据输出见 2026-12-01 修订。
 - **`c3 relay` 跨 NAT 组网（Mesh 8 → Mesh 9，`PROTOCOL_VERSION = 9`）：**
   - 仅新增 3 个跨机参数并复用现有 `--seeds` 与 `--state-dir`：`--bridge <URL>`（支持标准 HTTPS URL 及非机密查询参数 `?pin=<64hex>`、`&quic=<port|off>`，底层通过 `CaTlsConfig::custom_server_cert_verifier` 复用叶证书 DER SHA-256 验签）、`--bridge-token <SECRET>`（与 URL 与集群密钥彻底隔离）、`--cluster-secret <SECRET>`；`--seeds` 统一支持 `http://...`（本机回环集群）与 `iroh://<endpoint_id>`（跨 NAT 集群，必要时允许 `@<ip:port>` 直连提示）。
   - 持久化 Ed25519 `SecretKey` 于 `--state-dir`（`mesh-key.ed25519`，所有者独享权限），构造 `Endpoint::builder(presets::Minimal)` + `RelayMode::Custom(private_bridge_map)`（无 `--bridge` 时走 `RelayMode::Disabled`）。未显式传 `--relay-id` 时由持久化 `EndpointId` 确定性派生稳定 `relay_id`，避免重启残留旧持有者触发虚假 `719`。
@@ -104,3 +104,7 @@ Mesh 10（`PROTOCOL_VERSION = 10`）替换上述 Mesh 9 协议及其全部 ALPN�
 每个 relay 最多保存 1,024 个端点授权，有效期为 60 秒。授权过期或被容量淘汰后，已有连接可继续服务，新建连接会重新互证。离群和强制离群在从路由表移除成员的同时作废该端点的在途认证与授权、清除通道缓存，并立即关闭当时已建立的入站和出站 QUIC 业务连接，此后重新加入的新连接可继续服务。持有有效集群密钥的节点可以重新互证并加入。
 
 relay 对认证失败、超时和业务通道准入拒绝发出限流告警，并在下一条告警中汇报此前抑制的次数。iroh 关闭明文 HTTP captive portal 检查，保留 HTTPS 探测。
+
+## 2026-12-01 修订：跳板日志与凭据
+
+`c3 bridge` 常规启动启用 tracing，遵循 `RUST_LOG`，默认为 `info`。跳板准入层的 `bridge connection denied` 告警使用固定原因，每 5 秒最多记录一次，并在下一条告警中汇报此前抑制的次数。启动时输出私有 `bridge-token` 文件路径或提示使用显式配置，标准输出不包含明文 token。跳板运行期间只保留 token 的 SHA-256 摘要用于准入校验。
