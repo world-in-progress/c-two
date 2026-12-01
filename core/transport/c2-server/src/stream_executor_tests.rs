@@ -103,8 +103,9 @@ fn encoding_waits(shm: bool, shutdown: ShutdownPoint) {
     };
     let call = conn.calls.lock().open(1, data).unwrap();
     conn.core.stream_open(1).unwrap();
-    let route = reserve_accepted_route_execution(&server, &identity, 1, CallMode::ServerStream)
-        .unwrap_or_else(|_| panic!("stream route admission failed"));
+    let route =
+        reserve_accepted_route_execution(&server, &identity, 1, CallMode::ServerStream, false)
+            .unwrap_or_else(|_| panic!("stream route admission failed"));
     *call.data.stream.lock() = Some(StreamCallControl {
         route_uid: route.route.route_uid.clone(),
         cancellation: None,

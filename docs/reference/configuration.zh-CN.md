@@ -72,7 +72,7 @@ Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`
 
 本机控制入口仅接受回环地址。可选的业务边缘入口接受发现和 RPC。边缘默认在非回环地址启用持久化自签 TLS，在回环地址使用明文。显式证书和私钥必须成对设置。显式证书、`--tls-auto` 和 `--insecure-plaintext` 互斥。SAN 用于自动证书。状态目录保存自动证书和 iroh 端点私钥。
 
-`--edge-bind` 入口支持传输层 TLS、契约校验、容量限制与流控，不内置调用者身份认证。面向公网部署时，使用具备调用者鉴权的反向代理，限制对边缘入口的直接访问，并按需配置 Host 的 `admission_hook`。回环控制入口（`--bind`）信任整个本机网络命名空间。在共享多用户主机上，使用操作系统网络命名空间、容器或独立主机隔离控制入口。见 [ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)。
+`--edge-bind` 入口支持传输层 TLS、契约校验、容量限制与流控，不内置调用者身份认证。面向公网部署时，使用具备调用者鉴权的反向代理，限制对边缘入口的直接访问，并按需配置 Host 的 `admission_hook`。反向代理通过 `x-c2-meta-*` 头向该钩子传递可信身份元数据时，必须先剥离或覆写调用方自带的 `x-c2-meta-*` 头。回环控制入口（`--bind`）信任整个本机网络命名空间。在共享多用户主机上，使用操作系统网络命名空间、容器或独立主机隔离控制入口。见 [ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)。
 
 `c3 bridge` 通过 HTTPS 提供节点会合与密文转发，默认在 UDP 7842 提供 QUIC 地址发现。它在私有状态目录中保存自动生成的证书 `bridge-cert.pem`、私钥 `bridge-key.pem` 和 `bridge-token`。启动时输出跳板 URL、证书指纹和私有 `bridge-token` 的路径，或提示正在使用显式配置的 token。Dry-run 仅显示凭据的设置状态，且不创建文件或监听套接字。见 [c3 bridge](../../cli/README.md#bridge)。
 
@@ -80,7 +80,7 @@ Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`
 
 跳板 URL 形如 `https://host:8443?pin=<64-lower-hex>&quic=off`。自动生成的证书使用叶证书 DER 的 SHA-256 指纹校验，省略 `pin` 时按 WebPKI 验证。省略 `quic` 时采用 7842，或填写其他端口或 `off`。配置跳板、集群密钥或 `iroh://` seed 会启用 iroh。无跳板的 seed 必须附加 `@<ip:port>`。Relay 在 `~/.c3-relay` 或指定状态目录下持久化 `mesh-key.ed25519`，未显式指定 relay ID 时从端点身份派生。通过 iroh 的控制请求与数据请求使用独立的 QUIC 连接。Relay 保留 HTTPS 探测，并关闭明文 HTTP captive portal 检查。跨机 relay 经 iroh 加入 Mesh 10 并交换路由。使用同一跳板时，可用启动时输出的 `iroh://<endpoint-id>` 作为 seed。直连时使用 `iroh://<endpoint-id>@<ip:port>`，其中地址必须可达。HTTP seed 用于回环组网。SDK 配置 HTTP(S) relay 锚点。发现响应返回 `proxy_via_anchor: true` 时，SDK 沿用该 URL 和 TLS 信任配置，由锚点转发到持有路由的 relay。见 [ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)。
 
-公网边缘面达到 TCP 连接上限后暂停接受新连接。TLS 握手、明文 HTTP/2 前言探测以及 HTTP/2 握手各自最多等待 10 秒或连接空闲超时，取较小值。HTTP/1.1 以连接空闲超时限制读取请求头的等待，HTTP/2 只在没有活跃流时启动连接空闲计时。以上连接限制只作用于公网边缘面。请求体空闲超时作用于 relay 业务请求的上传和要求读取空体的请求。上传只有收到非空字节才算进展。Host 执行及响应下载不受这两个空闲超时影响。四项设置均须为正数。
+`--edge-max-connections` 设置公网边缘全局 TCP 连接上限。按来源 IP 限流由反向代理或防火墙负责。公网边缘的 HTTP/2 请求头部列表固定上限为 64 KiB。公网边缘面达到 TCP 连接上限后暂停接受新连接。TLS 握手、明文 HTTP/2 前言探测以及 HTTP/2 握手各自最多等待 10 秒或连接空闲超时，取较小值。HTTP/1.1 以连接空闲超时限制读取请求头的等待，HTTP/2 只在没有活跃流时启动连接空闲计时。以上连接限制只作用于公网边缘面。请求体空闲超时作用于 relay 业务请求的上传和要求读取空体的请求。上传只有收到非空字节才算进展。Host 执行及响应下载不受这两个空闲超时影响。四项设置均须为正数。
 
 ## 固定传输常量
 

@@ -114,6 +114,15 @@ struct SchedulerState {
     local_streams: Vec<Weak<LocalStreamCancellationInner>>,
 }
 
+impl SchedulerState {
+    fn enqueue(&mut self, access: HeldAccess) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        self.queue.push_back(QueuedPermit { ticket, access });
+        ticket
+    }
+}
+
 /// The first cancellation source wins. Host lifecycle cancellation still
 /// delivers an item produced by the current step before cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,7 +287,7 @@ pub struct SchedulerGuard {
 pub(crate) struct SchedulerPendingPermit {
     inner: Arc<SchedulerInner>,
     access: HeldAccess,
-    ticket: u64,
+    ticket: Option<u64>,
     admission_generation: u64,
     completed: bool,
     slot: Option<SchedulerCallSlot>,
@@ -317,12 +326,7 @@ impl SchedulerCallSlot {
         let admission = self.0.inner.admission.lock();
         admission.check_continuation(self.0.admission_generation)?;
         let mut state = self.0.inner.state.lock().unwrap();
-        let ticket = state.next_ticket;
-        state.next_ticket = state.next_ticket.wrapping_add(1);
-        state.queue.push_back(QueuedPermit {
-            ticket,
-            access: self.0.access,
-        });
+        let ticket = Some(state.enqueue(self.0.access));
         Ok(SchedulerPendingPermit {
             inner: Arc::clone(&self.0.inner),
             access: self.0.access,
@@ -613,9 +617,7 @@ impl Scheduler {
             admission.check_continuation(slot.0.admission_generation)?;
             let mut state = self.inner.state.lock().unwrap();
             state.pending += 1;
-            let ticket = state.next_ticket;
-            state.next_ticket = state.next_ticket.wrapping_add(1);
-            state.queue.push_back(QueuedPermit { ticket, access });
+            let ticket = Some(state.enqueue(access));
             SchedulerPendingPermit {
                 inner: Arc::clone(&self.inner),
                 access,
@@ -633,7 +635,7 @@ impl Scheduler {
         &self,
         method_idx: u16,
     ) -> Result<SchedulerPendingPermit, SchedulerAcquireError> {
-        self.reserve_pending_with_generation(method_idx, None, None)
+        self.reserve_pending_with_generation(method_idx, None, None, true)
     }
 
     pub(crate) fn reserve_pending_in_generation(
@@ -641,7 +643,16 @@ impl Scheduler {
         method_idx: u16,
         generation: u64,
     ) -> Result<SchedulerPendingPermit, SchedulerAcquireError> {
-        self.reserve_pending_with_generation(method_idx, Some(generation), None)
+        self.reserve_pending_with_generation(method_idx, Some(generation), None, true)
+    }
+
+    /// Count incomplete input against route capacity without taking a FIFO position.
+    pub(crate) fn reserve_pending_deferred_in_generation(
+        &self,
+        method_idx: u16,
+        generation: u64,
+    ) -> Result<SchedulerPendingPermit, SchedulerAcquireError> {
+        self.reserve_pending_with_generation(method_idx, Some(generation), None, false)
     }
 
     fn reserve_local_stream(
@@ -649,7 +660,7 @@ impl Scheduler {
         method_idx: u16,
         cancellation: &LocalStreamCancellation,
     ) -> Result<SchedulerPendingPermit, SchedulerAcquireError> {
-        self.reserve_pending_with_generation(method_idx, None, Some(cancellation))
+        self.reserve_pending_with_generation(method_idx, None, Some(cancellation), true)
     }
 
     fn reserve_pending_with_generation(
@@ -657,6 +668,7 @@ impl Scheduler {
         method_idx: u16,
         generation: Option<u64>,
         local_cancellation: Option<&LocalStreamCancellation>,
+        enqueue: bool,
     ) -> Result<SchedulerPendingPermit, SchedulerAcquireError> {
         let access = self.held_access(method_idx);
         let admission = self.inner.admission.lock();
@@ -686,9 +698,7 @@ impl Scheduler {
                 .retain(|stream| stream.strong_count() > 0);
             state.local_streams.push(Arc::downgrade(&cancellation.0));
         }
-        let ticket = state.next_ticket;
-        state.next_ticket = state.next_ticket.wrapping_add(1);
-        state.queue.push_back(QueuedPermit { ticket, access });
+        let ticket = enqueue.then(|| state.enqueue(access));
 
         Ok(SchedulerPendingPermit {
             inner: Arc::clone(&self.inner),
@@ -869,13 +879,16 @@ impl SchedulerPendingPermit {
             self.inner
                 .check_accepted_admission(&admission, &state, self.admission_generation)?;
         }
+        let ticket = *self
+            .ticket
+            .get_or_insert_with(|| state.enqueue(self.access));
         if !self
             .inner
-            .can_activate(&state, self.ticket, self.access, self.continuation)
+            .can_activate(&state, ticket, self.access, self.continuation)
         {
             return Ok(None);
         }
-        self.inner.remove_queued(&mut state, self.ticket);
+        self.inner.remove_queued(&mut state, ticket);
         match self.access {
             HeldAccess::Parallel => {}
             HeldAccess::Read => state.active_readers += 1,
@@ -904,7 +917,9 @@ impl Drop for SchedulerPendingPermit {
         if self.slot.is_none() {
             state.pending -= 1;
         }
-        inner.remove_queued(&mut state, self.ticket);
+        if let Some(ticket) = self.ticket {
+            inner.remove_queued(&mut state, ticket);
+        }
         self.completed = true;
         inner.notify_all();
     }
@@ -982,6 +997,76 @@ mod tests {
 
     fn empty_map() -> HashMap<u16, AccessLevel> {
         HashMap::new()
+    }
+
+    #[test]
+    fn incomplete_input_counts_toward_capacity_without_blocking_ready_calls() {
+        for mode in [
+            ConcurrencyMode::Exclusive,
+            ConcurrencyMode::ReadParallel,
+            ConcurrencyMode::Parallel,
+        ] {
+            let admission = Arc::new(AdmissionGate::new());
+            let scheduler = Scheduler::with_admission(
+                mode,
+                HashMap::from([(0, AccessLevel::Write), (1, AccessLevel::Read)]),
+                SchedulerLimits::try_from_usize(Some(2), Some(1)).unwrap(),
+                Arc::clone(&admission),
+            );
+            let generation = admission.lock().generation;
+            let incomplete = scheduler
+                .reserve_pending_deferred_in_generation(0, generation)
+                .unwrap();
+            let mut ready = scheduler
+                .reserve_pending_in_generation(1, generation)
+                .unwrap();
+            assert_eq!(
+                scheduler
+                    .reserve_pending_deferred_in_generation(0, generation)
+                    .unwrap_err(),
+                SchedulerAcquireError::Capacity {
+                    field: "max_pending",
+                    limit: 2
+                },
+            );
+            let mut guard = ready
+                .activate_ready()
+                .unwrap()
+                .expect("the complete call is ready to execute");
+            guard.commit().unwrap();
+            drop(guard);
+
+            admission.lock().begin_drain();
+            assert_eq!(
+                scheduler.reserve_pending(0).unwrap_err(),
+                SchedulerAcquireError::Closed
+            );
+            let mut guard = incomplete.try_activate().unwrap();
+            guard.commit().unwrap();
+            drop(guard);
+
+            let mut incomplete = scheduler
+                .reserve_pending_deferred_in_generation(0, generation)
+                .unwrap();
+            admission.lock().terminate();
+            admission.lock().begin_start();
+            assert_eq!(
+                incomplete.activate_ready().unwrap_err(),
+                SchedulerAcquireError::Unavailable
+            );
+            drop(incomplete);
+            let new_generation = admission.lock().generation;
+            let mut incomplete = scheduler
+                .reserve_pending_deferred_in_generation(0, new_generation)
+                .unwrap();
+            scheduler.close();
+            assert_eq!(
+                incomplete.activate_ready().unwrap_err(),
+                SchedulerAcquireError::Closed
+            );
+            drop(incomplete);
+            assert_eq!(scheduler.snapshot().pending, 0);
+        }
     }
 
     #[tokio::test]

@@ -225,7 +225,9 @@ impl HttpListener {
             .initial_connection_window_size(stream_window * 16)
             .max_send_buffer_size(H2_FRAME_BYTES);
         if let Some(limits) = self.edge_limits {
-            builder.max_concurrent_streams(limits.max_concurrent_streams);
+            builder
+                .max_concurrent_streams(limits.max_concurrent_streams)
+                .max_header_list_size(c2_config::EDGE_MAX_HEADER_LIST_SIZE);
         }
         let mut conn = tokio::select! {
             _ = stop.cancelled() => return Ok(()),
