@@ -218,10 +218,21 @@ fn loopback_edge_omits_local_control_and_ipc_discovery() {
             (reqwest::Method::POST, "/_admin/unregister"),
             (reqwest::Method::POST, "/_admin/force-leave"),
             (reqwest::Method::GET, "/_peers"),
+            (reqwest::Method::GET, "/_routes"),
             (reqwest::Method::POST, "/_peer/join"),
         ] {
             let response = client.request(method, format!("{edge}{path}")).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        let routes = client.get(format!("{local}/_routes")).send().await.unwrap();
+        assert_eq!(routes.status(), StatusCode::OK);
+        for (base, expected) in [
+            (&local, serde_json::json!({"status": "ok", "routes": ["grid"]})),
+            (&edge, serde_json::json!({"status": "ok"})),
+        ] {
+            let response: serde_json::Value = client.get(format!("{base}/health"))
+                .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(response, expected);
         }
         let path = format!("/_resolve?route=grid&crm_ns={TEST_CRM_NS}&crm_name={TEST_CRM_NAME}&crm_ver={TEST_CRM_VER}&abi_hash={TEST_ABI_HASH}&signature_hash={TEST_SIGNATURE_HASH}");
         for (base, expose) in [(local, true), (edge, false)] {
@@ -236,6 +247,169 @@ fn loopback_edge_omits_local_control_and_ipc_discovery() {
             assert_eq!(routes[0].server_id.as_deref(), expose.then_some("grid"));
             assert_eq!(routes[0].server_instance_id.as_deref(), expose.then_some("test-instance"));
         }
+    });
+    relay.stop().unwrap();
+}
+
+const EDGE_IDLE: Duration = Duration::from_millis(250);
+const HEALTH_REQUEST: &[u8] = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+
+async fn wait_for_close(mut stream: impl tokio::io::AsyncRead + Unpin) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    if let Err(error) = tokio::time::timeout(WAIT, stream.read_to_end(&mut bytes))
+        .await
+        .unwrap()
+    {
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ),
+            "{error}"
+        );
+    }
+    bytes
+}
+
+#[test]
+fn silent_edge_connections_limit_accepts_without_using_local_control_slots() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut relay = start(RelayConfig {
+        edge_max_connections: 4,
+        edge_idle_timeout: EDGE_IDLE,
+        ..edge_config("127.0.0.1:0")
+    });
+    runtime().block_on(async {
+        let edge = relay.edge_local_addr().unwrap();
+        let mut slots = Vec::new();
+        for _ in 0..4 {
+            slots.push(tokio::net::TcpStream::connect(edge).await.unwrap());
+        }
+        let mut queued = tokio::net::TcpStream::connect(edge).await.unwrap();
+        queued.write_all(HEALTH_REQUEST).await.unwrap();
+        let mut first = [0];
+        assert!(
+            tokio::time::timeout(EDGE_IDLE / 4, queued.read(&mut first))
+                .await
+                .is_err()
+        );
+
+        let local_url = format!("http://{}/health", relay.local_addr());
+        let http = client(RelayTlsTrust::SystemDefault);
+        let local = tokio::time::timeout(EDGE_IDLE / 2, http.get(local_url).send())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(local.status(), StatusCode::OK);
+
+        let silent = futures::future::join_all(slots.into_iter().map(wait_for_close));
+        let (silent, recovered) = tokio::join!(silent, wait_for_close(queued));
+        assert!(silent.iter().all(Vec::is_empty));
+        // The queued connection got a slot and then closed on HTTP/1.1
+        // keep-alive idle while the client still held the socket open.
+        assert!(recovered.starts_with(b"HTTP/1.1 200 "));
+    });
+    relay.stop().unwrap();
+}
+
+#[test]
+fn edge_tls_and_h2_handshakes_close_stalled_connections() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let mut relay = start(RelayConfig {
+        tls_auto: true,
+        state_dir: Some(dir.path().join("state")),
+        edge_idle_timeout: EDGE_IDLE,
+        ..edge_config("127.0.0.1:0")
+    });
+    runtime().block_on(async {
+        let addr = relay.edge_local_addr().unwrap();
+        let silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert!(wait_for_close(silent).await.is_empty());
+
+        let trust = RelayTlsTrust::CertSha256(relay.edge_cert_sha256().unwrap());
+        let mut config = crate::relay_tls_config(&trust).unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("127.0.0.1".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+        wait_for_close(tls).await;
+    });
+    relay.stop().unwrap();
+}
+
+#[test]
+fn edge_h2_caps_active_streams_and_retires_the_idle_connection() {
+    let mut relay = start(RelayConfig {
+        edge_max_concurrent_streams: 1,
+        edge_idle_timeout: EDGE_IDLE,
+        request_body_idle_timeout: EDGE_IDLE,
+        ..edge_config("127.0.0.1:0")
+    });
+    runtime().block_on(async {
+        let edge = relay.edge_local_addr().unwrap();
+        let tcp = tokio::net::TcpStream::connect(edge).await.unwrap();
+        let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
+        let conn = tokio::spawn(conn);
+        let health = || {
+            http::Request::get(format!("http://{edge}/health"))
+                .body(())
+                .unwrap()
+        };
+
+        let (ready, _) = send.send_request(health(), true).unwrap();
+        assert_eq!(ready.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(send.current_max_send_streams(), 1);
+
+        let request = http::Request::post(format!(
+            "http://{edge}/_c2/calls/recover?route=grid&method=ping"
+        ))
+        .header("x-c2-call-id", "test")
+        .body(())
+        .unwrap();
+        send = send.ready().await.unwrap();
+        let (stalled, upload) = send.send_request(request, false).unwrap();
+        let mut queued = Box::pin(async {
+            std::future::poll_fn(|cx| send.poll_ready(cx))
+                .await
+                .unwrap();
+            send.send_request(health(), true).unwrap().0.await
+        });
+        assert!(
+            tokio::time::timeout(EDGE_IDLE / 4, &mut queued)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::time::timeout(WAIT, stalled)
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        drop(upload);
+        assert_eq!(
+            tokio::time::timeout(WAIT, queued)
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        tokio::time::timeout(WAIT, conn)
+            .await
+            .expect("idle h2 edge must send GOAWAY")
+            .unwrap()
+            .unwrap();
+        drop(send);
     });
     relay.stop().unwrap();
 }

@@ -2069,3 +2069,163 @@ async fn discarding_subscription_during_open_or_after_ready_sends_consumer_cance
 
 #[path = "outcome_client_tests.rs"]
 mod outcome_client_tests;
+
+#[tokio::test]
+async fn route_lookup_flight_shares_one_wire_result_and_restarts_after_cancellation() {
+    use c2_wire::route_catalog_control::{
+        RouteMethodWire, RouteRecordWire, RouteStateReasonWire, RouteStateWire,
+        decode_route_lookup_request, encode_route_lookup_response,
+    };
+
+    for cancel_leader in [false, true] {
+        let endpoint = Endpoint::new();
+        let mut listener = LocalListener::bind(&endpoint.endpoint).unwrap();
+        let mut client = endpoint.client_without_memory();
+        let (connected, mut peer) = tokio::join!(client.connect(), accept(&mut listener));
+        connected.unwrap();
+
+        let expected = contract();
+        let frame_for = |request_id, response| {
+            frame::encode_frame(
+                request_id,
+                flags::FLAG_CTRL | flags::FLAG_RESPONSE,
+                &encode_route_lookup_response(&response).unwrap(),
+            )
+        };
+        let ready = || RouteLookupResponse::Ready {
+            current: RouteRecordWire {
+                route_name: expected.route_name.clone(),
+                route_uid: "p4-route".into(),
+                owner_server_id: "p4-server".into(),
+                owner_server_instance_id: "p4-instance".into(),
+                contract: IpcClient::expected_contract_wire(&expected),
+                methods: vec![RouteMethodWire {
+                    name: "echo".into(),
+                    index: 0,
+                }],
+                max_payload_size: 1024,
+                state: RouteStateWire::Ready,
+                state_reason: RouteStateReasonWire::RegisterCommitted,
+            },
+        };
+        let mut leader = Box::pin(client.lookup_route(&expected));
+        let mut waiter = Box::pin(client.lookup_route(&expected));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        let (first, request) = read_frame(&mut peer).await;
+        assert_eq!(first.flags, flags::FLAG_CTRL);
+        assert_eq!(
+            decode_route_lookup_request(&request).unwrap().expected,
+            IpcClient::expected_contract_wire(&expected)
+        );
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+
+        if cancel_leader {
+            drop(leader);
+            assert!(futures_util::poll!(&mut waiter).is_pending());
+            assert_eq!(client.control_inflight.available_permits(), 0);
+            let successor = client
+                .inflight_route_lookups
+                .lock()
+                .get(&expected)
+                .cloned()
+                .unwrap();
+            assert!(!successor.has_changed().unwrap());
+
+            // The first request still occupies the wire slot. Its reply
+            // releases that slot without changing the new flight's result.
+            peer.write_all(&frame_for(
+                first.request_id,
+                RouteLookupResponse::Removed {
+                    route_name: expected.route_name.clone(),
+                },
+            ))
+            .await
+            .unwrap();
+            let serve_successor = async {
+                let (second, _) = read_frame(&mut peer).await;
+                assert_eq!(second.request_id, first.request_id + 1);
+                peer.write_all(&frame_for(second.request_id, ready()))
+                    .await
+                    .unwrap();
+            };
+            let (outcome, ()) = timeout(WAIT, async { tokio::join!(waiter, serve_successor) })
+                .await
+                .unwrap();
+            outcome.unwrap();
+        } else {
+            peer.write_all(&frame_for(first.request_id, ready()))
+                .await
+                .unwrap();
+            let (leader, waiter) = timeout(WAIT, async { tokio::join!(leader, waiter) })
+                .await
+                .unwrap();
+            leader.unwrap();
+            waiter.unwrap();
+        }
+        client.validate_route_contract(&expected).unwrap();
+
+        // A subsequent lookup must go back to the wire. A duplicate queued by
+        // either flight would consume the reply and leave this lookup pending.
+        let mut next = Box::pin(client.lookup_route(&expected));
+        assert!(futures_util::poll!(&mut next).is_pending());
+        let (lookup, _) = read_frame(&mut peer).await;
+        assert_eq!(
+            lookup.request_id,
+            first.request_id + 1 + u64::from(cancel_leader)
+        );
+        peer.write_all(&frame_for(
+            lookup.request_id,
+            RouteLookupResponse::Removed {
+                route_name: expected.route_name.clone(),
+            },
+        ))
+        .await
+        .unwrap();
+        assert!(
+            matches!(timeout(WAIT, next).await.unwrap(), Err(IpcError::RouteRemoved { route_name }) if route_name == expected.route_name)
+        );
+
+        drop(peer);
+        crate::tests::close_listener(listener).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distinct_route_lookups_share_host_with_one_control_reply_slot() {
+    let endpoint = Endpoint::new();
+    let (server, task) = start_with_server_limits(
+        &endpoint,
+        Arc::new(Echo),
+        ServerIpcConfig::default(),
+        DomainLimits {
+            max_outstanding_calls: 1,
+            ..DomainLimits::default()
+        },
+    )
+    .await;
+    let mut client = endpoint.client_without_memory();
+    client.connect().await.unwrap();
+
+    let lookups = (0..64).map(|index| {
+        let client = &client;
+        async move {
+            let mut expected = contract();
+            if index != 0 {
+                expected.route_name = format!("other-{index}");
+            }
+            let result = client.lookup_route(&expected).await;
+            if index == 0 {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(IpcError::RouteNotFound(name)) if name == expected.route_name));
+            }
+        }
+    });
+    timeout(WAIT, futures_util::future::join_all(lookups))
+        .await
+        .unwrap();
+    assert!(client.is_connected());
+    client.lookup_route(&contract()).await.unwrap();
+    drop(client);
+    stop(server, task).await;
+}

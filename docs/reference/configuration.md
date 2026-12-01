@@ -24,6 +24,10 @@ The capacity variables apply independently to each active role domain. `M` is th
 | `C2_OUTCOME_MAX_RETAINED_BYTES` | `min(64 MiB, server.M / 4)` | Host's `outcome_max_retained_bytes`, from 0 through `server.M`. Zero selects metadata-only retention. |
 | `C2_RELAY_BIND` | `127.0.0.1:8080` | `c3 relay --bind` / `-b` |
 | `C2_RELAY_EDGE_BIND` | Unset | `c3 relay --edge-bind` |
+| `C2_RELAY_EDGE_MAX_CONNECTIONS` | 512 | `c3 relay --edge-max-connections` |
+| `C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS` | 128 | `c3 relay --edge-max-concurrent-streams` |
+| `C2_RELAY_EDGE_IDLE_TIMEOUT_SECS` | 60 | `c3 relay --edge-idle-timeout-secs` |
+| `C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS` | 30 | `c3 relay --request-body-idle-timeout-secs` |
 | `C2_RELAY_TLS_CERT`, `C2_RELAY_TLS_KEY` | Unset | `--tls-cert`, `--tls-key` |
 | `C2_RELAY_TLS_AUTO` | `false` | `--tls-auto` |
 | `C2_RELAY_TLS_SAN` | Empty | `--tls-san` |
@@ -64,13 +68,15 @@ Set the native startup wait with `cc.set_server(startup_timeout=...)` in seconds
 
 ## Relay and c3
 
-A standalone relay resolves one `relay` domain at startup. Its memory, file spill and call slots cover business forwarding and its upstream IPC storage across physical connections and reconnects. `c3 relay --dry-run` validates and prints the effective `M`, `F` and `N` without listening. `--upstream` (`-u`) accepts a route and its upstream identity on the CLI only. [c3 relay](../../cli/README.md#relay)
+A standalone relay resolves one `relay` domain at startup. Its memory, file spill and call slots cover business forwarding and its upstream IPC storage across physical connections and reconnects. `c3 relay --dry-run` validates and prints the effective `M`, `F`, `N` and request body idle timeout without listening. It also prints the edge limits when an edge is configured. `--upstream` (`-u`) accepts a route and its upstream identity on the CLI only. [c3 relay](../../cli/README.md#relay)
 
 The control listener accepts loopback addresses only. The optional edge listener serves discovery and RPC. The edge defaults to persistent self-signed TLS on non-loopback addresses and plaintext on loopback. The explicit certificate and key must be supplied together. Explicit credentials, `--tls-auto` and `--insecure-plaintext` are mutually exclusive. The SAN setting applies to automatic TLS. The state directory holds the generated TLS identity and iroh endpoint key.
 
 `c3 bridge` provides rendezvous and encrypted packet forwarding over HTTPS, with QUIC address discovery on UDP port 7842 by default. It stores its generated certificate `bridge-cert.pem`, key `bridge-key.pem` and `bridge-token` in a private state directory. The bridge token grants access to the bridge. The distinct cluster secret stays on the relay endpoints for mutual authentication. Startup prints the bridge URL and token. Dry-run reports whether credentials were configured and creates no files or sockets. [c3 bridge](../../cli/README.md#bridge)
 
 A bridge URL looks like `https://host:8443?pin=<64-lower-hex>&quic=off`. Pin generated certificates by their SHA-256 leaf DER fingerprint. Omitting the pin uses WebPKI trust. Omitting `quic` selects 7842. Set another port or `off` as needed. A bridge, cluster secret or `iroh://` seed enables iroh. A seed without a bridge needs an `@<ip:port>` hint. The relay stores `mesh-key.ed25519` under `~/.c3-relay` or the configured state directory and derives an ID from the endpoint key unless a relay ID was explicitly configured. iroh control and data requests use independent QUIC connections. Relays use Mesh 9 to join and exchange routes over iroh across machines. Use the printed `iroh://<endpoint-id>` seed with the same bridge, or `iroh://<endpoint-id>@<ip:port>` with a reachable address for direct dialing. HTTP seeds serve loopback meshes. Configure SDKs with an HTTP(S) relay anchor. When discovery returns `proxy_via_anchor: true`, SDKs retain that URL and its TLS trust while the anchor forwards to the route owner. [ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)
+
+The public edge pauses TCP accepts at its connection limit. TLS negotiation, plaintext HTTP/2 preface detection and HTTP/2 negotiation each have a limit of 10 seconds or the configured edge idle timeout, whichever is smaller. HTTP/1.1 applies the edge idle timeout while reading request headers. HTTP/2 applies it while the connection has no active streams. These connection limits apply only to the public edge. The request body idle timeout applies to relay uploads and requests that must read an empty body. Only nonempty body bytes count as upload progress. Host execution and response downloads have no such idle timer. All four settings must be positive.
 
 ## Fixed transport constants
 

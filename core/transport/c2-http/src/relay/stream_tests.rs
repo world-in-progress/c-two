@@ -1512,15 +1512,13 @@ async fn slow_reader_records_real_tcp_stall_and_producer_distance() {
     })).unwrap()).unwrap();
 }
 
-// The forwarding admission plan retains input and takes a fair-share window
-// for upload + download (full copy cap when 2x headroom exists, else half of
-// the remaining available budget), keeping the download window charged while
-// any of its response Bytes survive.
+// Known-length input reserves only the fair-share copy windows. The
+// download window stays charged while any of its response Bytes survive.
 fn download_window(budget_bytes: u64, input_len: u64) -> u64 {
     let copy_cap = c2_config::REMOTE_PAYLOAD_CHUNK_SIZE.min(c2_config::CHUNK_SIZE);
     let upload_cap = input_len.min(copy_cap);
     let upload_min = u64::from(upload_cap != 0);
-    let avail = budget_bytes - input_len;
+    let avail = budget_bytes;
     let max_window = upload_cap.saturating_add(copy_cap).min(avail);
     let window = if avail >= max_window.saturating_mul(2) {
         max_window

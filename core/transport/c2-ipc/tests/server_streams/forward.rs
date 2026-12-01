@@ -979,15 +979,25 @@ async fn forward_request_shm_publishes_after_complete_source() {
     let source = |client: &Arc<IpcClient>| {
         let idle_client_memory = client.domain_snapshot().memory.used_bytes;
         let client = client.clone();
+        let mut polled_first = false;
         stream::iter([
             Ok::<_, std::io::Error>(vec![0; SOURCE_CHUNK_BYTES]),
             Ok(vec![0; SOURCE_CHUNK_BYTES]),
         ])
         .inspect(move |_| {
-            assert!(
-                client.domain_snapshot().memory.used_bytes >= idle_client_memory + REQUEST_BYTES,
-                "forwarded input must have a SHM backing while reading the source"
-            );
+            let used = client.domain_snapshot().memory.used_bytes;
+            if !polled_first {
+                assert_eq!(
+                    used, idle_client_memory,
+                    "reading the first window needs no SHM"
+                );
+                polled_first = true;
+            } else {
+                assert!(
+                    used >= idle_client_memory + REQUEST_BYTES,
+                    "a full first window must activate the SHM backing"
+                );
+            }
         })
     };
     let fixture = Harness::start(2).await;

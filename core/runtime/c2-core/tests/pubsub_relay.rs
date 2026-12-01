@@ -1453,7 +1453,7 @@ fn h2_sends_complete_early_errors_before_resetting_the_upload() {
         c2_config::DomainLimits {
             // Force chunked IPC instead of filling a whole-request SHM block
             // before sending OPEN to the Host's admission hook.
-            memory_budget_bytes: 1024 * 1024 + 2 * c2_config::CHUNK_SIZE,
+            memory_budget_bytes: 512 * 1024,
             file_spill_budget_bytes: 0,
             max_outstanding_calls: 3,
         },

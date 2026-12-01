@@ -31,8 +31,8 @@ use super::{
     peer_client::{CONTROL_TIMEOUT, PeerHttpClient, PeerRequestError},
     router::{
         OUTCOME_QUERY_TIMEOUT, content_length_from_headers, control_error_response,
-        forwarding_capacity_response, phased_resource_unavailable_response,
-        read_unknown_length_body, relay_shutdown_refusal,
+        forwarding_capacity_response, next_body_chunk, phased_resource_unavailable_response,
+        read_unknown_length_body, relay_shutdown_refusal, request_body_timeout_response,
     },
     state::RelayState,
     topic_remote::valid_token,
@@ -296,11 +296,15 @@ impl Upload {
         call: &mut Call<'_>,
         budget: &DomainBudget,
         cancelled: &CancellationToken,
+        idle_timeout: Duration,
     ) -> Result<Option<Self>, Response> {
         let body = std::mem::take(&mut call.body);
         let (length, body, download) = if let Some(length) = call.content_length {
             let body = if length == 0 {
-                if to_bytes(body, 0).await.is_err() {
+                let empty = tokio::time::timeout(idle_timeout, to_bytes(body, 0))
+                    .await
+                    .map_err(|_| request_body_timeout_response(&call.route.name))?;
+                if empty.is_err() {
                     return Err(control_error_response(
                         StatusCode::BAD_REQUEST,
                         C2Error::new(
@@ -331,7 +335,13 @@ impl Upload {
                 drop(upload);
                 body
             } else {
-                windowed_body(body, Some(length), upload.into_reusable_window(), None)
+                windowed_body(
+                    body,
+                    Some(length),
+                    upload.into_reusable_window(),
+                    None,
+                    Some(idle_timeout),
+                )
             };
             (length, body, download)
         } else {
@@ -342,6 +352,7 @@ impl Upload {
                 budget,
                 cancelled,
                 COPY_CAP,
+                idle_timeout,
             )
             .await
             .map_err(IntoResponse::into_response)?
@@ -395,7 +406,7 @@ pub(super) async fn forward_call(
         biased;
         _ = cancelled.cancelled() => return StatusCode::NO_CONTENT.into_response(),
         _ = shutdown.cancelled() => return peer_call_shutdown_refusal(&call),
-        result = Upload::prepare(&mut call, state.forwarding.budget(), &cancelled) => result,
+        result = Upload::prepare(&mut call, state.forwarding.budget(), &cancelled, state.config().request_body_idle_timeout) => result,
     };
     let Upload {
         body,
@@ -494,7 +505,7 @@ pub(super) async fn forward_call(
         }
     };
     let headers = response_headers(response.headers());
-    let body = windowed_body(response.into_body(), length, download, Some(hold));
+    let body = windowed_body(response.into_body(), length, download, Some(hold), None);
     let mut response = (status, body).into_response();
     *response.headers_mut() = headers;
     response
@@ -530,20 +541,19 @@ impl Reader {
         }
     }
 
-    async fn fill(&mut self) -> io::Result<bool> {
-        while self.pending.is_empty() {
-            match self.body.next().await {
-                Some(Ok(chunk)) => self.pending = chunk,
-                Some(Err(error)) => return Err(io::Error::other(error)),
-                None => return Ok(false),
-            }
+    async fn fill(&mut self, idle_timeout: Option<Duration>) -> io::Result<bool> {
+        if self.pending.is_empty() {
+            let Some(chunk) = next_body_chunk(&mut self.body, idle_timeout).await? else {
+                return Ok(false);
+            };
+            self.pending = chunk;
         }
         Ok(true)
     }
 
     async fn read_exact(&mut self, mut output: &mut [u8]) -> io::Result<()> {
         while !output.is_empty() {
-            if !self.fill().await? {
+            if !self.fill(None).await? {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "origin ended within an HTTP stream record",
@@ -563,11 +573,15 @@ fn windowed_body(
     remaining: Option<u64>,
     window: ReusableWindow,
     hold: Option<Arc<ForwardHold>>,
+    idle_timeout: Option<Duration>,
 ) -> Body {
     Body::from_stream(futures::stream::try_unfold(
         (Reader::new(body), remaining, window, hold),
-        |(mut source, mut remaining, window, hold)| async move {
-            if !source.fill().await? {
+        move |(mut source, mut remaining, window, hold)| async move {
+            if idle_timeout.is_some() && remaining == Some(0) {
+                return Ok(None);
+            }
+            if !source.fill(idle_timeout).await? {
                 if remaining.is_some_and(|len| len != 0) {
                     return Err(io::Error::other("relay body ended before Content-Length"));
                 }

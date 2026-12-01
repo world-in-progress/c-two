@@ -587,3 +587,81 @@ fn malformed_env_entries_do_not_echo_mesh_secrets() {
     assert!(error.contains("failed to parse env file"));
     assert!(!error.contains("private-secret"));
 }
+
+#[test]
+fn relay_admission_settings_follow_source_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay.env");
+    fs::write(
+        &path,
+        "C2_RELAY_EDGE_MAX_CONNECTIONS=3\nC2_RELAY_EDGE_IDLE_TIMEOUT_SECS=0.25\n",
+    )
+    .unwrap();
+    let catalog = EnvCatalog::load(ConfigSources {
+        env_file: EnvFilePolicy::Path(path),
+        process_env: sources(&[
+            (RELAY_EDGE_MAX_CONNECTIONS, "5"),
+            (RELAY_EDGE_MAX_CONCURRENT_STREAMS, "6"),
+        ])
+        .process_env,
+    })
+    .unwrap();
+    let config = ConfigResolver::resolve_relay_server(
+        RelayConfigOverrides {
+            edge_max_concurrent_streams: Some(1),
+            ..Default::default()
+        },
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(config.edge_max_connections, 5);
+    assert_eq!(config.edge_max_concurrent_streams, 1);
+    assert_eq!(config.edge_idle_timeout, Duration::from_millis(250));
+    assert_eq!(
+        config.effective_edge_handshake_timeout(),
+        Duration::from_millis(250)
+    );
+    assert_eq!(config.request_body_idle_timeout, Duration::from_secs(30));
+    assert_eq!(
+        RelayConfig::default().effective_edge_handshake_timeout(),
+        Duration::from_secs(10)
+    );
+}
+
+#[test]
+fn relay_admission_settings_reject_invalid_and_zero_values() {
+    for key in [
+        RELAY_EDGE_MAX_CONNECTIONS,
+        RELAY_EDGE_MAX_CONCURRENT_STREAMS,
+        RELAY_EDGE_IDLE_TIMEOUT_SECS,
+        RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS,
+    ] {
+        for value in ["0", "-1", "NaN", "inf", "invalid", "1e30"] {
+            assert!(
+                ConfigResolver::resolve_relay_server(Default::default(), &catalog(&[(key, value)]))
+                    .is_err(),
+                "{key} accepted {value}"
+            );
+        }
+    }
+    for config in [
+        RelayConfig {
+            edge_max_connections: 0,
+            ..Default::default()
+        },
+        RelayConfig {
+            edge_max_concurrent_streams: 0,
+            ..Default::default()
+        },
+        RelayConfig {
+            edge_idle_timeout: Duration::ZERO,
+            ..Default::default()
+        },
+        RelayConfig {
+            request_body_idle_timeout: Duration::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(config.validate().is_err());
+    }
+}

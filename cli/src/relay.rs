@@ -23,6 +23,22 @@ pub struct RelayArgs {
     #[arg(long)]
     pub edge_bind: Option<String>,
 
+    /// Maximum accepted public edge connections.
+    #[arg(long)]
+    pub edge_max_connections: Option<usize>,
+
+    /// Maximum concurrent HTTP/2 streams per public edge connection.
+    #[arg(long)]
+    pub edge_max_concurrent_streams: Option<u32>,
+
+    /// Public edge connection idle timeout in seconds.
+    #[arg(long)]
+    pub edge_idle_timeout_secs: Option<f64>,
+
+    /// Request body progress idle timeout in seconds.
+    #[arg(long)]
+    pub request_body_idle_timeout_secs: Option<f64>,
+
     /// Edge certificate chain in PEM format. Requires --tls-key.
     #[arg(long)]
     pub tls_cert: Option<PathBuf>,
@@ -126,6 +142,10 @@ pub fn run(args: RelayArgs) -> Result<()> {
     let config = ConfigResolver::resolve_relay_server(
         RelayConfigOverrides {
             bind: args.bind,
+            edge_max_connections: args.edge_max_connections,
+            edge_max_concurrent_streams: args.edge_max_concurrent_streams,
+            edge_idle_timeout_secs: args.edge_idle_timeout_secs,
+            request_body_idle_timeout_secs: args.request_body_idle_timeout_secs,
             edge_bind: args.edge_bind,
             tls_cert: args.tls_cert,
             tls_key: args.tls_key,
@@ -156,7 +176,20 @@ pub fn run(args: RelayArgs) -> Result<()> {
         println!("call_max_outstanding={}", limits.max_outstanding_calls);
         println!("local_namespace={}", context.namespace_id());
         println!("bind={}", config.bind);
+        println!(
+            "request_body_idle_timeout_secs={}",
+            config.request_body_idle_timeout.as_secs_f64()
+        );
         if let Some(edge) = &config.edge_bind {
+            println!("edge_max_connections={}", config.edge_max_connections);
+            println!(
+                "edge_max_concurrent_streams={}",
+                config.edge_max_concurrent_streams
+            );
+            println!(
+                "edge_idle_timeout_secs={}",
+                config.edge_idle_timeout.as_secs_f64()
+            );
             println!("edge_bind={edge}");
             println!(
                 "edge_tls_mode={:?}",

@@ -48,7 +48,11 @@ pub use pool::{
     MIN_BUDDY_SEGMENT_BYTES, POOL_DECAY_SECONDS, PRIMARY_MAX_POOL_SEGMENTS, PoolConfig,
     REASSEMBLY_MAX_POOL_SEGMENTS, SPILL_THRESHOLD, default_spill_dir,
 };
-pub use relay::{RelayConfig, RelayEdgeTlsMode};
+pub use relay::{
+    DEFAULT_RELAY_EDGE_IDLE_TIMEOUT, DEFAULT_RELAY_EDGE_MAX_CONCURRENT_STREAMS,
+    DEFAULT_RELAY_EDGE_MAX_CONNECTIONS, DEFAULT_RELAY_REQUEST_BODY_IDLE_TIMEOUT,
+    EDGE_HANDSHAKE_TIMEOUT, RelayConfig, RelayEdgeTlsMode,
+};
 pub use resolver::{
     BridgeConfigOverrides, ConfigError, ConfigResolver, ConfigSources, EnvCatalog, EnvFilePolicy,
     EnvMap, RelayConfigOverrides, RelayTlsTrust, ResolvedRelayClientConfig, ResolvedServerConfig,

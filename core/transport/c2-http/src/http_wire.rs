@@ -128,6 +128,7 @@ pub(crate) fn matched_control_error(status: u16, body: &[u8]) -> Option<C2Error>
             | (403, AdmissionDenied)
             | (404, ResourceNotFound)
             | (406, UnsupportedCallMode)
+            | (408, CallDeadlineExceeded)
             | (
                 409,
                 ContractMismatch
@@ -162,4 +163,32 @@ pub(crate) fn matched_control_error(status: u16, body: &[u8]) -> Option<C2Error>
                 .is_none_or(|phase| phase == "pre_dispatch")
         })
         .then_some(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_pre_dispatch_request_body_timeout() {
+        let mut error = C2Error::new(ErrorCode::CallDeadlineExceeded, "request body idle timeout")
+            .with_details(
+                [
+                    ("dispatch_phase".into(), "pre_dispatch".into()),
+                    ("stage".into(), "request_body_read".into()),
+                ]
+                .into(),
+            );
+        let bytes = serde_json::to_vec(&error.envelope()).unwrap();
+        let decoded = decode_control_error(408, &bytes).expect("canonical request timeout");
+        assert_eq!(decoded.code, ErrorCode::CallDeadlineExceeded);
+        assert_eq!(decoded.details["dispatch_phase"], "pre_dispatch");
+        assert_eq!(decoded.details["stage"], "request_body_read");
+
+        error
+            .details
+            .insert("dispatch_phase".into(), "dispatch_uncertain".into());
+        let bytes = serde_json::to_vec(&error.envelope()).unwrap();
+        assert!(decode_control_error(408, &bytes).is_none());
+    }
 }
