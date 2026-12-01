@@ -567,7 +567,7 @@ async fn run_mesh_streams(relay_only: bool) {
         bind: "127.0.0.1:0".into(),
         bridge: Some(bridge.bridge_url_template()),
         bridge_token: Some(bridge.token().to_owned()),
-        cluster_secret: Some("mesh-stream-and-topic".into()),
+        cluster_secret: Some("mesh-stream-and-topic-fixture-0123456789abcdef".into()),
         seed_retry_interval: Duration::from_millis(200),
         heartbeat_interval: Duration::from_secs(1),
         ..RelayConfig::default()
@@ -651,7 +651,7 @@ async fn tight_128k_anchor_serves_unary_alongside_open_topics_and_stream() {
         bind: "127.0.0.1:0".into(),
         bridge: Some(bridge.bridge_url_template()),
         bridge_token: Some(bridge.token().to_owned()),
-        cluster_secret: Some("mesh-tight-128k".into()),
+        cluster_secret: Some("mesh-tight-128k-fixture-0123456789abcdef".into()),
         seed_retry_interval: Duration::from_millis(200),
         heartbeat_interval: Duration::from_secs(1),
         ..RelayConfig::default()

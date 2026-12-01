@@ -666,7 +666,7 @@ impl RouteTable {
 
     /// The caller holds the write lock across the liveness decision and removal.
     /// Static relay-ID validation belongs to the incoming request boundary.
-    pub(crate) fn force_leave_peer(&mut self, relay_id: &str) -> Result<(), ForceLeaveError> {
+    pub(crate) fn force_leave_peer(&mut self, relay_id: &str) -> Result<PeerInfo, ForceLeaveError> {
         if relay_id == self.relay_id {
             return Err(ForceLeaveError::SelfRelay);
         }
@@ -675,9 +675,11 @@ impl RouteTable {
             None => return Err(ForceLeaveError::Unknown),
             Some(PeerStatus::Suspect | PeerStatus::Dead) => {}
         }
-        self.unregister_peer(relay_id);
+        let peer = self
+            .unregister_peer(relay_id)
+            .ok_or(ForceLeaveError::Unknown)?;
         self.tombstones.retain(|(_, owner), _| owner != relay_id);
-        Ok(())
+        Ok(peer)
     }
 
     pub fn get_peer(&self, relay_id: &str) -> Option<&PeerInfo> {

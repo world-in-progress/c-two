@@ -51,7 +51,7 @@ pub use pool::{
 pub use relay::{
     DEFAULT_RELAY_EDGE_IDLE_TIMEOUT, DEFAULT_RELAY_EDGE_MAX_CONCURRENT_STREAMS,
     DEFAULT_RELAY_EDGE_MAX_CONNECTIONS, DEFAULT_RELAY_REQUEST_BODY_IDLE_TIMEOUT,
-    EDGE_HANDSHAKE_TIMEOUT, RelayConfig, RelayEdgeTlsMode,
+    EDGE_HANDSHAKE_TIMEOUT, MIN_CLUSTER_SECRET_LEN, RelayConfig, RelayEdgeTlsMode,
 };
 pub use resolver::{
     BridgeConfigOverrides, ConfigError, ConfigResolver, ConfigSources, EnvCatalog, EnvFilePolicy,

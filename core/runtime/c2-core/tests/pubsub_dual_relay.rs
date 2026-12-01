@@ -1349,9 +1349,10 @@ fn host_lifecycle_endings_reach_anchor_subscribers() {
         }
         wait_until(|| fixture.registration.active_subscribers() == 0);
         for relay in [&fixture.relay_a, &fixture.relay_b] {
-            let drained = relay.domain_snapshot();
-            assert_eq!(drained.operations.used_operations, 0);
-            assert_eq!(drained.memory.used_bytes, 0);
+            wait_until(|| {
+                let drained = relay.domain_snapshot();
+                drained.operations.used_operations == 0 && drained.memory.used_bytes == 0
+            });
         }
     }
 }

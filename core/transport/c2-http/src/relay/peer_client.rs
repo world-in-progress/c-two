@@ -8,7 +8,7 @@ use http_body::Body as _;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
-    iroh_transport::{IrohMeshTransport, MeshLane, PreparedIrohRequest},
+    iroh_transport::{AuthenticatedIrohPeer, IrohMeshTransport, MeshLane, PreparedIrohRequest},
     types::PeerAddress,
     url::peer_endpoint_url,
 };
@@ -134,6 +134,12 @@ impl PeerHttpClient {
 
     pub(super) fn iroh(&self) -> Option<&Arc<IrohMeshTransport>> {
         self.iroh.as_ref()
+    }
+
+    pub(super) fn is_peer_connection_active(&self, peer: AuthenticatedIrohPeer) -> bool {
+        self.iroh
+            .as_ref()
+            .is_some_and(|mesh| mesh.is_peer_connection_active(peer))
     }
 
     pub(super) fn local_address(&self, config: &RelayConfig) -> PeerAddress {

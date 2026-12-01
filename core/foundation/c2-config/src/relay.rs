@@ -6,11 +6,17 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub const MIN_CLUSTER_SECRET_LEN: usize = 32;
+
 pub const EDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_RELAY_EDGE_MAX_CONNECTIONS: usize = 512;
 pub const DEFAULT_RELAY_EDGE_MAX_CONCURRENT_STREAMS: u32 = 128;
 pub const DEFAULT_RELAY_EDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_RELAY_REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn valid_cluster_secret(value: &str) -> bool {
+    value.len() >= MIN_CLUSTER_SECRET_LEN && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayEdgeTlsMode {
@@ -142,9 +148,11 @@ impl RelayConfig {
             && self
                 .cluster_secret
                 .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
+                .is_none_or(|value| !valid_cluster_secret(value))
         {
-            return Err("iroh requires a nonempty --cluster-secret".into());
+            return Err(format!(
+                "iroh requires --cluster-secret with at least {MIN_CLUSTER_SECRET_LEN} printable ASCII characters and no whitespace"
+            ));
         }
         if self.bridge_token.is_some() && self.bridge_token == self.cluster_secret {
             return Err("--cluster-secret and --bridge-token must differ".into());
@@ -394,9 +402,34 @@ mod tests {
     }
 
     #[test]
+    fn iroh_rejects_weak_cluster_secrets() {
+        let valid = "a".repeat(MIN_CLUSTER_SECRET_LEN);
+        let mut config = RelayConfig {
+            bridge: Some("https://bridge.example.org?quic=off".into()),
+            bridge_token: Some("bridge-only".into()),
+            ..RelayConfig::default()
+        };
+        for invalid in [
+            None,
+            Some("a".into()),
+            Some("a".repeat(MIN_CLUSTER_SECRET_LEN - 1)),
+            Some(format!("{valid} ")),
+            Some(format!("{valid}\n")),
+            Some(format!("{valid}\t")),
+            Some(format!("{valid}é")),
+        ] {
+            config.cluster_secret = invalid;
+            let error = config.validate().unwrap_err();
+            assert!(error.contains("at least 32 printable ASCII characters and no whitespace"));
+        }
+        config.cluster_secret = Some(valid);
+        config.validate().unwrap();
+    }
+
+    #[test]
     fn iroh_relay_rejects_http_seeds() {
         let config = RelayConfig {
-            cluster_secret: Some("mesh-secret".into()),
+            cluster_secret: Some("mesh-secret-fixture-0123456789abcdef".into()),
             seeds: vec!["http://127.0.0.1:8081".into()],
             ..RelayConfig::default()
         };

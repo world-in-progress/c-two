@@ -972,7 +972,12 @@ impl<'a> RouteAuthority<'a> {
 
     pub(crate) fn force_leave_peer(&self, relay_id: &str) -> Result<(), ForceLeaveError> {
         c2_config::validate_relay_id(relay_id).map_err(ForceLeaveError::InvalidRelayId)?;
-        self.state.route_table_write().force_leave_peer(relay_id)
+        let mut table = self.state.route_table_write();
+        let peer = table.force_leave_peer(relay_id)?;
+        let revoked = self.state.detach_peer_transport(&peer);
+        drop(table);
+        revoked.close();
+        Ok(())
     }
 
     /// IDs and sender/target distinction were checked by the peer wire boundary.
@@ -981,7 +986,13 @@ impl<'a> RouteAuthority<'a> {
         if !table.matches_sender(sender, true) {
             return false;
         }
-        table.force_leave_peer(relay_id).is_ok()
+        let Ok(peer) = table.force_leave_peer(relay_id) else {
+            return false;
+        };
+        let revoked = self.state.detach_peer_transport(&peer);
+        drop(table);
+        revoked.close();
+        true
     }
 
     async fn probe_captured_owner(&self, replacement: &OwnerReplacementCandidate) -> OwnerProbe {

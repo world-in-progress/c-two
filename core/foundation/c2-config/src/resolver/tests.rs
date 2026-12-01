@@ -529,13 +529,16 @@ fn iroh_relay_resolver_keeps_cluster_and_bridge_credentials_separate() {
         &[(RELAY_BRIDGE, bridge), (RELAY_BRIDGE_TOKEN, "bridge-only")],
         &[
             (RELAY_BRIDGE, bridge),
-            (RELAY_BRIDGE_TOKEN, "same"),
-            (RELAY_CLUSTER_SECRET, "same"),
+            (RELAY_BRIDGE_TOKEN, "same-mesh-secret-0123456789abcdef"),
+            (RELAY_CLUSTER_SECRET, "same-mesh-secret-0123456789abcdef"),
         ],
         &[
             (RELAY_BRIDGE, bridge),
             (RELAY_BRIDGE_TOKEN, " bad "),
-            (RELAY_CLUSTER_SECRET, "secret"),
+            (
+                RELAY_CLUSTER_SECRET,
+                "cluster-secret-fixture-0123456789abcdef",
+            ),
         ],
         &[(RELAY_CLUSTER_SECRET, "")],
     ] {
@@ -545,14 +548,20 @@ fn iroh_relay_resolver_keeps_cluster_and_bridge_credentials_separate() {
     assert!(
         resolve(&[
             (RELAY_SEEDS, &seed),
-            (RELAY_CLUSTER_SECRET, "private-cluster")
+            (
+                RELAY_CLUSTER_SECRET,
+                "private-cluster-fixture-0123456789abcdef"
+            )
         ])
         .is_err()
     );
     let direct = format!("{seed}@127.0.0.1:9443");
     let config = resolve(&[
         (RELAY_SEEDS, &direct),
-        (RELAY_CLUSTER_SECRET, "private-cluster"),
+        (
+            RELAY_CLUSTER_SECRET,
+            "private-cluster-fixture-0123456789abcdef",
+        ),
         (RELAY_STATE_DIR, "state"),
     ])
     .unwrap();
@@ -561,7 +570,10 @@ fn iroh_relay_resolver_keeps_cluster_and_bridge_credentials_separate() {
     let config = resolve(&[
         (RELAY_BRIDGE, bridge),
         (RELAY_BRIDGE_TOKEN, "bridge-only"),
-        (RELAY_CLUSTER_SECRET, "private-cluster"),
+        (
+            RELAY_CLUSTER_SECRET,
+            "private-cluster-fixture-0123456789abcdef",
+        ),
         (RELAY_SEEDS, &seed),
         (RELAY_ID, "explicit"),
     ])
@@ -569,7 +581,7 @@ fn iroh_relay_resolver_keeps_cluster_and_bridge_credentials_separate() {
     assert!(config.relay_id_explicit);
     let debug = format!("{config:?}");
     assert!(!debug.contains("bridge-only"));
-    assert!(!debug.contains("private-cluster"));
+    assert!(!debug.contains("private-cluster-fixture-0123456789abcdef"));
     assert!(crate::validate_relay_id(&RelayConfig::derive_iroh_relay_id(&[0x12; 32])).is_ok());
 }
 

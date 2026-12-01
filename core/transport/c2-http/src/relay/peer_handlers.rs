@@ -19,8 +19,8 @@ use crate::relay::peer::{
 use crate::relay::state::RelayState;
 use crate::relay::types::*;
 
-/// Mesh envelope and the endpoint identity verified by the transport.
-pub(super) struct PeerRequest(PeerEnvelope, Option<iroh::EndpointId>);
+/// Mesh envelope and the peer connection authenticated by the transport.
+pub(super) struct PeerRequest(PeerEnvelope, Option<AuthenticatedIrohPeer>);
 
 impl FromRequest<Arc<RelayState>> for PeerRequest {
     type Rejection = Response;
@@ -29,10 +29,7 @@ impl FromRequest<Arc<RelayState>> for PeerRequest {
         request: Request,
         state: &Arc<RelayState>,
     ) -> Result<Self, Self::Rejection> {
-        let endpoint_id = request
-            .extensions()
-            .get::<AuthenticatedIrohPeer>()
-            .map(|peer| peer.endpoint_id);
+        let peer = request.extensions().get::<AuthenticatedIrohPeer>().copied();
         let join = request.uri().path() == "/_peer/join";
         let Json(envelope) = Json::<PeerEnvelope>::from_request(request, state)
             .await
@@ -42,15 +39,15 @@ impl FromRequest<Arc<RelayState>> for PeerRequest {
         }
         let sender = PeerSender {
             relay_id: &envelope.sender_relay_id,
-            endpoint_id,
+            endpoint_id: peer.map(|peer| peer.endpoint_id),
         };
         if !join
-            && endpoint_id.is_some()
+            && peer.is_some()
             && !state.with_route_table(|table| table.matches_sender(sender, false))
         {
             return Err(StatusCode::FORBIDDEN.into_response());
         }
-        Ok(Self(envelope, endpoint_id))
+        Ok(Self(envelope, peer))
     }
 }
 
@@ -85,7 +82,7 @@ fn valid_peer_relay_id(relay_id: &str) -> bool {
 /// POST /_peer/announce — receive RouteAnnounce or RouteWithdraw
 pub(super) async fn handle_peer_announce(
     State(state): State<Arc<RelayState>>,
-    PeerRequest(envelope, endpoint_id): PeerRequest,
+    PeerRequest(envelope, peer): PeerRequest,
 ) -> impl IntoResponse {
     let Ok(ValidatedRouteStateEnvelope::Message(envelope)) =
         validate_route_state_envelope(envelope, None)
@@ -94,7 +91,7 @@ pub(super) async fn handle_peer_announce(
     };
     let sender = PeerSender {
         relay_id: &envelope.sender_relay_id,
-        endpoint_id,
+        endpoint_id: peer.map(|peer| peer.endpoint_id),
     };
     match envelope.message {
         PeerMessage::RouteAnnounce {
@@ -149,7 +146,7 @@ pub(super) async fn handle_peer_announce(
 /// POST /_peer/join — a new relay wants to join
 pub(super) async fn handle_peer_join(
     State(state): State<Arc<RelayState>>,
-    PeerRequest(envelope, endpoint_id): PeerRequest,
+    PeerRequest(envelope, peer): PeerRequest,
 ) -> impl IntoResponse {
     if envelope.protocol_version != PROTOCOL_VERSION {
         return StatusCode::BAD_REQUEST.into_response();
@@ -162,17 +159,27 @@ pub(super) async fn handle_peer_join(
     }
     if relay_id != envelope.sender_relay_id
         || relay_id == state.relay_id()
-        || endpoint_id.is_some_and(|id| address.endpoint_id() != Some(id))
+        || peer.is_some_and(|peer| address.endpoint_id() != Some(peer.endpoint_id))
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if !state.with_route_table_mut(|rt| rt.record_peer_join(relay_id.clone(), address.clone())) {
-        tracing::warn!(
-            relay_id = %relay_id,
-            target = %address.display_target(),
-            "rejected peer join: relay_id is already bound to a different endpoint identity (run `c3 registry force-leave` to retire the old peer)"
-        );
-        return StatusCode::FORBIDDEN.into_response();
+    let joined = state.with_route_table_mut(|table| {
+        if peer.is_some_and(|peer| !state.is_peer_connection_active(peer)) {
+            return None;
+        }
+        Some(table.record_peer_join(relay_id.clone(), address.clone()))
+    });
+    match joined {
+        Some(true) => {}
+        Some(false) => {
+            tracing::warn!(
+                relay_id = %relay_id,
+                target = %address.display_target(),
+                "rejected peer join: relay_id is already bound to a different endpoint identity (run `c3 registry force-leave` to retire the old peer)"
+            );
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        None => return StatusCode::FORBIDDEN.into_response(),
     }
     Json(current_full_sync_envelope(&state)).into_response()
 }
@@ -185,7 +192,7 @@ pub(super) async fn handle_peer_sync(State(state): State<Arc<RelayState>>) -> im
 /// POST /_peer/heartbeat — periodic liveness check
 pub(super) async fn handle_peer_heartbeat(
     State(state): State<Arc<RelayState>>,
-    PeerRequest(envelope, endpoint_id): PeerRequest,
+    PeerRequest(envelope, peer): PeerRequest,
 ) -> impl IntoResponse {
     let Ok(ValidatedRouteStateEnvelope::Message(envelope)) =
         validate_route_state_envelope(envelope, None)
@@ -194,7 +201,7 @@ pub(super) async fn handle_peer_heartbeat(
     };
     let sender = PeerSender {
         relay_id: &envelope.sender_relay_id,
-        endpoint_id,
+        endpoint_id: peer.map(|peer| peer.endpoint_id),
     };
     if let PeerMessage::Heartbeat {
         relay_id,
@@ -216,7 +223,7 @@ pub(super) async fn handle_peer_heartbeat(
 /// POST /_peer/leave — graceful departure
 pub(super) async fn handle_peer_leave(
     State(state): State<Arc<RelayState>>,
-    PeerRequest(envelope, endpoint_id): PeerRequest,
+    PeerRequest(envelope, peer): PeerRequest,
 ) -> impl IntoResponse {
     let Ok(ValidatedRouteStateEnvelope::Message(envelope)) =
         validate_route_state_envelope(envelope, None)
@@ -225,7 +232,7 @@ pub(super) async fn handle_peer_leave(
     };
     let sender = PeerSender {
         relay_id: &envelope.sender_relay_id,
-        endpoint_id,
+        endpoint_id: peer.map(|peer| peer.endpoint_id),
     };
     if matches!(envelope.message, PeerMessage::RelayLeave { .. }) {
         state.unregister_peer(sender);
@@ -236,7 +243,7 @@ pub(super) async fn handle_peer_leave(
 /// POST /_peer/force-leave — a deployer declaration forwarded by a live peer
 pub(super) async fn handle_peer_force_leave(
     State(state): State<Arc<RelayState>>,
-    PeerRequest(envelope, endpoint_id): PeerRequest,
+    PeerRequest(envelope, peer): PeerRequest,
 ) -> impl IntoResponse {
     let Ok(ValidatedRouteStateEnvelope::Message(envelope)) =
         validate_route_state_envelope(envelope, None)
@@ -245,7 +252,7 @@ pub(super) async fn handle_peer_force_leave(
     };
     let sender = PeerSender {
         relay_id: &envelope.sender_relay_id,
-        endpoint_id,
+        endpoint_id: peer.map(|peer| peer.endpoint_id),
     };
     if let PeerMessage::RelayForceLeave { relay_id } = envelope.message
         && RouteAuthority::new(&state).force_leave_from_peer(sender, &relay_id)
@@ -258,12 +265,12 @@ pub(super) async fn handle_peer_force_leave(
 /// POST /_peer/digest — anti-entropy digest exchange
 pub(super) async fn handle_peer_digest(
     State(state): State<Arc<RelayState>>,
-    PeerRequest(envelope, endpoint_id): PeerRequest,
+    PeerRequest(envelope, peer): PeerRequest,
 ) -> impl IntoResponse {
     let sender_relay_id = envelope.sender_relay_id.clone();
     let sender = PeerSender {
         relay_id: &sender_relay_id,
-        endpoint_id,
+        endpoint_id: peer.map(|peer| peer.endpoint_id),
     };
     if !state.with_route_table(|rt| rt.matches_sender(sender, true)) {
         return StatusCode::OK.into_response();
