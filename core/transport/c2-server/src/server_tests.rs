@@ -4913,9 +4913,21 @@ async fn pending_registration_does_not_delay_reader_route_reservations() {
         ))
         .await
         .unwrap();
-    let (id, _, payload) = read_reply_frame(&mut client).await;
-    assert_eq!((id, payload.as_slice()), (3, PONG_BYTES.as_slice()));
-    assert_eq!(scheduler.snapshot().pending, 2);
+    let mut initial_replies = HashSet::new();
+    for _ in 0..2 {
+        let (id, _, payload) = read_reply_frame(&mut client).await;
+        assert!(initial_replies.insert(id));
+        match id {
+            2 => assert!(matches!(
+                decode_test_call_end(&payload, 0).unwrap().0,
+                TestReply::Success
+            )),
+            3 => assert_eq!(payload.as_slice(), PONG_BYTES.as_slice()),
+            other => panic!("unexpected reply before second chunk: {other}"),
+        }
+    }
+    assert_eq!(initial_replies, HashSet::from([2, 3]));
+    assert_eq!(scheduler.snapshot().pending, 1);
     drop(backing);
     drop(registration);
     pending_registration.await.unwrap();
@@ -4923,16 +4935,12 @@ async fn pending_registration_does_not_delay_reader_route_reservations() {
         .write_all(&chunked_call_frame(1, 1, 2, b"-done", "grid"))
         .await
         .unwrap();
-    let mut replies = HashSet::new();
-    for _ in 0..2 {
-        let (id, _, reply) = read_reply_frame(&mut client).await;
-        assert!(replies.insert(id));
-        assert!(matches!(
-            decode_test_call_end(&reply, 0).unwrap().0,
-            TestReply::Success
-        ));
-    }
-    assert_eq!(replies, HashSet::from([1, 2]));
+    let (id, _, reply) = read_reply_frame(&mut client).await;
+    assert_eq!(id, 1);
+    assert!(matches!(
+        decode_test_call_end(&reply, 0).unwrap().0,
+        TestReply::Success
+    ));
     drop(client);
     handler.await.unwrap();
 }
