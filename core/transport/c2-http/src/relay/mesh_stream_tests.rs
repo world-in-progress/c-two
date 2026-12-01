@@ -566,7 +566,7 @@ async fn run_mesh_streams(relay_only: bool) {
     let base = RelayConfig {
         bind: "127.0.0.1:0".into(),
         bridge: Some(bridge.bridge_url_template()),
-        bridge_token: Some(bridge.token().to_owned()),
+        bridge_token: Some(bridge.read_token_for_test()),
         cluster_secret: Some("mesh-stream-and-topic-fixture-0123456789abcdef".into()),
         seed_retry_interval: Duration::from_millis(200),
         heartbeat_interval: Duration::from_secs(1),
@@ -650,7 +650,7 @@ async fn tight_128k_anchor_serves_unary_alongside_open_topics_and_stream() {
     let base = RelayConfig {
         bind: "127.0.0.1:0".into(),
         bridge: Some(bridge.bridge_url_template()),
-        bridge_token: Some(bridge.token().to_owned()),
+        bridge_token: Some(bridge.read_token_for_test()),
         cluster_secret: Some("mesh-tight-128k-fixture-0123456789abcdef".into()),
         seed_retry_interval: Duration::from_millis(200),
         heartbeat_interval: Duration::from_secs(1),

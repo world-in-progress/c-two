@@ -72,7 +72,11 @@ Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`
 
 本机控制入口仅接受回环地址。可选的业务边缘入口接受发现和 RPC。边缘默认在非回环地址启用持久化自签 TLS，在回环地址使用明文。显式证书和私钥必须成对设置。显式证书、`--tls-auto` 和 `--insecure-plaintext` 互斥。SAN 用于自动证书。状态目录保存自动证书和 iroh 端点私钥。
 
-`c3 bridge` 通过 HTTPS 提供节点会合与密文转发，默认在 UDP 7842 提供 QUIC 地址发现。它在私有状态目录中保存自签证书 `bridge-cert.pem`、私钥 `bridge-key.pem` 和自动生成的 `bridge-token`。跳板 token 仅用于准入，集群密钥只用于 relay 端点间互证。集群密钥必须与跳板 token 不同，至少包含 32 个可打印 ASCII 字符，且不含空白。启动输出包含可复制的跳板 URL 和 token。Dry-run 仅显示凭据的设置状态，且不创建文件或监听套接字。见 [c3 bridge](../../cli/README.md#bridge)。
+`--edge-bind` 入口支持传输层 TLS、契约校验、容量限制与流控，不内置调用者身份认证。面向公网部署时，使用具备调用者鉴权的反向代理，限制对边缘入口的直接访问，并按需配置 Host 的 `admission_hook`。回环控制入口（`--bind`）信任整个本机网络命名空间。在共享多用户主机上，使用操作系统网络命名空间、容器或独立主机隔离控制入口。见 [ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)。
+
+`c3 bridge` 通过 HTTPS 提供节点会合与密文转发，默认在 UDP 7842 提供 QUIC 地址发现。它在私有状态目录中保存自动生成的证书 `bridge-cert.pem`、私钥 `bridge-key.pem` 和 `bridge-token`。启动时输出跳板 URL、证书指纹和私有 `bridge-token` 的路径，或提示正在使用显式配置的 token。Dry-run 仅显示凭据的设置状态，且不创建文件或监听套接字。见 [c3 bridge](../../cli/README.md#bridge)。
+
+`bridge_token` 是私密的跳板准入凭据。轮换时，停止跳板并删除自动生成的 token 文件，或更新显式 token 配置。重启跳板后，更新并重启使用它的 relay。`cluster_secret` 保留在 relay 上供相互认证。用密码学随机数生成器生成至少 32 个可打印且无空白的 ASCII 字符，取值须与跳板 token 不同。要撤销失陷 relay 的访问，轮换 `cluster_secret`，用新密钥重启仍参与组网的 relay，且不要将密钥交给失陷节点。`force-leave` 清理不可达成员状态并断开与该成员的连接。持有当前密钥的节点仍可重新加入。
 
 跳板 URL 形如 `https://host:8443?pin=<64-lower-hex>&quic=off`。自动生成的证书使用叶证书 DER 的 SHA-256 指纹校验，省略 `pin` 时按 WebPKI 验证。省略 `quic` 时采用 7842，或填写其他端口或 `off`。配置跳板、集群密钥或 `iroh://` seed 会启用 iroh。无跳板的 seed 必须附加 `@<ip:port>`。Relay 在 `~/.c3-relay` 或指定状态目录下持久化 `mesh-key.ed25519`，未显式指定 relay ID 时从端点身份派生。通过 iroh 的控制请求与数据请求使用独立的 QUIC 连接。Relay 保留 HTTPS 探测，并关闭明文 HTTP captive portal 检查。跨机 relay 经 iroh 加入 Mesh 10 并交换路由。使用同一跳板时，可用启动时输出的 `iroh://<endpoint-id>` 作为 seed。直连时使用 `iroh://<endpoint-id>@<ip:port>`，其中地址必须可达。HTTP seed 用于回环组网。SDK 配置 HTTP(S) relay 锚点。发现响应返回 `proxy_via_anchor: true` 时，SDK 沿用该 URL 和 TLS 信任配置，由锚点转发到持有路由的 relay。见 [ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)。
 

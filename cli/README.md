@@ -105,6 +105,10 @@ c3 relay --bind 127.0.0.1:8080
 
 The loopback listener serves Host registration, administration, local Mesh 10 peers, discovery and RPC. Add `--edge-bind` for external clients or a reverse proxy. On the public edge, clients can resolve and probe a known contract and use RPC. The edge serves only `{"status":"ok"}` from `/health`. Use the loopback listener for `/_routes` and for the route names in `/health`.
 
+The `--edge-bind` listener supports transport TLS, contract checks, capacity limits and flow control. It has no built-in caller authentication. Put an authenticating reverse proxy in front of any internet-facing deployment, restrict direct access to the edge listener, and use a Host `admission_hook` when the resource needs its own access policy. The loopback control listener (`--bind`) trusts the whole local network namespace. On a shared multi-user machine, isolate it in an OS network namespace or container, or use a dedicated host. [ADR 0007](../docs/decisions/0007-call-metadata-and-admission-hooks.md)
+
+Generate `cluster_secret` with a cryptographic random generator and use at least 32 printable ASCII characters without whitespace. To evict a compromised node, rotate the secret and restart the participating relays with the replacement, excluding the compromised node. `force-leave` cleans up unreachable membership state and closes peer connections. A node that still holds the current cluster secret can authenticate and rejoin.
+
 Useful options:
 
 | Option | Environment | Default | Purpose |
@@ -167,7 +171,7 @@ When running normally, `c3 relay` installs a Ctrl+C handler and stops the relay 
 
 ## Bridge
 
-Run `c3 bridge` on a reachable machine to give relay endpoints a common place to discover addresses and forward encrypted packets when a direct link is unavailable. It accepts authenticated bridge clients over HTTPS and offers QUIC address discovery over UDP. It holds the bridge token and TLS identity.
+Run `c3 bridge` on a reachable machine to give relay endpoints a common place to discover addresses and forward encrypted packets when a direct link is unavailable. It accepts authenticated bridge clients over HTTPS and offers QUIC address discovery over UDP. It retains the token's SHA-256 digest and its TLS identity.
 
 | Option | Environment | Default |
 |---|---|---|
@@ -177,7 +181,11 @@ Run `c3 bridge` on a reachable machine to give relay endpoints a common place to
 | `--state-dir` | `C2_BRIDGE_STATE_DIR` | `~/.c3-bridge` |
 | `--token` | `C2_BRIDGE_TOKEN` | Generated and persisted; an explicit token must be printable ASCII without whitespace |
 
-Start the bridge, copy the printed `--bridge` URL, replace `<HOST>` with a reachable address when present, and share its token with relay operators. A generated bridge identity uses `bridge-cert.pem` and `bridge-key.pem`. The generated token is stored in `bridge-token` as 64 lowercase hex digits. The owner-only directory and files persist across restarts. Supply `--dry-run` to resolve settings without opening sockets or generating files. Dry-run prints `token=explicit` or `token=auto`. Ctrl+C stops the server.
+Startup prints the `--bridge` URL, certificate fingerprint and the path to the owner-only `bridge-token` file. Explicit token configuration prints `Bridge token: using configured value`. Stdout never includes the token value. Replace `<HOST>` in the URL with a reachable address when present. A generated identity uses `bridge-cert.pem` and `bridge-key.pem`, and the token file contains 64 lowercase hex digits. The private directory and files persist across restarts. Supply `--dry-run` to resolve settings without opening sockets or generating files. Dry-run prints `token=explicit` or `token=auto`. Ctrl+C stops the server.
+
+Treat `bridge_token` as a private operational credential and share it securely with authorized relay operators. To rotate an automatic token, stop the bridge, remove only `bridge-token` and restart it to generate a replacement. For an explicit token, update `--token` or `C2_BRIDGE_TOKEN` and restart the bridge. Update `--bridge-token` or `C2_RELAY_BRIDGE_TOKEN` and restart every relay using the bridge.
+
+On a public host, restrict inbound TCP 8443 and UDP 7842 to the required sources where possible. Use `--quic-bind off` when QUIC address discovery is unnecessary. Run the bridge under a dedicated non-root account and set a `LimitNOFILE` appropriate for the expected connection count when using systemd. Startup enables tracing (default `info`). Set `RUST_LOG=c2_http::bridge=warn` to focus on the bridge's rate-limited connection denial warnings.
 
 A relay uses `--bridge 'https://host:8443?pin=<64-lower-hex>&quic=off'` with the bridge token. Omit `pin` for a publicly trusted certificate. The default address discovery port is 7842. Set `quic=<port>` for another port or `quic=off` to disable it. Keep the cluster secret on the relays so they can authenticate each other end to end. Relay dry-run reports both credentials as set or unset.
 

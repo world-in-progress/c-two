@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -11,6 +12,7 @@ import c_two as cc
 
 import c_two.contract
 from fastdb4py.payload import Payload
+from c_two.transport.server.native import NativeServerBridge
 
 
 SPEC = {
@@ -58,13 +60,82 @@ def test_contract_diagnostics_report_only_python_runtime_fallbacks() -> None:
         def echo(self, value: bytes) -> bytes:
             ...
 
-    assert [
-        (item["method"], item["position"], item["code"])
-        for item in cc.contract.diagnostics(PythonOnly)
-    ] == [
-        ("echo", "input", "python_only_pickle"),
-        ("echo", "output", "python_only_pickle"),
+        @cc.topic
+        def frames(self) -> bytes:
+            ...
+
+    diagnostics = cc.contract.diagnostics(PythonOnly)
+    assert [(item.get("method"), item.get("topic"), item["position"]) for item in diagnostics] == [
+        ("echo", None, "input"),
+        ("echo", None, "output"),
+        (None, "frames", "topic"),
     ]
+    for item, recipient in zip(diagnostics, ("Host", "caller", "subscriber")):
+        assert item["code"] == "python_only_pickle"
+        assert item["severity"] == "warning"
+        assert "python-pickle-default" in item["message"]
+        assert "arbitrary code" in item["message"]
+        assert recipient in item["message"]
+        assert "fully trusted Python peers" in item["message"]
+        assert "@cc.transfer(...)" in item["message"]
+
+
+@pytest.mark.parametrize(
+    ("relay_registered", "portable", "warns"),
+    [(True, False, True), (False, False, False), (True, True, False)],
+)
+def test_relay_registration_warns_only_for_pickle_inputs(
+    caplog, relay_registered: bool, portable: bool, warns: bool,
+) -> None:
+    @cc.crm(namespace="test.contract-diagnostics", version="0.1.0")
+    class PythonOnly:
+        def echo(self, value: bytes) -> bytes:
+            ...
+
+        def store(self, value: bytes) -> None:
+            ...
+
+        def output_only(self) -> bytes:
+            ...
+
+    @cc.crm(namespace="test.contract-diagnostics", version="0.1.0")
+    class Portable:
+        @cc.transfer(input=SPEC, output=SPEC)
+        def echo(self, payload: Payload) -> Payload:
+            ...
+
+    class Resource:
+        def echo(self, value):
+            return value
+
+        def store(self, value):
+            pass
+
+        def output_only(self):
+            return b"output"
+
+    registration = object()
+    session = Mock()
+    session.register_route.return_value = ({"relay_registered": relay_registered}, object(), registration)
+    bridge = NativeServerBridge(session, local_copy_tracker=object())
+    crm = Portable if portable else PythonOnly
+    assert bridge.register_crm(crm, Resource(), name="pickle-route") is registration
+    session.register_route.assert_called_once()
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "c_two.transport.server.native" and record.levelname == "WARNING"
+    ]
+    assert len(warnings) == int(warns)
+    if warns:
+        assert "pickle-route" in warnings[0]
+        assert "PythonOnly" in warnings[0]
+        assert "echo, store" in warnings[0]
+        assert "output_only" not in warnings[0]
+        assert "arbitrary code execution on the Host" in warnings[0]
+        assert "@cc.transfer(...)" in warnings[0]
+        assert "authenticate callers" in warnings[0]
 
 
 def test_explicit_fastdb_contract_has_no_python_diagnostics() -> None:

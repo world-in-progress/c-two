@@ -3,7 +3,9 @@
 use std::{
     collections::BTreeSet,
     net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use c2_config::{BridgeConfig, DEFAULT_BRIDGE_QUIC_PORT};
@@ -11,6 +13,7 @@ use iroh_relay::server::{
     Access, AccessControl, CertConfig, ClientRequest, QuicConfig, RelayConfig, Server,
     ServerConfig, TlsConfig,
 };
+use parking_lot::Mutex;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sha2::{Digest, Sha256};
 
@@ -18,8 +21,31 @@ use crate::private_state::{
     constant_time_eq, persistent_hex32, persistent_tls_identity, state_dir,
 };
 
+const AUTH_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct AuthWarnLimiter {
+    last_warning: Option<Instant>,
+    suppressed: u64,
+}
+
+impl AuthWarnLimiter {
+    fn record(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last_warning
+            .is_some_and(|last| now.duration_since(last) < AUTH_WARN_INTERVAL)
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        self.last_warning = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
 struct BridgeAccessControl {
     token_digest: [u8; 32],
+    auth_warnings: Mutex<AuthWarnLimiter>,
 }
 
 impl std::fmt::Debug for BridgeAccessControl {
@@ -31,14 +57,24 @@ impl std::fmt::Debug for BridgeAccessControl {
 
 impl AccessControl for BridgeAccessControl {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
-        if request.auth_token().is_some_and(|token| {
-            constant_time_eq(&Sha256::digest(token.as_bytes()).into(), &self.token_digest)
-        }) {
-            Access::Allow
-        } else {
-            Access::Deny {
-                reason: Some("unauthorized bridge token".into()),
+        let reason = match request.auth_token() {
+            Some(token)
+                if constant_time_eq(
+                    &Sha256::digest(token.as_bytes()).into(),
+                    &self.token_digest,
+                ) =>
+            {
+                return Access::Allow;
             }
+            Some(_) => "invalid bridge token",
+            None => "missing bridge token",
+        };
+        let warning = self.auth_warnings.lock().record(Instant::now());
+        if let Some(suppressed) = warning {
+            tracing::warn!(reason, suppressed, "bridge connection denied");
+        }
+        Access::Deny {
+            reason: Some(reason.into()),
         }
     }
 }
@@ -46,7 +82,7 @@ impl AccessControl for BridgeAccessControl {
 pub struct BridgeServer {
     server: Server,
     leaf_sha256: [u8; 32],
-    token: String,
+    token_path: Option<PathBuf>,
     self_signed: bool,
 }
 
@@ -72,12 +108,16 @@ impl BridgeServer {
                 names.into_iter().collect(),
             )?
         };
-        let token = match config.token {
-            Some(token) => token,
-            None => hex::encode(persistent_hex32(
-                state.as_deref().expect("automatic token state"),
-                "bridge-token",
-            )?),
+        let (token_digest, token_path) = match config.token {
+            Some(token) => (Sha256::digest(token.as_bytes()).into(), None),
+            None => {
+                let dir = state.as_deref().expect("automatic token state");
+                let token = hex::encode(persistent_hex32(dir, "bridge-token")?);
+                (
+                    Sha256::digest(token.as_bytes()).into(),
+                    Some(dir.join("bridge-token")),
+                )
+            }
         };
 
         let certs = CertificateDer::pem_file_iter(&cert_path)
@@ -99,7 +139,8 @@ impl BridgeServer {
         let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
         relay.tls = Some(TlsConfig::new(bind, CertConfig::Manual { server_config }));
         relay.access = Arc::new(BridgeAccessControl {
-            token_digest: Sha256::digest(token.as_bytes()).into(),
+            token_digest,
+            auth_warnings: Mutex::default(),
         });
         let mut cfg = ServerConfig::default();
         cfg.relay = Some(relay);
@@ -110,7 +151,7 @@ impl BridgeServer {
         Ok(Self {
             server,
             leaf_sha256,
-            token,
+            token_path,
             self_signed,
         })
     }
@@ -127,8 +168,14 @@ impl BridgeServer {
         self.leaf_sha256
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
+    /// Path to the owner-only token file when using a generated token.
+    pub fn token_path(&self) -> Option<&Path> {
+        self.token_path.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_token_for_test(&self) -> String {
+        std::fs::read_to_string(self.token_path().expect("automatic bridge token")).unwrap()
     }
 
     pub fn bridge_url_template(&self) -> String {
@@ -174,10 +221,9 @@ mod tests {
     use futures::StreamExt;
     use iroh::{Endpoint, RelayMode, Watcher, endpoint::presets};
     use iroh_relay::tls::CaTlsConfig;
-    use std::time::Duration;
     use tokio::time::timeout;
 
-    fn bridge_config(parent: &std::path::Path) -> BridgeConfig {
+    fn bridge_config(parent: &Path) -> BridgeConfig {
         BridgeConfig {
             bind: "127.0.0.1:0".into(),
             quic_bind: None,
@@ -186,13 +232,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bridge_auth_warnings_aggregate_within_five_seconds() {
+        let mut limiter = AuthWarnLimiter::default();
+        let now = Instant::now();
+        assert_eq!(limiter.record(now), Some(0));
+        assert_eq!(limiter.record(now + Duration::from_secs(1)), None);
+        assert_eq!(limiter.record(now + Duration::from_millis(4999)), None);
+        assert_eq!(limiter.record(now + Duration::from_secs(5)), Some(2));
+        assert_eq!(limiter.record(now + Duration::from_secs(10)), Some(0));
+    }
+
     #[tokio::test]
     async fn bridge_persists_identity_and_starts_without_quic() {
         let parent = tempfile::tempdir().unwrap();
         let config = bridge_config(parent.path());
         let bridge = BridgeServer::start(config.clone()).await.unwrap();
         let expected_pin = bridge.leaf_sha256();
-        let token = bridge.token().to_owned();
+        let token_path = parent.path().join("bridge").join("bridge-token");
+        assert_eq!(bridge.token_path(), Some(token_path.as_path()));
+        let token = bridge.read_token_for_test();
         assert_eq!(token.len(), 64);
         assert!(
             token
@@ -205,10 +264,23 @@ mod tests {
 
         let bridge = BridgeServer::start(config).await.unwrap();
         assert_eq!(bridge.leaf_sha256(), expected_pin);
-        assert_eq!(bridge.token(), token);
+        assert_eq!(bridge.token_path(), Some(token_path.as_path()));
+        assert!(bridge.read_token_for_test() == token);
         let spec = RelayBridgeSpec::parse(&bridge.bridge_url_template()).unwrap();
         assert_eq!(spec.cert_sha256(), Some(expected_pin));
         assert_eq!(spec.quic_port(), None);
+        bridge.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bridge_with_explicit_token_has_no_token_path() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut config = bridge_config(parent.path());
+        config.token = Some("configured-bridge-test-token".into());
+        let state = config.state_dir.clone().unwrap();
+        let bridge = BridgeServer::start(config).await.unwrap();
+        assert_eq!(bridge.token_path(), None);
+        assert!(!state.join("bridge-token").exists());
         bridge.stop().await.unwrap();
     }
 
@@ -220,7 +292,7 @@ mod tests {
             .unwrap();
         let spec = RelayBridgeSpec::parse(&bridge.bridge_url_template()).unwrap();
         let expected_pin = spec.cert_sha256().unwrap();
-        let token = bridge.token().to_owned();
+        let token = bridge.read_token_for_test();
         for candidate in [None, Some("wrong-token"), Some(token.as_str())] {
             let mut relay = iroh::RelayConfig::new(spec.base_url().parse().unwrap(), None);
             if let Some(candidate) = candidate {
@@ -243,13 +315,19 @@ mod tests {
             if candidate == Some(token.as_str()) {
                 timeout(Duration::from_secs(10), ep.online()).await.unwrap();
             } else {
+                let reason = if candidate.is_some() {
+                    "invalid bridge token"
+                } else {
+                    "missing bridge token"
+                };
                 let mut status = ep.home_relay_status().stream();
                 timeout(Duration::from_secs(10), async {
                     while let Some(relays) = status.next().await {
                         assert!(!relays.iter().any(|relay| relay.is_connected()));
-                        if relays.iter().any(|relay| {
-                            relay.auth_denied_reason() == Some("unauthorized bridge token")
-                        }) {
+                        if relays
+                            .iter()
+                            .any(|relay| relay.auth_denied_reason() == Some(reason))
+                        {
                             return;
                         }
                     }

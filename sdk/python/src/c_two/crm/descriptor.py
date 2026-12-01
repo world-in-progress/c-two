@@ -210,11 +210,15 @@ def diagnostics(
 ) -> list[dict[str, Any]]:
     method_names = rpc_method_names(crm_class) if methods is None else list(methods)
     diagnostics: list[dict[str, Any]] = []
+    trusted_peers_only = (
+        "Use pickle only between fully trusted Python peers. "
+        "Use an explicit @cc.transfer(...) binding for untrusted or cross-language peers."
+    )
     for method_name in method_names:
         method = getattr(crm_class, method_name)
-        for position, binding in (
-            ("input", getattr(method, "_input_payload_binding", None)),
-            ("output", getattr(method, "_output_payload_binding", None)),
+        for position, binding, recipient in (
+            ("input", getattr(method, "_input_payload_binding", None), "the Host"),
+            ("output", getattr(method, "_output_payload_binding", None), "the caller"),
         ):
             if (
                 isinstance(binding, PayloadBinding)
@@ -224,10 +228,9 @@ def diagnostics(
                     {
                         "code": "python_only_pickle",
                         "message": (
-                            f"{method_name}.{position} uses "
-                            "python-pickle-default; it can run only between "
-                            "Python peers and cannot be exported as a "
-                            "portable c-two.contract.v2 method."
+                            f"{method_name}.{position} uses python-pickle-default. "
+                            "Deserializing untrusted pickle bytes can execute "
+                            f"arbitrary code on {recipient}. {trusted_peers_only}"
                         ),
                         "method": method_name,
                         "position": position,
@@ -240,9 +243,9 @@ def diagnostics(
                 {
                     "code": "python_only_pickle",
                     "message": (
-                        f"topic {info.name!r} uses python-pickle-default; it "
-                        "can run only between Python peers and cannot be "
-                        "exported as a portable c-two.contract.v2 topic."
+                        f"topic {info.name!r} uses python-pickle-default. "
+                        "Deserializing untrusted pickle bytes can execute "
+                        f"arbitrary code on the subscriber. {trusted_peers_only}"
                     ),
                     "topic": info.name,
                     "position": "topic",

@@ -47,7 +47,7 @@ async fn bridge(dir: &std::path::Path, qad: bool) -> BridgeServer {
 fn config(bridge: &BridgeServer, secret: &str) -> RelayConfig {
     RelayConfig {
         bridge: Some(bridge.bridge_url_template()),
-        bridge_token: Some(bridge.token().to_owned()),
+        bridge_token: Some(bridge.read_token_for_test()),
         cluster_secret: Some(secret.to_owned()),
         domain_limits: DomainLimits {
             memory_budget_bytes: 128 * 1024,
@@ -382,7 +382,7 @@ async fn raw_mesh_endpoint(bridge: &BridgeServer) -> Endpoint {
     let spec = RelayBridgeSpec::parse(&bridge.bridge_url_template()).unwrap();
     let pin = spec.cert_sha256().unwrap();
     let relay = iroh::RelayConfig::new(spec.base_url().parse().unwrap(), None)
-        .with_auth_token(bridge.token());
+        .with_auth_token(bridge.read_token_for_test());
     let endpoint = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
         .relay_mode(RelayMode::Custom(relay.into()))
