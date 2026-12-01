@@ -813,9 +813,9 @@ mod tests {
     }
 
     #[test]
-    fn full_sync_nine_rejects_other_versions_and_retired_fields() {
+    fn full_sync_ten_rejects_other_versions_and_retired_fields() {
         let envelope = FullSyncEnvelope {
-            protocol_version: 8,
+            protocol_version: 9,
             sender_relay_id: "relay-a".into(),
             snapshot: FullSyncSnapshot::from_internal(FullSync {
                 routes: vec![local_route("grid")],
@@ -832,21 +832,21 @@ mod tests {
         assert!(matches!(
             ValidatedFullSync::try_from(envelope.clone()),
             Err(FullSyncValidationError::UnsupportedRouteSnapshotVersion {
-                got: 8,
-                supported: 9
+                got: 9,
+                supported: 10
             })
         ));
         let mut future = envelope.clone();
-        future.protocol_version = 10;
+        future.protocol_version = 11;
         assert!(matches!(
             ValidatedFullSync::try_from(future),
             Err(FullSyncValidationError::UnsupportedRouteSnapshotVersion {
-                got: 10,
-                supported: 9
+                got: 11,
+                supported: 10
             })
         ));
         let mut current = serde_json::to_value(envelope).unwrap();
-        current["protocol_version"] = 9.into();
+        current["protocol_version"] = PROTOCOL_VERSION.into();
         assert!(
             ValidatedFullSync::try_from(
                 serde_json::from_value::<FullSyncEnvelope>(current.clone()).unwrap()

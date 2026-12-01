@@ -15,10 +15,11 @@ use crate::{
     relay::{
         RelayServer,
         peer::{PROTOCOL_VERSION, PeerEnvelope, PeerMessage},
-        router::build_mesh_router,
         stream_control::ResponseStreamControl,
-        test_support::{TEST_ABI_HASH, TEST_SIGNATURE_HASH, test_state_for_client},
-        types::{FullSyncEnvelope, Locality, PeerAddress, RouteEntry, ValidatedFullSync},
+        test_support::{TEST_ABI_HASH, TEST_SIGNATURE_HASH},
+        types::{
+            FullSyncEnvelope, Locality, PeerAddress, PeerStatus, RouteEntry, ValidatedFullSync,
+        },
     },
 };
 
@@ -120,7 +121,7 @@ impl MeshNode {
 async fn cold_mesh_lane_reauthenticates_after_remote_restart() {
     let parent = tempfile::tempdir().unwrap();
     let bridge = bridge(parent.path(), false).await;
-    let cfg = config(&bridge, "restart-proof");
+    let cfg = config(&bridge, "restart-proof-fixture-0123456789abcdef");
     let app = Router::new().route("/health", get(|| async { "ok" }));
     let a = MeshNode::start(&cfg, true, app.clone()).await;
     let b = MeshNode::start(&cfg, true, Router::new()).await;
@@ -135,7 +136,7 @@ async fn cold_mesh_lane_reauthenticates_after_remote_restart() {
     assert_eq!(response.status(), StatusCode::OK);
     bounded(response.into_body().collect()).await.unwrap();
     let b_id = b.transport.endpoint_id();
-    assert!(a.transport.auth.peers.lock().contains(&b_id));
+    assert!(a.transport.auth.state.lock().has_valid_grant(b_id));
     assert!(
         !a.transport
             .lanes
@@ -179,7 +180,7 @@ async fn dropping_mesh_probe_waiter_stops_origin_without_closing_control_lane() 
 
     let parent = tempfile::tempdir().unwrap();
     let bridge = bridge(parent.path(), false).await;
-    let cfg = config(&bridge, "cancel-proof");
+    let cfg = config(&bridge, "cancel-proof-fixture-0123456789abcdef");
     let started = Arc::new(Notify::new());
     let dropped = Arc::new(Notify::new());
     let app = Router::new()
@@ -265,7 +266,7 @@ fn hmac_sha256_matches_rfc_4231() {
 async fn authenticated_mesh_uses_direct_ip_when_available_and_bridge_without_udp() {
     let parent = tempfile::tempdir().unwrap();
     let bridge = bridge(parent.path(), true).await;
-    let cfg = config(&bridge, "mesh-proof");
+    let cfg = config(&bridge, "mesh-proof-fixture-0123456789abcdef");
     for relay_only in [false, true] {
         let router = Router::new().route(
             "/peer",
@@ -319,8 +320,36 @@ async fn authenticated_mesh_uses_direct_ip_when_available_and_bridge_without_udp
 async fn wrong_secret_and_unannounced_business_alpn_are_rejected() {
     let parent = tempfile::tempdir().unwrap();
     let bridge = bridge(parent.path(), false).await;
-    let a = MeshNode::start(&config(&bridge, "a"), true, Router::new()).await;
-    let b = MeshNode::start(&config(&bridge, "b"), true, Router::new()).await;
+    let a = MeshNode::start(
+        &config(&bridge, "secret-a-fixture-0123456789abcdef"),
+        true,
+        Router::new(),
+    )
+    .await;
+    let b = MeshNode::start(
+        &config(&bridge, "secret-b-fixture-0123456789abcdef"),
+        true,
+        Router::new(),
+    )
+    .await;
+    assert!(a.transport.auth.auth_warnings.lock().last_warning.is_none());
+    let target = b.relay_hint();
+    let (first, second) = bounded(async {
+        tokio::join!(
+            a.transport.auth.authenticate(&target),
+            a.transport.auth.authenticate(&target),
+        )
+    })
+    .await;
+    assert!(!first && !second);
+    {
+        let warnings = a.transport.auth.auth_warnings.lock();
+        assert!(
+            warnings.last_warning.is_some(),
+            "initiator failure was not recorded"
+        );
+        assert_eq!(warnings.suppressed, 0, "shared attempt was counted twice");
+    }
     for (from, to) in [(&a, &b), (&b, &a)] {
         assert!(
             bounded(
@@ -334,18 +363,30 @@ async fn wrong_secret_and_unannounced_business_alpn_are_rejected() {
             !from
                 .transport
                 .auth
-                .peers
+                .state
                 .lock()
-                .contains(&to.transport.endpoint_id())
+                .has_valid_grant(to.transport.endpoint_id())
         );
     }
+    let unannounced = raw_mesh_endpoint(&bridge).await;
+    for lane in [MeshLane::Control, MeshLane::Data] {
+        assert_lane_denied(&unannounced, &b.relay_hint(), lane).await;
+    }
+    unannounced.close().await;
+    a.done().await;
+    b.done().await;
+    bridge.stop().await.unwrap();
+}
+
+async fn raw_mesh_endpoint(bridge: &BridgeServer) -> Endpoint {
     let spec = RelayBridgeSpec::parse(&bridge.bridge_url_template()).unwrap();
     let pin = spec.cert_sha256().unwrap();
     let relay = iroh::RelayConfig::new(spec.base_url().parse().unwrap(), None)
         .with_auth_token(bridge.token());
-    let unannounced = Endpoint::builder(presets::Minimal)
+    let endpoint = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
         .relay_mode(RelayMode::Custom(relay.into()))
+        .net_report_config(mesh_net_report_config())
         .ca_tls_config(CaTlsConfig::custom_server_cert_verifier(Arc::new(
             move |provider| {
                 relay_server_cert_verifier(&RelayTlsTrust::CertSha256(pin), provider)
@@ -355,26 +396,520 @@ async fn wrong_secret_and_unannounced_business_alpn_are_rejected() {
         .bind()
         .await
         .unwrap();
-    bounded(unannounced.online()).await;
-    for lane in [MeshLane::Control, MeshLane::Data] {
-        let closed = match bounded(unannounced.connect(b.relay_hint(), lane.alpn())).await {
-            Ok(conn) => bounded(conn.closed()).await,
-            Err(ConnectError::Connection { source, .. })
-            | Err(ConnectError::Connecting {
-                source: ConnectingError::ConnectionError { source, .. },
-                ..
-            }) => source,
-            Err(error) => panic!("business connection failed before mesh admission: {error}"),
-        };
-        let ConnectionError::ApplicationClosed(closed) = closed else {
-            panic!("expected mesh authentication rejection, got {closed:?}")
-        };
-        assert_eq!(closed.error_code, AUTH_DENIED);
-        assert_eq!(closed.reason.as_ref(), AUTH_DENIED_REASON);
+    bounded(endpoint.online()).await;
+    endpoint
+}
+
+fn assert_auth_close(error: ConnectionError, reason: &[u8]) {
+    let ConnectionError::ApplicationClosed(closed) = error else {
+        panic!("expected mesh authentication close, got {error:?}")
+    };
+    assert_eq!(closed.error_code, AUTH_DENIED);
+    assert_eq!(closed.reason.as_ref(), reason);
+}
+
+async fn assert_lane_denied(endpoint: &Endpoint, address: &EndpointAddr, lane: MeshLane) {
+    let error = match bounded(endpoint.connect(address.clone(), lane.alpn())).await {
+        Ok(conn) => bounded(conn.closed()).await,
+        Err(ConnectError::Connection { source, .. })
+        | Err(ConnectError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        }) => source,
+        Err(error) => panic!("business connection failed before mesh admission: {error}"),
+    };
+    assert_auth_close(error, AUTH_DENIED_REASON);
+}
+
+#[test]
+fn grants_expire_and_evict_the_earliest_deadline() {
+    let auth = MeshAuth::new(b"grant-table-test-fixture-0123456789abcdef");
+    let first = SecretKey::from_bytes(&[1; 32]).public();
+    assert!(auth.commit_grant(first, auth.begin_auth(first).id));
+    auth.state.lock().grants.insert(first, Instant::now());
+    assert!(!auth.state.lock().has_valid_grant(first));
+    assert!(auth.state.lock().grants.is_empty());
+
+    let now = Instant::now();
+    let earliest = now + AUTH_GRANT_TTL / 2;
+    let later = now + AUTH_GRANT_TTL;
+    let mut state = auth.state.lock();
+    let grants = &mut state.grants;
+    grants.insert(first, earliest);
+    for index in 0..MAX_AUTH_GRANTS - 1 {
+        let mut seed = [0; 32];
+        seed[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        grants.insert(SecretKey::from_bytes(&seed).public(), later);
     }
-    unannounced.close().await;
-    a.done().await;
-    b.done().await;
+    assert_eq!(grants.len(), MAX_AUTH_GRANTS);
+    drop(state);
+    let peer = SecretKey::from_bytes(&[2; 32]).public();
+    assert!(auth.commit_grant(peer, auth.begin_auth(peer).id));
+    assert!(auth.state.lock().has_valid_grant(peer));
+    assert!(!auth.state.lock().has_valid_grant(first));
+    assert_eq!(auth.state.lock().grants.len(), MAX_AUTH_GRANTS);
+}
+
+#[test]
+fn invalidated_auth_ids_cannot_commit_or_remove_a_new_attempt() {
+    let auth = MeshAuth::new(b"auth-attempt-fixture-0123456789abcdef");
+    let peer = SecretKey::from_bytes(&[1; 32]).public();
+    let old = auth.begin_auth(peer);
+    let canceled = auth.begin_auth(peer);
+    let canceled_id = canceled.id;
+    drop(canceled);
+    assert!(!auth.commit_grant(peer, canceled_id));
+
+    auth.state.lock().in_flight_auth.remove(&peer);
+    let fresh = auth.begin_auth(peer);
+    assert_ne!(fresh.id, old.id);
+    assert!(!auth.commit_grant(peer, old.id));
+    assert!(!auth.state.lock().has_valid_grant(peer));
+    drop(old);
+    assert!(auth.commit_grant(peer, fresh.id));
+    drop(fresh);
+    assert!(auth.state.lock().in_flight_auth.is_empty());
+    assert!(auth.state.lock().has_valid_grant(peer));
+}
+
+#[test]
+fn auth_warnings_aggregate_and_net_report_keeps_https_probes() {
+    let mut limiter = AuthWarnLimiter::default();
+    let now = Instant::now();
+    assert_eq!(limiter.record(now), Some(0));
+    for _ in 0..1000 {
+        assert_eq!(limiter.record(now + Duration::from_millis(10)), None);
+    }
+    assert_eq!(limiter.record(now + AUTH_WARN_INTERVAL), Some(1000));
+    assert_eq!(limiter.record(now + AUTH_WARN_INTERVAL * 2), Some(0));
+
+    let config = mesh_net_report_config();
+    assert!(!config.captive_portal_check);
+    assert!(config.https_probes);
+}
+
+#[tokio::test]
+async fn revoked_handshake_cannot_restore_grant() {
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), false).await;
+    let cfg = config(&bridge, "mesh-revocation-fixture-0123456789abcdef");
+    let source = MeshNode::start(&cfg, true, Router::new()).await;
+    let target = MeshNode::start(&cfg, true, Router::new()).await;
+    let address = target.relay_hint();
+    let source_id = source.transport.endpoint_id();
+
+    for revoke_responder in [true, false] {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *source.transport.auth.pause_after_nonce.lock() = Some((entered_tx, resume_rx));
+        let pending = tokio::spawn({
+            let transport = source.transport.clone();
+            let address = address.clone();
+            async move { transport.auth.authenticate(&address).await }
+        });
+        bounded(entered_rx).await.unwrap();
+
+        let (local, revoked_id) = if revoke_responder {
+            (&target.transport, source_id)
+        } else {
+            (&source.transport, address.id)
+        };
+        let auth = &local.auth;
+        assert_eq!(auth.state.lock().in_flight_auth[&revoked_id].len(), 1);
+        if !revoke_responder {
+            assert!(auth.attempts.lock().contains_key(&revoked_id));
+        }
+        local.revoke_peer(revoked_id);
+        assert!(!auth.attempts.lock().contains_key(&revoked_id));
+        assert!(!auth.state.lock().in_flight_auth.contains_key(&revoked_id));
+        assert!(!auth.state.lock().has_valid_grant(revoked_id));
+        if !revoke_responder {
+            // A fresh outbound proof completes even while the old attempt waits.
+            assert!(bounded(source.transport.auth.authenticate(&address)).await);
+        }
+        resume_tx.send(()).unwrap();
+        assert!(!bounded(pending).await.unwrap());
+        if revoke_responder {
+            assert!(!auth.state.lock().has_valid_grant(revoked_id));
+            assert!(bounded(source.transport.auth.authenticate(&address)).await);
+        }
+        assert!(auth.state.lock().has_valid_grant(revoked_id));
+    }
+
+    source.done().await;
+    target.done().await;
+    bridge.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mesh_ten_requires_initiator_proof_before_responder_proof() {
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), false).await;
+    let cfg = config(&bridge, "mesh-proof-fixture-0123456789abcdef");
+    let node = MeshNode::start(&cfg, true, Router::new()).await;
+    let address = node.relay_hint();
+    let client = raw_mesh_endpoint(&bridge).await;
+
+    assert_eq!(PROTOCOL_VERSION, 10);
+    let mut retired = PeerEnvelope::new(
+        "relay-a",
+        PeerMessage::Heartbeat {
+            relay_id: "relay-a".into(),
+            route_count: 0,
+        },
+    );
+    retired.protocol_version = 9;
+    assert!(crate::relay::peer::validate_route_state_envelope(retired, None).is_err());
+    assert!(
+        bounded(client.connect(address.clone(), b"c2/mesh-auth/9"))
+            .await
+            .is_err()
+    );
+
+    let conn = bounded(client.connect(address.clone(), MESH_AUTH_ALPN))
+        .await
+        .unwrap();
+    let (mut send, mut recv) = bounded(conn.open_bi()).await.unwrap();
+    bounded(send.write_all(&[1; 32])).await.unwrap();
+    let mut nonce_b = [0; 32];
+    bounded(recv.read_exact(&mut nonce_b)).await.unwrap();
+    let mut extra = [0; 1];
+    assert!(
+        timeout(Duration::from_millis(200), recv.read(&mut extra))
+            .await
+            .is_err()
+    );
+
+    bounded(send.write_all(&[0; 32])).await.unwrap();
+    send.finish().unwrap();
+    assert!(!matches!(bounded(recv.read(&mut extra)).await, Ok(Some(_))));
+    assert_auth_close(bounded(conn.closed()).await, AUTH_DENIED_REASON);
+    for lane in [MeshLane::Control, MeshLane::Data] {
+        assert_lane_denied(&client, &address, lane).await;
+    }
+    client.close().await;
+    node.done().await;
+    bridge.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn grant_expiry_preserves_live_lanes_and_revocation_requires_fresh_proof() {
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), false).await;
+    let secret = "mesh-grant-fixture-0123456789abcdef";
+    let cfg = config(&bridge, secret);
+    let node = MeshNode::start(&cfg, true, Router::new()).await;
+    let address = node.relay_hint();
+    let client = Arc::new(raw_mesh_endpoint(&bridge).await);
+    let auth = MeshAuth::new(secret.as_bytes());
+    auth.endpoint.set(Arc::downgrade(&client)).unwrap();
+    assert!(bounded(auth.authenticate(&address)).await);
+    let data = bounded(client.connect(address.clone(), MESH_DATA_ALPN))
+        .await
+        .unwrap();
+    let control = bounded(client.connect(address.clone(), MESH_CTRL_ALPN))
+        .await
+        .unwrap();
+    let peer = client.id();
+    wait_for_connections(&node.transport, peer, 2).await;
+
+    node.transport
+        .auth
+        .state
+        .lock()
+        .grants
+        .insert(peer, Instant::now());
+    assert_lane_denied(&client, &address, MeshLane::Data).await;
+    assert!(data.close_reason().is_none());
+    assert!(control.close_reason().is_none());
+
+    assert!(bounded(auth.authenticate(&address)).await);
+    assert!(node.transport.auth.state.lock().has_valid_grant(peer));
+    node.transport.revoke_peer(peer);
+    for lane in [data, control] {
+        assert_auth_close(bounded(lane.closed()).await, b"mesh peer revoked");
+    }
+    assert!(!node.transport.auth.state.lock().has_valid_grant(peer));
+    assert!(
+        !node
+            .transport
+            .auth
+            .state
+            .lock()
+            .connections
+            .contains_key(&peer)
+    );
+    assert_lane_denied(&client, &address, MeshLane::Data).await;
+
+    assert!(bounded(auth.authenticate(&address)).await);
+    let lane = bounded(client.connect(address.clone(), MESH_DATA_ALPN))
+        .await
+        .unwrap();
+    wait_for_connections(&node.transport, peer, 1).await;
+    lane.close(VarInt::from_u32(0), b"test complete");
+    wait_for_connections(&node.transport, peer, 0).await;
+
+    client.close().await;
+    node.done().await;
+    bridge.stop().await.unwrap();
+}
+
+async fn wait_for_connections(mesh: &IrohMeshTransport, peer: EndpointId, count: usize) {
+    bounded(async {
+        loop {
+            let actual = mesh
+                .auth
+                .state
+                .lock()
+                .connections
+                .get(&peer)
+                .map_or(0, HashMap::len);
+            if actual == count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+fn start_test_relay(cfg: &RelayConfig, state_dir: std::path::PathBuf) -> RelayServer {
+    let cfg = RelayConfig {
+        bind: "127.0.0.1:0".into(),
+        state_dir: Some(state_dir),
+        heartbeat_interval: Duration::ZERO,
+        dead_peer_probe_interval: Duration::ZERO,
+        ..cfg.clone()
+    };
+    let catalog = EnvCatalog::load(ConfigSources::empty()).unwrap();
+    let context = ConfigResolver::resolve_local_endpoint(Default::default(), &catalog).unwrap();
+    tokio::task::block_in_place(|| RelayServer::start_relay_only_for_test(cfg, context).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_leave_and_force_leave_revoke_mesh_grants_and_close_connections() {
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), false).await;
+    let cfg = config(&bridge, "membership-fixture-0123456789abcdef");
+    let mut relay = start_test_relay(&cfg, parent.path().join("relay"));
+    let state = relay.state_for_test();
+    let mesh = relay.iroh_transport().unwrap();
+    bounded(mesh.endpoint.online()).await;
+    let address = mesh.endpoint_addr();
+    let peer = MeshNode::start(&cfg, true, Router::new()).await;
+    let observer = MeshNode::start(&cfg, true, Router::new()).await;
+    let peer_address = peer.relay_hint();
+
+    let join = |relay_id: &str, address| {
+        PeerEnvelope::new(
+            relay_id,
+            PeerMessage::RelayJoin {
+                relay_id: relay_id.into(),
+                address: PeerAddress::iroh(address, None),
+            },
+        )
+    };
+    assert_eq!(
+        mesh_peer_request(
+            &observer,
+            &address,
+            "/_peer/join",
+            &join("relay-observer", observer.relay_hint()),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let peer_id = "relay-peer";
+    let join_peer = join(peer_id, peer_address.clone());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for removal in ["leave", "admin force-leave", "peer force-leave"] {
+        assert_eq!(
+            mesh_peer_request(&peer, &address, "/_peer/join", &join_peer)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert!(state.has_peer(peer_id));
+
+        let control = bounded(peer.transport.connection(MeshLane::Control, &address))
+            .await
+            .unwrap();
+        let data = bounded(peer.transport.connection(MeshLane::Data, &address))
+            .await
+            .unwrap();
+        let outgoing_control = bounded(mesh.connection(MeshLane::Control, &peer_address))
+            .await
+            .unwrap();
+        let outgoing_data = bounded(mesh.connection(MeshLane::Data, &peer_address))
+            .await
+            .unwrap();
+        wait_for_connections(mesh, peer_address.id, 4).await;
+
+        if removal == "leave" {
+            let envelope = PeerEnvelope::new(
+                peer_id,
+                PeerMessage::RelayLeave {
+                    relay_id: peer_id.into(),
+                },
+            );
+            let request = Request::post("/_peer/leave")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&envelope).unwrap()))
+                .unwrap();
+            let prepared = bounded(peer.transport.prepare_request(
+                MeshLane::Control,
+                &address,
+                request,
+            ))
+            .await
+            .unwrap();
+            // The relay closes the very connection carrying this declaration.
+            let _ = bounded(prepared.dispatch()).await;
+        } else {
+            state.with_route_table_mut(|table| table.set_peer_status(peer_id, PeerStatus::Dead));
+            if removal == "admin force-leave" {
+                let response = bounded(
+                    http.post(format!("http://{}/_admin/force-leave", relay.local_addr()))
+                        .json(&serde_json::json!({"relay_id": peer_id}))
+                        .send(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+            } else {
+                let envelope = PeerEnvelope::new(
+                    "relay-observer",
+                    PeerMessage::RelayForceLeave {
+                        relay_id: peer_id.into(),
+                    },
+                );
+                assert_eq!(
+                    mesh_peer_request(&observer, &address, "/_peer/force-leave", &envelope)
+                        .await
+                        .0,
+                    StatusCode::OK
+                );
+            }
+        }
+        for lane in [control, data] {
+            assert_auth_close(bounded(lane.closed()).await, b"mesh peer revoked");
+        }
+        for lane in [outgoing_control, outgoing_data] {
+            assert!(matches!(
+                bounded(lane.closed()).await,
+                ConnectionError::LocallyClosed
+            ));
+        }
+        assert!(!state.has_peer(peer_id), "{removal}");
+        assert!(!mesh.auth.state.lock().has_valid_grant(peer_address.id));
+        for lane in [MeshLane::Control, MeshLane::Data] {
+            assert!(!mesh.lanes.lock().contains_key(&(peer_address.id, lane)));
+        }
+        wait_for_connections(mesh, peer_address.id, 0).await;
+        wait_for_connections(&peer.transport, address.id, 0).await;
+    }
+
+    assert_eq!(
+        mesh_peer_request(&peer, &address, "/_peer/join", &join_peer)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert!(state.has_peer(peer_id));
+    tokio::task::block_in_place(|| relay.stop().unwrap());
+    observer.done().await;
+    peer.done().await;
+    bridge.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_join_is_refused_and_delayed_close_preserves_a_fresh_join() {
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), false).await;
+    let cfg = config(&bridge, "mesh-rejoin-fixture-0123456789abcdef");
+    let mut relay = start_test_relay(&cfg, parent.path().join("relay"));
+    let state = relay.state_for_test();
+    let mesh = relay.iroh_transport().unwrap();
+    bounded(mesh.endpoint.online()).await;
+    let address = mesh.endpoint_addr();
+    let peer = MeshNode::start(&cfg, true, Router::new()).await;
+    let peer_id = peer.transport.endpoint_id();
+    let relay_id = "relay-peer";
+    let join = PeerEnvelope::new(
+        relay_id,
+        PeerMessage::RelayJoin {
+            relay_id: relay_id.into(),
+            address: PeerAddress::iroh(peer.relay_hint(), None),
+        },
+    );
+
+    for force in [false, true] {
+        assert_eq!(
+            mesh_peer_request(&peer, &address, "/_peer/join", &join)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let old = bounded(peer.transport.connection(MeshLane::Control, &address))
+            .await
+            .unwrap();
+        // Hold the detached connections open across both join requests.
+        let revoked = state.with_route_table_mut(|table| {
+            let removed = if force {
+                table.set_peer_status(relay_id, PeerStatus::Dead);
+                table.force_leave_peer(relay_id).unwrap()
+            } else {
+                table.unregister_peer(relay_id).unwrap()
+            };
+            state.detach_peer_transport(&removed)
+        });
+        assert!(old.close_reason().is_none());
+        assert_eq!(
+            mesh_peer_request(&peer, &address, "/_peer/join", &join)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(!state.has_peer(relay_id));
+
+        // Retain the old connection and open a new authenticated lane.
+        peer.transport
+            .lanes
+            .lock()
+            .remove(&(address.id, MeshLane::Control));
+        assert_eq!(
+            mesh_peer_request(&peer, &address, "/_peer/join", &join)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let fresh = bounded(peer.transport.connection(MeshLane::Control, &address))
+            .await
+            .unwrap();
+        assert_ne!(fresh.stable_id(), old.stable_id());
+        revoked.close();
+        assert_auth_close(bounded(old.closed()).await, b"mesh peer revoked");
+        assert!(mesh.auth.state.lock().has_valid_grant(peer_id));
+        assert_eq!(
+            mesh_peer_request(&peer, &address, "/_peer/join", &join)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            bounded(peer.transport.connection(MeshLane::Control, &address))
+                .await
+                .unwrap()
+                .stable_id(),
+            fresh.stable_id()
+        );
+        assert!(state.has_peer(relay_id));
+    }
+
+    tokio::task::block_in_place(|| relay.stop().unwrap());
+    peer.done().await;
     bridge.stop().await.unwrap();
 }
 
@@ -382,7 +917,7 @@ async fn wrong_secret_and_unannounced_business_alpn_are_rejected() {
 async fn mesh_control_is_independent_and_slow_reader_reset_does_not_touch_siblings() {
     let parent = tempfile::tempdir().unwrap();
     let bridge = bridge(parent.path(), false).await;
-    let cfg = config(&bridge, "mesh-proof");
+    let cfg = config(&bridge, "mesh-proof-fixture-0123456789abcdef");
     let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
     let show = Router::new()
         .route(
@@ -524,12 +1059,16 @@ async fn mesh_control_is_independent_and_slow_reader_reset_does_not_touch_siblin
     bridge.stop().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn surface_c_isolated_and_refusals_finish_before_stopping_upload() {
     let parent = tempfile::tempdir().unwrap();
     let bridge = bridge(parent.path(), false).await;
-    let cfg = config(&bridge, "mesh-proof");
-    let state = test_state_for_client();
+    let cfg = config(&bridge, "mesh-proof-fixture-0123456789abcdef");
+    let mut relay = start_test_relay(&cfg, parent.path().join("relay"));
+    let state = relay.state_for_test();
+    let mesh = relay.iroh_transport().unwrap();
+    bounded(mesh.endpoint.online()).await;
+    let addr = mesh.endpoint_addr();
     assert!(
         state.with_route_table_mut(|rt| rt.register_route(RouteEntry {
             name: "grid".into(),
@@ -551,17 +1090,6 @@ async fn surface_c_isolated_and_refusals_finish_before_stopping_upload() {
     );
 
     let a = MeshNode::start(&cfg, true, Router::new()).await;
-    let b = MeshNode::start_with_key(
-        &cfg,
-        true,
-        [
-            build_mesh_router(state.clone(), MeshLane::Control),
-            build_mesh_router(state.clone(), MeshLane::Data),
-        ],
-        SecretKey::generate(),
-    )
-    .await;
-    let addr = b.relay_hint();
     for (lane, method, path, expected) in [
         (MeshLane::Control, "POST", "/_register", 404),
         (MeshLane::Control, "POST", "/_unregister", 404),
@@ -750,7 +1278,7 @@ async fn surface_c_isolated_and_refusals_finish_before_stopping_upload() {
         );
     }
     a.done().await;
-    b.done().await;
+    tokio::task::block_in_place(|| relay.stop().unwrap());
     bridge.stop().await.unwrap();
 }
 
@@ -785,7 +1313,7 @@ fn relay_server_owns_mesh_lifetime_and_reuses_endpoint_identity() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = RelayConfig {
         bind: "127.0.0.1:0".into(),
-        cluster_secret: Some("local-mesh".into()),
+        cluster_secret: Some("local-mesh-fixture-0123456789abcdef".into()),
         state_dir: Some(dir.path().join("mesh")),
         ..RelayConfig::default()
     };

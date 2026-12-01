@@ -5,7 +5,7 @@ use crate::relay::types::{
     valid_wire_relay_id,
 };
 
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 #[derive(Clone, Copy)]
 pub(crate) struct PeerSender<'a> {
@@ -377,9 +377,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mesh_nine_rejects_eight_and_future_envelopes() {
-        assert_eq!(PROTOCOL_VERSION, 9);
-        for protocol_version in [8, 10] {
+    fn mesh_ten_rejects_older_and_future_envelopes() {
+        assert_eq!(PROTOCOL_VERSION, 10);
+        for protocol_version in [8, 9, 11] {
             let mut envelope = PeerEnvelope::new(
                 "relay-a",
                 PeerMessage::Heartbeat {
@@ -390,14 +390,14 @@ mod tests {
             envelope.protocol_version = protocol_version;
             assert!(matches!(
                 validate_route_state_envelope(envelope, None),
-                Err(PeerRouteStateError::UnsupportedRouteStateProtocol { got, supported: 9 })
+                Err(PeerRouteStateError::UnsupportedRouteStateProtocol { got, supported: 10 })
                     if got == protocol_version
             ));
         }
     }
 
     #[test]
-    fn mesh_nine_rejects_retired_fields_on_route_messages_and_diffs() {
+    fn mesh_ten_rejects_retired_fields_on_route_messages_and_diffs() {
         let active = serde_json::json!({
             "name": "grid", "relay_id": "relay-a", "address": {"http_url": "http://relay-a:8080"},
             "crm_ns": "test.ns", "crm_name": "Grid", "crm_ver": "0.1.0",
@@ -436,7 +436,7 @@ mod tests {
                     message = serde_json::json!({"type": "DigestDiff", "entries": [message]});
                 }
                 let envelope = serde_json::json!({
-                    "protocol_version": 9, "sender_relay_id": "relay-a", "message": message,
+                    "protocol_version": PROTOCOL_VERSION, "sender_relay_id": "relay-a", "message": message,
                 });
                 assert!(
                     serde_json::from_value::<PeerEnvelope>(envelope).is_err(),

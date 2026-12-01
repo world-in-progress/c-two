@@ -68,7 +68,10 @@ fn bridge_dry_run_rejects_invalid_configuration() {
 fn relay_dry_run_redacts_mesh_credentials() {
     command()
         .env("C2_RELAY_BRIDGE_TOKEN", "bridge-password")
-        .env("C2_RELAY_CLUSTER_SECRET", "cluster-password")
+        .env(
+            "C2_RELAY_CLUSTER_SECRET",
+            "cluster-password-fixture-0123456789abcdef",
+        )
         .args([
             "relay",
             "--bridge",

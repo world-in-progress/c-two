@@ -3,6 +3,10 @@
 //! Lock ordering (must be followed everywhere):
 //!   1. route_table (RwLock)
 //!   2. conn_pool (internal slot mutexes)
+//!
+//! Mesh removal takes the route-table write lock before detaching mesh
+//! authentication and connections. Close the detached connections after
+//! releasing the route-table lock.
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
@@ -24,6 +28,7 @@ use crate::relay::conn_pool::{
     AcquireError as PoolAcquireError, CachedClient, ConnectionPool, OwnerReplaceError,
     OwnerReplacementEvidence, OwnerToken, UpstreamLease,
 };
+use crate::relay::iroh_transport::{AuthenticatedIrohPeer, RevokedPeerConnections};
 use crate::relay::peer::PeerSender;
 use crate::relay::peer_client::PeerHttpClient;
 use crate::relay::route_table::{RouteTable, TombstoneGcEntry};
@@ -1105,7 +1110,24 @@ impl RelayState {
         if !table.matches_sender(sender, true) {
             return None;
         }
-        table.unregister_peer(sender.relay_id)
+        let peer = table.unregister_peer(sender.relay_id)?;
+        let revoked = self.detach_peer_transport(&peer);
+        drop(table);
+        revoked.close();
+        Some(peer)
+    }
+
+    /// Detach the removed peer while holding the route-table write lock.
+    pub(super) fn detach_peer_transport(&self, peer: &PeerInfo) -> RevokedPeerConnections {
+        let Some((endpoint_id, mesh)) = peer.address.endpoint_id().zip(self.peer_client.iroh())
+        else {
+            return RevokedPeerConnections::default();
+        };
+        mesh.detach_peer(endpoint_id)
+    }
+
+    pub(super) fn is_peer_connection_active(&self, peer: AuthenticatedIrohPeer) -> bool {
+        self.peer_client.is_peer_connection_active(peer)
     }
 
     #[cfg(test)]

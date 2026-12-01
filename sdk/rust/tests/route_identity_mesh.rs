@@ -20,7 +20,7 @@ use c_two::{
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(30);
-const MESH_PROTOCOL_VERSION: u64 = 9;
+const MESH_PROTOCOL_VERSION: u64 = 10;
 static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 const DESCRIPTOR: &[u8] = br#"{
   "schema":"c-two.contract.v2",
