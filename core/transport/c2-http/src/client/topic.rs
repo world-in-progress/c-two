@@ -428,7 +428,13 @@ async fn drive_records(
                 }
             }
             RecordKind::Terminal => {
-                let mut bytes = vec![0; len];
+                let mut bytes = Vec::new();
+                if let Err(error) = bytes.try_reserve_exact(len) {
+                    return Outcome::Transport(format!(
+                        "HTTP topic terminal allocation failed: {error}"
+                    ));
+                }
+                bytes.resize(len, 0);
                 if let Err(e) = reader.read(&mut bytes).await {
                     return Outcome::Transport(e);
                 }
@@ -598,6 +604,44 @@ mod tests {
             Err(HttpError::Transport(_))
         ));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn topic_reader_rejects_a_terminal_length_above_the_inline_limit() {
+        let mut body = topic_wire::ready(1).unwrap();
+        body.extend(topic_wire::header(
+            RecordKind::Terminal,
+            topic_wire::MAX_TERMINAL_PAYLOAD_BYTES + 1,
+        ));
+        let app = Router::new().route("/", get(move || async { Body::from(body).into_response() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap();
+        let budget = DomainBudget::from_limits(&c2_config::DomainLimits::default());
+        let mut sub = HttpTopicSubscription::start(
+            response,
+            client,
+            format!("http://{address}"),
+            "00000000000000000000000000000000".into(),
+            budget.clone(),
+            WireLagPolicy::Skip,
+            Box::new(()),
+            HttpStreamCancellation::new(),
+        )
+        .await
+        .unwrap();
+        let error = sub.recv().await.err().expect("terminal header is rejected");
+        assert!(
+            matches!(error, HttpError::LocalCallRejected(error) if error.code == ErrorCode::ProtocolViolation)
+        );
+        assert_eq!(budget.snapshot().memory.used_bytes, 0);
+        server.abort();
     }
 
     #[tokio::test]

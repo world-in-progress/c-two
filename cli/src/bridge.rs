@@ -7,6 +7,11 @@ use anyhow::{Result, anyhow};
 use c2_config::{BridgeConfigOverrides, ConfigResolver, ConfigSources, EnvCatalog};
 use c2_http::bridge::BridgeServer;
 use clap::Args;
+use tracing_subscriber::EnvFilter;
+
+fn default_bridge_log_filter() -> EnvFilter {
+    EnvFilter::new("info,iroh_relay::server::http_server=off,iroh_relay::protos::streams=off")
+}
 
 #[derive(Args)]
 pub struct BridgeArgs {
@@ -74,8 +79,7 @@ pub fn run(args: BridgeArgs) -> Result<()> {
 
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| default_bridge_log_filter()),
         )
         .init();
 
@@ -116,4 +120,24 @@ pub fn run(args: BridgeArgs) -> Result<()> {
                 _ = rx.recv() => bridge.stop().await.map_err(anyhow::Error::msg),
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_bridge_log_filter_keeps_c2_diagnostics_and_suppresses_noisy_targets() {
+        let filter = default_bridge_log_filter().to_string();
+        let mut directives: Vec<_> = filter.split(',').collect();
+        directives.sort_unstable();
+        assert_eq!(
+            directives,
+            [
+                "info",
+                "iroh_relay::protos::streams=off",
+                "iroh_relay::server::http_server=off",
+            ]
+        );
+    }
 }

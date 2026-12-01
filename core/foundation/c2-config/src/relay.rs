@@ -9,6 +9,7 @@ use std::time::Duration;
 pub const MIN_CLUSTER_SECRET_LEN: usize = 32;
 
 pub const EDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const EDGE_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 pub const DEFAULT_RELAY_EDGE_MAX_CONNECTIONS: usize = 512;
 pub const DEFAULT_RELAY_EDGE_MAX_CONCURRENT_STREAMS: u32 = 128;
 pub const DEFAULT_RELAY_EDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);

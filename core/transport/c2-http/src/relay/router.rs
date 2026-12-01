@@ -134,7 +134,11 @@ fn duplicate_route_response(
     )
 }
 
-fn route_resolution_error_response(name: &str, error: RouteResolutionError) -> Response {
+fn route_resolution_error_response(
+    surface: ListenerSurface,
+    name: &str,
+    error: RouteResolutionError,
+) -> Response {
     let (status, code, registrations) = match error {
         RouteResolutionError::Conflict(registrations) => (
             StatusCode::CONFLICT,
@@ -147,36 +151,39 @@ fn route_resolution_error_response(name: &str, error: RouteResolutionError) -> R
             registrations,
         ),
     };
-    c2_error_response(
-        status,
-        code,
-        format!("{}: {name}", code.name()),
-        [
-            ("route", name.into()),
-            ("dispatch_phase", "pre_dispatch".into()),
-            (
-                "registrations",
-                serde_json::to_string(&registrations).expect("registration metadata serializes"),
-            ),
-        ],
-    )
+    let mut details = vec![
+        ("route", name.to_owned()),
+        ("dispatch_phase", "pre_dispatch".into()),
+    ];
+    if surface != ListenerSurface::PublicEdge {
+        details.push((
+            "registrations",
+            serde_json::to_string(&registrations).expect("registration metadata serializes"),
+        ));
+    }
+    c2_error_response(status, code, format!("{}: {name}", code.name()), details)
 }
 
-fn probe_route_conflict_response(name: &str, error: RouteResolutionError) -> Response {
+fn probe_route_conflict_response(
+    surface: ListenerSurface,
+    name: &str,
+    error: RouteResolutionError,
+) -> Response {
     let RouteResolutionError::Conflict(registrations) = error else {
         unreachable!("probe conflict helper handles RouteResolutionError::Conflict only");
     };
+    let mut details = vec![("route", name.to_owned())];
+    if surface != ListenerSurface::PublicEdge {
+        details.push((
+            "registrations",
+            serde_json::to_string(&registrations).expect("registration metadata serializes"),
+        ));
+    }
     c2_error_response(
         StatusCode::CONFLICT,
         c2_error::ErrorCode::RouteConflict,
         format!("{}: {name}", c2_error::ErrorCode::RouteConflict.name()),
-        [
-            ("route", name.into()),
-            (
-                "registrations",
-                serde_json::to_string(&registrations).expect("registration metadata serializes"),
-            ),
-        ],
+        details,
     )
 }
 
@@ -773,9 +780,9 @@ fn data_plane_route(
             }
             .into()),
             Err(error @ RouteResolutionError::Conflict(_)) if probe => {
-                Err(probe_route_conflict_response(name, error).into())
+                Err(probe_route_conflict_response(surface, name, error).into())
             }
-            Err(error) => Err(route_resolution_error_response(name, error).into()),
+            Err(error) => Err(route_resolution_error_response(surface, name, error).into()),
         }
     })
 }
@@ -790,7 +797,10 @@ pub(crate) fn build_local_router(state: Arc<RelayState>) -> Router {
         .route("/_routes", get(handle_list_routes))
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES));
     finish_router(
-        control_router.merge(peer_router()).merge(business_router()),
+        control_router
+            .merge(peer_router())
+            .merge(business_router())
+            .merge(topic_confirmation_router()),
         state,
         ListenerSurface::LocalControl,
     )
@@ -820,7 +830,9 @@ pub(super) fn build_edge_router(state: Arc<RelayState>) -> Router {
 
 pub(super) fn build_mesh_router(state: Arc<RelayState>, lane: MeshLane) -> Router {
     let router = match lane {
-        MeshLane::Control => peer_router().merge(origin_control_router()),
+        MeshLane::Control => peer_router()
+            .merge(origin_control_router())
+            .merge(topic_confirmation_router()),
         MeshLane::Data => origin_data_router(),
     };
     finish_router(router, state, ListenerSurface::IrohMesh)
@@ -831,11 +843,8 @@ fn business_router() -> Router<Arc<RelayState>> {
         .route("/_resolve", get(handle_resolve_query))
         .route("/_resolve/{*name}", get(handle_resolve))
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES))
-        .merge(origin_router())
-}
-
-fn origin_router() -> Router<Arc<RelayState>> {
-    origin_control_router().merge(origin_data_router())
+        .merge(origin_control_router())
+        .merge(origin_data_router())
 }
 
 fn origin_control_router() -> Router<Arc<RelayState>> {
@@ -846,11 +855,12 @@ fn origin_control_router() -> Router<Arc<RelayState>> {
         .route("/_calls/{token}", delete(cancel_stream_call))
         .route("/health", get(handle_health))
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES))
-        .merge(
-            Router::new()
-                .route(TOPIC_CONFIRM_PATH, post(topic_confirm_handler))
-                .layer(DefaultBodyLimit::disable()),
-        )
+}
+
+fn topic_confirmation_router() -> Router<Arc<RelayState>> {
+    Router::new()
+        .route(TOPIC_CONFIRM_PATH, post(topic_confirm_handler))
+        .layer(DefaultBodyLimit::disable())
 }
 
 fn origin_data_router() -> Router<Arc<RelayState>> {
@@ -945,11 +955,6 @@ async fn topic_handler(
             );
         }
     };
-    if let Err(error) =
-        validate_topic_body(transport, body, state.config().request_body_idle_timeout).await
-    {
-        return topic_error_response(error);
-    }
     let stream_control = control.map(|Extension(control)| control);
     let route = match data_plane_route(
         &state,
@@ -961,6 +966,11 @@ async fn topic_handler(
         Ok(route) => route,
         Err(response) => return response.into_response(),
     };
+    if let Err(error) =
+        validate_topic_body(transport, body, state.config().request_body_idle_timeout).await
+    {
+        return topic_error_response(error);
+    }
     let options = c2_wire::rpc::WireSubscribeOptions { start, on_lag };
     let (permit, tracked) = match state.forwarding.admit_subscription() {
         Ok(value) => value,
@@ -1012,7 +1022,7 @@ async fn topic_handler(
             }
         };
     if let Err(error) = state.resolve_matching(&expected) {
-        return route_resolution_error_response(&route_name, error);
+        return route_resolution_error_response(surface, &route_name, error);
     }
     match require_send(super::topic_hub::subscribe(
         state,
@@ -1096,7 +1106,7 @@ fn origin_only_from_headers(
     use super::peer_forward::ORIGIN_ONLY_HEADER;
     match crate::http_wire::single_header(headers, ORIGIN_ONLY_HEADER) {
         None if !headers.contains_key(ORIGIN_ONLY_HEADER) => Ok(OriginOnly(false)),
-        Some("1") => Ok(OriginOnly(true)),
+        Some("1") if surface == ListenerSurface::LocalControl => Ok(OriginOnly(true)),
         _ => Err(c2_error_response(
             StatusCode::BAD_REQUEST,
             c2_error::ErrorCode::ProtocolViolation,
@@ -1160,11 +1170,6 @@ async fn topic_confirm_handler(
             "invalid topic confirmation upstream token",
         ));
     };
-    if let Err(error) =
-        validate_topic_body(transport, body, state.config().request_body_idle_timeout).await
-    {
-        return topic_error_response(error);
-    }
     let Some(route) = state.local_route(&route_name) else {
         if state.with_route_table(|table| !table.peer_name_holders(&route_name).is_empty()) {
             return origin_requires_local_route(&route_name);
@@ -1188,6 +1193,11 @@ async fn topic_confirm_handler(
     }
     if !route_matches_expected_crm(&route, &expected) {
         return phased_crm_contract_mismatch_response(&route_name);
+    }
+    if let Err(error) =
+        validate_topic_body(transport, body, state.config().request_body_idle_timeout).await
+    {
+        return topic_error_response(error);
     }
     let Ok(_permit) = state.outcome_queries.try_acquire() else {
         return topic_error_response(C2Error::new(
@@ -2171,7 +2181,7 @@ fn resolve_route(
             route
         }
         Ok(None) => return resource_not_found_response(&name),
-        Err(error) => return route_resolution_error_response(&name, error),
+        Err(error) => return route_resolution_error_response(surface, &name, error),
     };
     if !expose_ipc_address {
         route.ipc_address = None;
@@ -2218,6 +2228,7 @@ struct CancelQuery {
 async fn cancel_stream_call(
     State(state): State<Arc<RelayState>>,
     Path(token): Path<String>,
+    Extension(surface): Extension<ListenerSurface>,
     query: Result<Query<CancelQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let cause = match query {
@@ -2226,8 +2237,8 @@ async fn cancel_stream_call(
         })) => CancelCause::Consumer,
         Ok(Query(CancelQuery {
             cause: Some(CancelQueryCause::Lifecycle),
-        })) => CancelCause::Lifecycle,
-        Err(_) => {
+        })) if surface != ListenerSurface::PublicEdge => CancelCause::Lifecycle,
+        _ => {
             return c2_error_response(
                 StatusCode::BAD_REQUEST,
                 c2_error::ErrorCode::ProtocolViolation,
@@ -2612,31 +2623,15 @@ async fn recover_call_handler(
 ) -> ResponseResult<Response> {
     let metadata = call_metadata(&headers)?;
     let call_id = call_id_from_headers(&headers)?.to_owned();
-    let empty = if matches!(length.0, Ok(None | Some(0))) {
-        tokio::time::timeout(
-            state.config().request_body_idle_timeout,
-            axum::body::to_bytes(body, 0),
-        )
-        .await
-        .map_err(|_| request_body_timeout_response(&query.route))?
-        .is_ok()
-    } else {
-        false
-    };
-    if !empty {
-        return Err((StatusCode::BAD_REQUEST, "recovery requires an empty body")
-            .into_response()
-            .into());
-    }
     Ok(admit_call(
         state,
         query.route,
         query.method,
         surface,
         origin_only,
-        DeclaredBodyLength(Ok(Some(0))),
+        length,
         headers,
-        Body::empty(),
+        body,
         ForwardMode::Recover(call_id),
         metadata,
     )
@@ -2652,6 +2647,9 @@ async fn query_call_handler(
     request: Request,
 ) -> ResponseResult<Response> {
     let metadata = call_metadata(&headers)?;
+    let call_id = call_id_from_headers(&headers)?;
+    let expected = expected_crm_from_headers(&query.route, &headers)?;
+    let route = data_plane_route(&state, &expected, surface, origin_only, RouteLookup::Call)?;
     let _body = tokio::time::timeout(
         state.config().request_body_idle_timeout,
         Bytes::from_request(request, &state),
@@ -2659,9 +2657,6 @@ async fn query_call_handler(
     .await
     .map_err(|_| request_body_timeout_response(&query.route))?
     .map_err(IntoResponse::into_response)?;
-    let call_id = call_id_from_headers(&headers)?;
-    let expected = expected_crm_from_headers(&query.route, &headers)?;
-    let route = data_plane_route(&state, &expected, surface, origin_only, RouteLookup::Call)?;
     // The upstream IPC client separately limits its own control records.
     let Ok(_permit) = state.outcome_queries.try_acquire() else {
         return Ok(c2_error_response(
@@ -2765,11 +2760,37 @@ async fn admit_call(
         Ok(expected) => expected,
         Err(response) => return response.into_response(),
     };
-    let advertised_route =
-        match data_plane_route(&state, &expected_crm, surface, origin_only, RouteLookup::Call) {
-            Ok(route) => route,
-            Err(response) => return response.into_response(),
+    let advertised_route = match data_plane_route(
+        &state,
+        &expected_crm,
+        surface,
+        origin_only,
+        RouteLookup::Call,
+    ) {
+        Ok(route) => route,
+        Err(response) => return response.into_response(),
+    };
+    let (declared_length, body) = if matches!(mode, ForwardMode::Recover(_)) {
+        let empty = if matches!(declared_length.0, Ok(None | Some(0))) {
+            match tokio::time::timeout(
+                state.config().request_body_idle_timeout,
+                axum::body::to_bytes(body, 0),
+            )
+            .await
+            {
+                Ok(result) => result.is_ok(),
+                Err(_) => return request_body_timeout_response(&route_name),
+            }
+        } else {
+            false
         };
+        if !empty {
+            return (StatusCode::BAD_REQUEST, "recovery requires an empty body").into_response();
+        }
+        (DeclaredBodyLength(Ok(Some(0))), Body::empty())
+    } else {
+        (declared_length, body)
+    };
     let content_length = match declared_length.0 {
         Ok(value) => value,
         Err(message) => {
@@ -5158,7 +5179,8 @@ mod tests {
                 );
             }
         }
-        // No declared length, so only inspecting the body can detect this violation.
+        // The contract and route pass precheck. Only reading the body can reject it.
+        let app = build_edge_router(state_with_live_peer_route("grid", "http://127.0.0.1:9"));
         let recover = add_expected_echo_headers(
             Request::builder()
                 .method("POST")
@@ -5169,9 +5191,11 @@ mod tests {
             Ok::<_, std::io::Error>(Bytes::from_static(b"unexpected"))
         })))
         .unwrap();
+        let response = app.oneshot(recover).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
-            app.oneshot(recover).await.unwrap().status(),
-            StatusCode::BAD_REQUEST
+            to_bytes(response.into_body(), 1024).await.unwrap(),
+            "recovery requires an empty body",
         );
     }
 
@@ -7491,7 +7515,6 @@ mod tests {
             };
             for (app, origin) in [
                 (build_local_router(state.clone()), Some("1")),
-                (build_edge_router(state.clone()), Some("1")),
                 (build_mesh_router(state.clone(), lane), None),
                 (build_mesh_router(state.clone(), lane), Some("invalid")),
             ] {
@@ -7514,6 +7537,68 @@ mod tests {
             }
         }
         assert_eq!(state.forwarding.snapshot().used_operations, 0);
+    }
+
+    #[tokio::test]
+    async fn public_edge_rejects_inter_relay_controls() {
+        use c2_error::ErrorCode;
+        let state = test_state();
+        let edge = build_edge_router(state.clone());
+        let confirm = format!("{TOPIC_CONFIRM_PATH}?route=grid&topic=state");
+        let request = || {
+            add_expected_echo_headers(Request::post(&confirm))
+                .header("x-c2-expected-registration", "0".repeat(64))
+                .header("x-c2-topic-upstream-token", "0".repeat(32))
+        };
+        let response = edge
+            .clone()
+            .oneshot(request().body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        for (app, origin) in [
+            (build_local_router(state.clone()), Some("1")),
+            (build_mesh_router(state.clone(), MeshLane::Control), None),
+        ] {
+            let mut confirm = request();
+            if let Some(origin) = origin {
+                confirm = confirm.header(peer_forward::ORIGIN_ONLY_HEADER, origin);
+            }
+            let (status, body) = response_json(
+                app.clone()
+                    .oneshot(confirm.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["code"], ErrorCode::ResourceClosed as u32);
+
+            let (token, cancellation) = state.forwarding.register_stream().unwrap();
+            let cancel = || {
+                Request::delete(format!("/_calls/{token}?cause=lifecycle"))
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let (status, body) = response_json(edge.clone().oneshot(cancel()).await.unwrap()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["code"], ErrorCode::ProtocolViolation as u32);
+            assert_eq!(cancellation.cause(), None);
+            assert_eq!(
+                app.oneshot(cancel()).await.unwrap().status(),
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(cancellation.cause(), Some(CancelCause::Lifecycle));
+        }
+        for value in ["1", "invalid"] {
+            let request = Request::get("/health")
+                .header(peer_forward::ORIGIN_ONLY_HEADER, value)
+                .body(Body::empty())
+                .unwrap();
+            let (status, body) = response_json(edge.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["code"], ErrorCode::ProtocolViolation as u32);
+        }
     }
 
     #[tokio::test]

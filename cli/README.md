@@ -105,7 +105,7 @@ c3 relay --bind 127.0.0.1:8080
 
 The loopback listener serves Host registration, administration, local Mesh 10 peers, discovery and RPC. Add `--edge-bind` for external clients or a reverse proxy. On the public edge, clients can resolve and probe a known contract and use RPC. The edge serves only `{"status":"ok"}` from `/health`. Use the loopback listener for `/_routes` and for the route names in `/health`.
 
-The `--edge-bind` listener supports transport TLS, contract checks, capacity limits and flow control. It has no built-in caller authentication. Put an authenticating reverse proxy in front of any internet-facing deployment, restrict direct access to the edge listener, and use a Host `admission_hook` when the resource needs its own access policy. The loopback control listener (`--bind`) trusts the whole local network namespace. On a shared multi-user machine, isolate it in an OS network namespace or container, or use a dedicated host. [ADR 0007](../docs/decisions/0007-call-metadata-and-admission-hooks.md)
+The `--edge-bind` listener supports transport TLS, contract checks, capacity limits and flow control. It has no built-in caller authentication. Put an authenticating reverse proxy in front of any internet-facing deployment, restrict direct access to the edge listener, and use a Host `admission_hook` when the resource needs its own access policy. When the proxy passes trusted identity metadata to the Host admission hook in `x-c2-meta-*` headers, it must strip or overwrite any caller-supplied `x-c2-meta-*` headers first. The loopback control listener (`--bind`) trusts the whole local network namespace. On a shared multi-user machine, isolate it in an OS network namespace or container, or use a dedicated host. [ADR 0007](../docs/decisions/0007-call-metadata-and-admission-hooks.md)
 
 Generate `cluster_secret` with a cryptographic random generator and use at least 32 printable ASCII characters without whitespace. To evict a compromised node, rotate the secret and restart the participating relays with the replacement, excluding the compromised node. `force-leave` cleans up unreachable membership state and closes peer connections. A node that still holds the current cluster secret can authenticate and rejoin.
 
@@ -115,7 +115,7 @@ Useful options:
 |---|---|---:|---|
 | `--bind`, `-b` | `C2_RELAY_BIND` | `127.0.0.1:8080` | Loopback HTTP control address. Port `0` selects a free port. |
 | `--edge-bind` | `C2_RELAY_EDGE_BIND` | unset | Optional business and discovery listen address. A non-loopback address defaults to TLS. |
-| `--edge-max-connections` | `C2_RELAY_EDGE_MAX_CONNECTIONS` | 512 | Accepted TCP connections on the public edge. |
+| `--edge-max-connections` | `C2_RELAY_EDGE_MAX_CONNECTIONS` | 512 | Global TCP connection limit on the public edge. |
 | `--edge-max-concurrent-streams` | `C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS` | 128 | Concurrent HTTP/2 streams per edge connection. |
 | `--edge-idle-timeout-secs` | `C2_RELAY_EDGE_IDLE_TIMEOUT_SECS` | 60 | HTTP/1.1 header read and HTTP/2 connection idle timeout in seconds. |
 | `--request-body-idle-timeout-secs` | `C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS` | 30 | Time in seconds allowed between nonempty request body chunks. |
@@ -135,6 +135,8 @@ Useful options:
 | `--file-spill-budget-bytes` | `C2_FILE_SPILL_BUDGET_BYTES` | 16 GiB | Temporary file-backed reassembly capacity. Zero disables file spill. |
 | `--call-max-outstanding` | `C2_CALL_MAX_OUTSTANDING` | 0 if `M == 0`, else `max(64, floor(M / 65536))` | Concurrent forwarding transactions. Zero refuses all new forwarding. |
 | `--upstream`, `-u` | none | empty | Pre-register an upstream as `NAME=SERVER_ID@ADDRESS`. `SERVER_ID` must match the IPC server handshake identity. Repeatable. |
+
+The reverse proxy or firewall handles per-source-IP limits. The public edge has a fixed HTTP/2 request header list limit of 64 KiB.
 
 Examples:
 

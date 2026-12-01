@@ -3,7 +3,8 @@
 use c2_error::C2Error;
 use std::io::{self, Write};
 
-pub use c2_wire::rpc::MAX_CALL_END_PAYLOAD_BYTES as MAX_TERMINAL_PAYLOAD_BYTES;
+pub const MAX_TERMINAL_PAYLOAD_BYTES: u64 =
+    (1 + 8 + c2_wire::rpc::MAX_INLINE_CALL_END_ERROR_BYTES) as u64;
 
 pub const MEDIA_TYPE: &str = "application/vnd.c-two.server-stream;version=1";
 pub const RECORD_HEADER_LEN: usize = 9;
@@ -45,7 +46,7 @@ pub enum HttpStreamWireError {
     #[error("HTTP stream record length does not fit u64")]
     LengthOverflow,
     #[error(
-        "HTTP terminal payload exceeds IPC CALL_END limit: {length} > {MAX_TERMINAL_PAYLOAD_BYTES}"
+        "HTTP terminal payload exceeds the inline terminal limit: {length} > {MAX_TERMINAL_PAYLOAD_BYTES}"
     )]
     TerminalTooLarge { length: u64 },
     #[error("HTTP ITEM_BEGIN payload must be exactly eight bytes")]
@@ -416,40 +417,16 @@ mod tests {
     }
 
     #[test]
-    fn terminal_payload_limit_matches_ipc_units_and_checks_header_before_allocation() {
-        use c2_wire::rpc::{CallMode, CallStatus, ValuePart, ValueStorage};
-
-        let error = error(ErrorCode::CallCancelled, None);
-        for (status, ipc_status, count) in [
-            (HttpStreamStatus::Success, CallStatus::Success, Some(3)),
-            (HttpStreamStatus::Failed, CallStatus::Failed, Some(3)),
-            (HttpStreamStatus::NotExecuted, CallStatus::NotExecuted, None),
-        ] {
-            let terminal = HttpStreamTerminal {
-                status,
-                complete_items: count,
-                error: (status != HttpStreamStatus::Success).then(|| error.clone()),
-            };
-            let http = encode_terminal(&terminal).unwrap();
-            let error_wire = terminal
-                .error
-                .as_ref()
-                .map(C2Error::to_wire_bytes)
-                .unwrap_or_default();
-            let ipc = c2_wire::rpc::encode_call_end_frame(
-                1,
-                CallMode::ServerStream,
-                ipc_status,
-                count.unwrap_or(0),
-                ValuePart::whole(ValueStorage::Inline(&error_wire)),
-            )
-            .unwrap();
-            let (header, _) = c2_wire::frame::decode_frame(&ipc).unwrap();
-            assert_eq!(
-                MAX_TERMINAL_PAYLOAD_BYTES - (http.len() - RECORD_HEADER_LEN) as u64,
-                u64::from(u32::MAX - header.total_len)
-            );
-        }
+    fn terminal_payloads_use_the_inline_error_limit() {
+        assert_eq!(
+            MAX_TERMINAL_PAYLOAD_BYTES,
+            9 + c2_wire::rpc::MAX_INLINE_CALL_END_ERROR_BYTES as u64,
+        );
+        let item_length = c2_wire::rpc::MAX_CALL_END_PAYLOAD_BYTES;
+        assert_eq!(
+            decode_header(encode_header(HttpStreamRecordKind::ItemData, item_length)).unwrap(),
+            (HttpStreamRecordKind::ItemData, item_length),
+        );
         for kind in [HttpStreamRecordKind::CallEnd, HttpStreamRecordKind::Failure] {
             assert_eq!(
                 decode_header(encode_header(kind, MAX_TERMINAL_PAYLOAD_BYTES)).unwrap(),

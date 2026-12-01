@@ -267,7 +267,7 @@ pub(crate) async fn read_http_response(
     }
     read_http_response_body(
         response,
-        crate::stream_wire::MAX_TERMINAL_PAYLOAD_BYTES,
+        c2_wire::rpc::MAX_CALL_END_PAYLOAD_BYTES,
         budget,
         deadline,
         "dispatch_uncertain",
@@ -285,7 +285,7 @@ pub(crate) async fn read_http_error(
     }
     match read_http_response_body(
         response,
-        crate::stream_wire::MAX_TERMINAL_PAYLOAD_BYTES,
+        c2_wire::rpc::MAX_CALL_END_PAYLOAD_BYTES,
         budget,
         deadline,
         "dispatch_uncertain",
