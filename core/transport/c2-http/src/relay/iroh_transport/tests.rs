@@ -6,7 +6,9 @@ use axum::{
 use c2_config::{BridgeConfig, ConfigResolver, ConfigSources, DomainLimits, EnvCatalog};
 use http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError, ReadError, ReadToEndError};
+use iroh::endpoint::{
+    ApplicationClose, ConnectError, ConnectingError, ConnectionError, ReadError, ReadToEndError,
+};
 use std::{sync::Arc, time::Duration};
 
 use super::*;
@@ -589,6 +591,249 @@ async fn mesh_ten_requires_initiator_proof_before_responder_proof() {
     }
     client.close().await;
     node.done().await;
+    bridge.stop().await.unwrap();
+}
+
+async fn wait_in_flight_auth_empty(auth: &MeshAuth) {
+    let deadline = Instant::now() + WAIT;
+    while !auth.state.lock().in_flight_auth.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "in-flight mesh auth did not drain"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[test]
+fn responder_proof_delivery_distinguishes_normal_close_from_failures() {
+    assert!(responder_proof_delivered(Ok(None)));
+    assert!(responder_proof_delivered(Err(StoppedError::ConnectionLost(
+        ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: AUTH_OK,
+            reason: Bytes::new(),
+        }),
+    ))));
+    assert!(responder_proof_delivered(Err(StoppedError::ConnectionLost(
+        ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: AUTH_OK,
+            reason: Bytes::from_static(b"peer-chosen-diagnostic"),
+        }),
+    ))));
+    assert!(!responder_proof_delivered(Ok(Some(AUTH_OK))));
+    assert!(!responder_proof_delivered(Ok(Some(VarInt::from_u32(7)))));
+    assert!(!responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: AUTH_DENIED,
+            reason: Bytes::from_static(AUTH_DENIED_REASON),
+        })),
+    )));
+    assert!(!responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::LocallyClosed),
+    )));
+    assert!(!responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::Reset),
+    )));
+    assert!(!responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::TimedOut),
+    )));
+    assert!(!responder_proof_delivered(Err(
+        StoppedError::ZeroRttRejected,
+    )));
+}
+
+#[tokio::test]
+async fn normal_mesh_auth_leaves_responder_warnings_empty_across_direct_and_bridge() {
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), true).await;
+    let cfg = config(&bridge, "mesh-clean-close-fixture-0123456789abcdef");
+    let wrong_cfg = config(&bridge, "mesh-wrong-close-fixture-0123456789abcdef");
+    for relay_only in [false, true] {
+        let router = Router::new().route("/ok", get(|| async { "ok" }));
+        let target = MeshNode::start(&cfg, relay_only, router).await;
+        let source = MeshNode::start(&cfg, relay_only, Router::new()).await;
+        let wrong = MeshNode::start(&wrong_cfg, relay_only, Router::new()).await;
+        let addr = target.relay_hint();
+
+        for _ in 0..4 {
+            assert!(bounded(source.transport.auth.authenticate(&addr)).await);
+            wait_in_flight_auth_empty(&target.transport.auth).await;
+        }
+        assert!(
+            target
+                .transport
+                .auth
+                .state
+                .lock()
+                .has_valid_grant(source.transport.endpoint_id())
+        );
+        assert!(
+            source
+                .transport
+                .auth
+                .state
+                .lock()
+                .has_valid_grant(target.transport.endpoint_id())
+        );
+        let response = bounded(source.transport.send_request(
+            MeshLane::Control,
+            &addr,
+            get_request("/ok"),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            target
+                .transport
+                .auth
+                .auth_warnings
+                .lock()
+                .last_warning
+                .is_none(),
+            "normal auth unexpectedly recorded an auth warning (relay_only={relay_only})"
+        );
+        assert!(
+            target
+                .transport
+                .auth
+                .proof_delivery_warnings
+                .lock()
+                .last_warning
+                .is_none(),
+            "normal auth unexpectedly recorded a proof delivery warning (relay_only={relay_only})"
+        );
+
+        // A subsequent wrong-secret peer must still receive the first unthrottled auth warning.
+        assert!(!bounded(wrong.transport.auth.authenticate(&addr)).await);
+        wait_in_flight_auth_empty(&target.transport.auth).await;
+        let target_auth = target.transport.auth.clone();
+        wrong.done().await;
+        source.done().await;
+        target.done().await;
+        {
+            let auth_warnings = target_auth.auth_warnings.lock();
+            assert!(auth_warnings.last_warning.is_some());
+            assert_eq!(auth_warnings.suppressed, 0);
+        }
+        assert!(
+            target_auth
+                .proof_delivery_warnings
+                .lock()
+                .last_warning
+                .is_none()
+        );
+    }
+    bridge.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn responder_proof_stop_sending_and_initiator_cancel_emit_exact_close_and_warnings() {
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), false).await;
+    let secret = "mesh-stop-cancel-fixture-0123456789abcdef";
+    let cfg = config(&bridge, secret);
+    let target = MeshNode::start(&cfg, true, Router::new()).await;
+    let address = target.relay_hint();
+
+    // 1. After proving tag_a, STOP_SENDING(0) on the responder proof stream closes with 403,
+    // preserves the committed grant, and records a proof-delivery warning without touching auth_warnings.
+    let client = raw_mesh_endpoint(&bridge).await;
+    let client_id = client.id();
+    let conn = bounded(client.connect(address.clone(), MESH_AUTH_ALPN))
+        .await
+        .unwrap();
+    let (mut send, mut recv) = bounded(conn.open_bi()).await.unwrap();
+    let nonce_a = [0x42; 32];
+    bounded(send.write_all(&nonce_a)).await.unwrap();
+    let mut nonce_b = [0; 32];
+    bounded(recv.read_exact(&mut nonce_b)).await.unwrap();
+    let tag_a = HmacSha256::new(secret.as_bytes()).tag(
+        b"c2-mesh-auth-v10-init",
+        client_id,
+        address.id,
+        &nonce_a,
+        &nonce_b,
+    );
+    bounded(send.write_all(&tag_a)).await.unwrap();
+    send.finish().unwrap();
+    recv.stop(AUTH_OK).unwrap();
+    assert_auth_close(bounded(conn.closed()).await, AUTH_DENIED_REASON);
+    wait_in_flight_auth_empty(&target.transport.auth).await;
+    let target_auth = target.transport.auth.clone();
+    client.close().await;
+    target.done().await;
+    assert!(target_auth.state.lock().has_valid_grant(client_id));
+    assert!(target_auth.auth_warnings.lock().last_warning.is_none());
+    assert!(
+        target_auth
+            .proof_delivery_warnings
+            .lock()
+            .last_warning
+            .is_some()
+    );
+
+    // 2. Canceling an in-flight initiator handshake closes the auth connection with 403
+    // and leaves no local grant or in-flight entry behind.
+    let spec = RelayBridgeSpec::parse(&bridge.bridge_url_template()).unwrap();
+    let pin = spec.cert_sha256().unwrap();
+    let relay = iroh::RelayConfig::new(spec.base_url().parse().unwrap(), None)
+        .with_auth_token(bridge.read_token_for_test());
+    let peer = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .alpns(vec![MESH_AUTH_ALPN.to_vec()])
+        .relay_mode(RelayMode::Custom(relay.into()))
+        .net_report_config(mesh_net_report_config())
+        .ca_tls_config(CaTlsConfig::custom_server_cert_verifier(Arc::new(
+            move |provider| {
+                relay_server_cert_verifier(&RelayTlsTrust::CertSha256(pin), provider)
+                    .map_err(std::io::Error::other)
+            },
+        )))
+        .bind()
+        .await
+        .unwrap();
+    bounded(peer.online()).await;
+    let peer_addr = EndpointAddr::new(peer.id())
+        .with_relay_url(peer.addr().relay_urls().next().unwrap().clone());
+
+    let source = MeshNode::start(&cfg, true, Router::new()).await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (_resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    *source.transport.auth.pause_after_nonce.lock() = Some((entered_tx, resume_rx));
+    let accept_task = tokio::spawn({
+        let peer = peer.clone();
+        async move {
+            let incoming = bounded(peer.accept()).await.unwrap();
+            let conn = bounded(async move { incoming.await }).await.unwrap();
+            let (mut send, mut recv) = bounded(conn.accept_bi()).await.unwrap();
+            let mut nonce_a = [0; 32];
+            bounded(recv.read_exact(&mut nonce_a)).await.unwrap();
+            bounded(send.write_all(&[0x7f; 32])).await.unwrap();
+            bounded(conn.closed()).await
+        }
+    });
+    let auth_task = tokio::spawn({
+        let transport = source.transport.clone();
+        let peer_addr = peer_addr.clone();
+        async move { transport.auth.authenticate(&peer_addr).await }
+    });
+    bounded(entered_rx).await.unwrap();
+    auth_task.abort();
+    let _ = auth_task.await;
+    assert_auth_close(bounded(accept_task).await.unwrap(), AUTH_DENIED_REASON);
+    assert!(
+        !source
+            .transport
+            .auth
+            .state
+            .lock()
+            .has_valid_grant(peer_addr.id)
+    );
+    assert!(source.transport.auth.state.lock().in_flight_auth.is_empty());
+
+    source.done().await;
+    peer.close().await;
     bridge.stop().await.unwrap();
 }
 
