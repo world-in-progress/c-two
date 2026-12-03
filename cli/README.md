@@ -2,7 +2,7 @@
 
 C3 **0.8.0** accompanies C-Two **0.12.x**, sharing its IPC 17, SHM 4, C/FFI ABI 9, relay mesh 7, Unix namespace format 3 and endpoint maintenance behavior. See the [0.12.0 release notes](../docs/releases/0.12.0.md).
 
-Current source builds use IPC 18, C/FFI ABI 10 and relay mesh 10. `c3 relay` forwards keyed unary submission, recovery and outcome queries over the fixed HTTP endpoints defined in [ADR 0007](../docs/decisions/0007-call-metadata-and-admission-hooks.md).
+Current source builds use IPC 18, C/FFI ABI 10 and relay mesh 11. `c3 relay` forwards keyed unary submission, recovery and outcome queries over the fixed HTTP endpoints defined in [ADR 0007](../docs/decisions/0007-call-metadata-and-admission-hooks.md).
 
 Python does not own CLI behavior; do not add command behavior under `sdk/python/src/c_two`. `cli/` contains the Rust crate for `c3`, the native C-Two command-line interface. It starts relay servers and inspects relay registry state for C-Two deployments.
 
@@ -103,7 +103,7 @@ Start a relay:
 c3 relay --bind 127.0.0.1:8080
 ```
 
-The loopback listener serves Host registration, administration, local Mesh 10 peers, discovery and RPC. Add `--edge-bind` for external clients or a reverse proxy. On the public edge, clients can resolve and probe a known contract and use RPC. The edge serves only `{"status":"ok"}` from `/health`. Use the loopback listener for `/_routes` and for the route names in `/health`.
+The loopback listener serves Host registration, administration, local Mesh 11 peers, discovery and RPC. Add `--edge-bind` for external clients or a reverse proxy. On the public edge, clients can resolve and probe a known contract and use RPC. The edge serves only `{"status":"ok"}` from `/health`. Use the loopback listener for `/_routes` and for the route names in `/health`.
 
 The `--edge-bind` listener supports transport TLS, contract checks, capacity limits and flow control. It has no built-in caller authentication. Put an authenticating reverse proxy in front of any internet-facing deployment, restrict direct access to the edge listener, and use a Host `admission_hook` when the resource needs its own access policy. When the proxy passes trusted identity metadata to the Host admission hook in `x-c2-meta-*` headers, it must strip or overwrite any caller-supplied `x-c2-meta-*` headers first. The loopback control listener (`--bind`) trusts the whole local network namespace. On a shared multi-user machine, isolate it in an OS network namespace or container, or use a dedicated host. [ADR 0007](../docs/decisions/0007-call-metadata-and-admission-hooks.md)
 
@@ -193,7 +193,7 @@ A relay uses `--bridge 'https://host:8443?pin=<64-lower-hex>&quic=off'` with the
 
 Relay startup stores `mesh-key.ed25519` in its private state directory and prints an `iroh://<endpoint-id>` seed for other relays. With a shared bridge, the endpoint ID is sufficient to reach a relay behind NAT. For a direct seed without a bridge, append a reachable `@<ip:port>` hint. The default relay ID derives from the persistent endpoint key, so keep the state directory across restarts.
 
-Mesh 10 bootstraps and exchanges routes over authenticated iroh connections across machines. Relays use their shared cluster secret to authenticate each other and keep peer control and RPC data on separate QUIC connections. iroh prefers a direct UDP path and forwards encrypted traffic through the bridge over HTTPS/WebSocket when direct connectivity fails. HTTP seeds and `/_peer/*` are available on the loopback control listener for local meshes. [ADR 0008](../docs/decisions/0008-relay-tls-http2-and-iroh-mesh.md)
+Mesh 11 bootstraps and exchanges routes over authenticated iroh connections across machines. Relays use their shared cluster secret to authenticate each other and keep peer control and RPC data on separate QUIC connections. iroh prefers a direct UDP path and forwards encrypted traffic through the bridge over HTTPS/WebSocket when direct connectivity fails. Iroh data streams use bounded zstd compression when codec memory is available; unary bodies below 4 KiB and loopback HTTP remain uncompressed. HTTP seeds and `/_peer/*` are available on the loopback control listener for local meshes. [ADR 0008](../docs/decisions/0008-relay-tls-http2-and-iroh-mesh.md)
 
 SDK clients need only the HTTP(S) URL of a relay anchor. If a route is reachable only over iroh, or the edge directs the client through the anchor, discovery sets `proxy_via_anchor: true`. The client uses its configured anchor URL, including any reverse proxy path prefix and TLS trust. The anchor forwards to the route owner, which connects to the Host over IPC. [Relay discovery and forwarding](../docs/reference/contracts-and-routing.md#relay-discovery-and-forwarding)
 

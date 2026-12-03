@@ -52,6 +52,7 @@ use c2_mem::{DomainBudget, MemoryReservation, PayloadBufferError};
 use c2_wire::rpc::CancelCause;
 use tokio_util::sync::CancellationToken;
 
+use super::compression::{self, ContentCoding};
 use super::stream_control::ResponseStreamControl;
 use super::transport::{ListenerSurface, TransportKind};
 
@@ -64,6 +65,34 @@ const EXPECTED_ABI_HASH_HEADER: &str = "x-c2-expected-abi-hash";
 const EXPECTED_SIGNATURE_HASH_HEADER: &str = "x-c2-expected-signature-hash";
 const UNKNOWN_LENGTH_BODY_LIMIT_BYTES: u64 = 64 * 1024;
 const REJECTED_BODY_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn unsupported_content_encoding() -> Response {
+    c2_error_response(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        c2_error::ErrorCode::ProtocolViolation,
+        "unsupported Content-Encoding",
+        [("dispatch_phase", "pre_dispatch")],
+    )
+}
+
+fn identity_content_encoding(headers: &HeaderMap) -> bool {
+    matches!(
+        compression::parse_content_encoding(headers),
+        Ok(ContentCoding::Identity)
+    )
+}
+
+fn call_content_encoding_allowed(
+    headers: &HeaderMap,
+    surface: ListenerSurface,
+    recover: bool,
+) -> bool {
+    match compression::parse_content_encoding(headers) {
+        Ok(ContentCoding::Identity) => true,
+        Ok(ContentCoding::Zstd) => surface == ListenerSurface::IrohMesh && !recover,
+        Err(_) => false,
+    }
+}
 
 struct ReadyRequestClient {
     lease: UpstreamLease,
@@ -902,6 +931,9 @@ async fn topic_handler(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if !identity_content_encoding(&headers) {
+        return unsupported_content_encoding();
+    }
     let expected = match expected_crm_from_headers(&route_name, &headers) {
         Ok(expected) => expected,
         Err(response) => return response.into_response(),
@@ -1036,6 +1068,7 @@ async fn topic_handler(
         tracked,
         stream_control,
         origin_only,
+        surface == ListenerSurface::IrohMesh && compression::accepts_zstd(&headers),
     ))
     .await
     {
@@ -1136,6 +1169,9 @@ async fn topic_confirm_handler(
     use crate::http_wire::{metadata_from_headers, single_header};
     use c2_error::{C2Error, ErrorCode};
 
+    if !identity_content_encoding(&headers) {
+        return unsupported_content_encoding();
+    }
     if !origin_only
         || (headers.contains_key(header::CONTENT_LENGTH)
             && single_header(&headers, "content-length") != Some("0"))
@@ -2230,7 +2266,11 @@ async fn cancel_stream_call(
     Path(token): Path<String>,
     Extension(surface): Extension<ListenerSurface>,
     query: Result<Query<CancelQuery>, axum::extract::rejection::QueryRejection>,
+    headers: HeaderMap,
 ) -> Response {
+    if !identity_content_encoding(&headers) {
+        return unsupported_content_encoding();
+    }
     let cause = match query {
         Ok(Query(CancelQuery {
             cause: None | Some(CancelQueryCause::Consumer),
@@ -2301,6 +2341,30 @@ pub(super) async fn read_unknown_length_body(
     copy_cap: u64,
     idle_timeout: Duration,
 ) -> ResponseResult<Option<PreparedUnknownInput>> {
+    read_unknown_length_body_inner(
+        route_name,
+        body,
+        max_payload_size,
+        budget,
+        cancelled,
+        copy_cap,
+        idle_timeout,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_unknown_length_body_inner(
+    route_name: &str,
+    body: Body,
+    max_payload_size: u64,
+    budget: &DomainBudget,
+    cancelled: &CancellationToken,
+    copy_cap: u64,
+    idle_timeout: Duration,
+    nonblocking: bool,
+) -> ResponseResult<Option<PreparedUnknownInput>> {
     let limit = UNKNOWN_LENGTH_BODY_LIMIT_BYTES.min(max_payload_size);
     let mut payload = SegmentedPayload::new();
     let mut buffers = None;
@@ -2347,12 +2411,17 @@ pub(super) async fn read_unknown_length_body(
                 input,
                 upload,
                 download,
-            } = tokio::select! {
-                biased;
-                _ = cancelled.cancelled() => return Ok(None),
-                reservation = reserve_send_buffers(budget, plan, None) => reservation,
-            }
-            .map_err(|error| forwarding_capacity_response(route_name, error.to_string()))?;
+            } = if nonblocking {
+                try_send_buffers(budget, plan)
+                    .map_err(|error| forwarding_capacity_response(route_name, error))?
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancelled.cancelled() => return Ok(None),
+                    reservation = reserve_send_buffers(budget, plan, None) => reservation,
+                }
+                .map_err(|error| forwarding_capacity_response(route_name, error.to_string()))?
+            };
             payload.push_reserved_chunk(&chunk, input);
             buffers = Some((upload, download));
         } else {
@@ -2394,12 +2463,17 @@ pub(super) async fn read_unknown_length_body(
                 input,
                 upload,
                 download,
-            } = tokio::select! {
-                biased;
-                _ = cancelled.cancelled() => return Ok(None),
-                reservation = reserve_send_buffers(budget, plan, None) => reservation,
-            }
-            .map_err(|error| forwarding_capacity_response(route_name, error.to_string()))?;
+            } = if nonblocking {
+                try_send_buffers(budget, plan)
+                    .map_err(|error| forwarding_capacity_response(route_name, error))?
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancelled.cancelled() => return Ok(None),
+                    reservation = reserve_send_buffers(budget, plan, None) => reservation,
+                }
+                .map_err(|error| forwarding_capacity_response(route_name, error.to_string()))?
+            };
             drop(input);
             (upload, download)
         }
@@ -2440,6 +2514,14 @@ pub(super) async fn read_unknown_length_body(
         upload,
         download,
     }))
+}
+
+fn try_send_buffers(budget: &DomainBudget, plan: SendBufferPlan) -> Result<SendBuffers, String> {
+    let reservation = budget
+        .try_reserve_memory(plan.max_total_bytes())
+        .or_else(|_| budget.try_reserve_memory(plan.min_total_bytes()))
+        .map_err(|error| error.to_string())?;
+    plan.split(reservation).map_err(|error| error.to_string())
 }
 
 fn known_length_body_stream(
@@ -2512,11 +2594,16 @@ async fn handle_probe_in_context(
         Ok(expected) => expected,
         Err(response) => return response.into_response(),
     };
-    let advertised_route =
-        match data_plane_route(&state, &expected_crm, surface, origin_only, RouteLookup::Probe) {
-            Ok(route) => route,
-            Err(response) => return response.into_response(),
-        };
+    let advertised_route = match data_plane_route(
+        &state,
+        &expected_crm,
+        surface,
+        origin_only,
+        RouteLookup::Probe,
+    ) {
+        Ok(route) => route,
+        Err(response) => return response.into_response(),
+    };
     #[cfg(test)]
     run_data_plane_after_precheck_hook(&state, &route_name);
     if advertised_route.locality == Locality::Peer {
@@ -2595,6 +2682,9 @@ async fn keyed_call_handler(
     headers: HeaderMap,
     body: Body,
 ) -> ResponseResult<Response> {
+    if !call_content_encoding_allowed(&headers, surface, false) {
+        return Ok(unsupported_content_encoding());
+    }
     let metadata = call_metadata(&headers)?;
     let call_id = call_id_from_headers(&headers)?.to_owned();
     Ok(admit_call(
@@ -2621,6 +2711,9 @@ async fn recover_call_handler(
     headers: HeaderMap,
     body: Body,
 ) -> ResponseResult<Response> {
+    if !call_content_encoding_allowed(&headers, surface, true) {
+        return Ok(unsupported_content_encoding());
+    }
     let metadata = call_metadata(&headers)?;
     let call_id = call_id_from_headers(&headers)?.to_owned();
     Ok(admit_call(
@@ -2646,6 +2739,9 @@ async fn query_call_handler(
     headers: HeaderMap,
     request: Request,
 ) -> ResponseResult<Response> {
+    if !identity_content_encoding(&headers) {
+        return Ok(unsupported_content_encoding());
+    }
     let metadata = call_metadata(&headers)?;
     let call_id = call_id_from_headers(&headers)?;
     let expected = expected_crm_from_headers(&query.route, &headers)?;
@@ -2719,6 +2815,9 @@ async fn call_handler(
     headers: HeaderMap,
     body: Body,
 ) -> ResponseResult<Response> {
+    if !call_content_encoding_allowed(&headers, surface, false) {
+        return Ok(unsupported_content_encoding());
+    }
     let metadata = call_metadata(&headers)?;
     let mode = if headers
         .get(header::ACCEPT)
@@ -2756,6 +2855,32 @@ async fn admit_call(
     mode: ForwardMode,
     metadata: CallMetadata,
 ) -> Response {
+    let compressed = match compression::parse_content_encoding(&headers) {
+        Ok(ContentCoding::Identity) => false,
+        Ok(ContentCoding::Zstd)
+            if surface == ListenerSurface::IrohMesh && !matches!(mode, ForwardMode::Recover(_)) =>
+        {
+            true
+        }
+        _ => return unsupported_content_encoding(),
+    };
+    let decoded_length = if compressed {
+        match compression::parse_decoded_length(&headers) {
+            Ok(length) => length,
+            Err(message) => {
+                return c2_error_response(
+                    StatusCode::BAD_REQUEST,
+                    c2_error::ErrorCode::ProtocolViolation,
+                    message,
+                    [("dispatch_phase", "pre_dispatch")],
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let compress_response =
+        surface == ListenerSurface::IrohMesh && compression::accepts_zstd(&headers);
     let expected_crm = match expected_crm_from_headers(&route_name, &headers) {
         Ok(expected) => expected,
         Err(response) => return response.into_response(),
@@ -2791,7 +2916,7 @@ async fn admit_call(
     } else {
         (declared_length, body)
     };
-    let content_length = match declared_length.0 {
+    let wire_length = match declared_length.0 {
         Ok(value) => value,
         Err(message) => {
             return (
@@ -2800,6 +2925,11 @@ async fn admit_call(
             )
                 .into_response();
         }
+    };
+    let content_length = if compressed {
+        decoded_length
+    } else {
+        wire_length
     };
     if let Some(content_length) = content_length
         && content_length > advertised_route.max_payload_size
@@ -2849,6 +2979,8 @@ async fn admit_call(
             cancelled,
             mode,
             metadata,
+            compressed,
+            compress_response,
         )
         .await
     };
@@ -2943,6 +3075,8 @@ async fn forward_call(
     cancelled: CancellationToken,
     mode: ForwardMode,
     metadata: CallMetadata,
+    compressed: bool,
+    compress_response: bool,
 ) -> Response {
     let server_stream = matches!(mode, ForwardMode::Stream);
     let keyed = matches!(mode, ForwardMode::Recover(_) | ForwardMode::Unary(Some(_)));
@@ -2982,14 +3116,56 @@ async fn forward_call(
                 Err(error) => return forwarding_capacity_response(&route_name, error.to_string()),
             };
             drop(input);
+            let body = if compressed {
+                let Some(guard) = compression::reserve_decoder(&budget) else {
+                    return forwarding_capacity_response(&route_name, "zstd decoder capacity");
+                };
+                let body = match compression::decode_body(body, guard, Some(input_len)) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        return forwarding_capacity_response(&route_name, error.to_string());
+                    }
+                };
+                if input_len == 0 {
+                    match tokio::time::timeout(idle_timeout, axum::body::to_bytes(body, 0)).await {
+                        Ok(Ok(_)) => Body::empty(),
+                        Ok(Err(error)) => {
+                            return c2_error_response(
+                                StatusCode::BAD_REQUEST,
+                                c2_error::ErrorCode::ProtocolViolation,
+                                error.to_string(),
+                                [("dispatch_phase", "pre_dispatch")],
+                            );
+                        }
+                        Err(_) => return request_body_timeout_response(&route_name),
+                    }
+                } else {
+                    body
+                }
+            } else {
+                body
+            };
             let chunks = known_length_body_stream(body, input_len, idle_timeout).boxed();
             (input_len, chunks, upload, download)
         }
         None => {
+            let body = if compressed {
+                let Some(guard) = compression::reserve_decoder(&budget) else {
+                    return forwarding_capacity_response(&route_name, "zstd decoder capacity");
+                };
+                match compression::decode_body(body, guard, None) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        return forwarding_capacity_response(&route_name, error.to_string());
+                    }
+                }
+            } else {
+                body
+            };
             let prepared = tokio::select! {
                 biased;
                 _ = shutdown.cancelled(), if server_stream => return relay_shutdown_refusal(&route_name),
-                prepared = read_unknown_length_body(&route_name, body, advertised_route.max_payload_size, &budget, &cancelled, copy_cap, idle_timeout) => prepared,
+                prepared = read_unknown_length_body_inner(&route_name, body, advertised_route.max_payload_size, &budget, &cancelled, copy_cap, idle_timeout, compressed) => prepared,
             };
             let prepared = match prepared {
                 Ok(Some(prepared)) => prepared,
@@ -3115,15 +3291,18 @@ async fn forward_call(
         // The unary permit and the upstream lease move into the response
         // body: they are held until the whole body has been transported or
         // the downstream drops it, never released when this handler returns.
-        Ok(ForwardedResponse::Unary(result)) => super::streaming::unary_response(
-            result,
-            StatusCode::OK,
-            download.into_reusable_window(),
-            permit,
-            lease,
-            state.forwarding.track_body(),
-            width,
-        ),
+        Ok(ForwardedResponse::Unary(result)) => {
+            let response = super::streaming::unary_response(
+                result,
+                StatusCode::OK,
+                download.into_reusable_window(),
+                permit,
+                lease,
+                state.forwarding.track_body(),
+                width,
+            );
+            encode_unary_response(response, &budget, compress_response, &route_name)
+        }
         Ok(ForwardedResponse::Stream(stream)) => match super::streaming::stream_response(
             state.clone(),
             stream,
@@ -3132,7 +3311,9 @@ async fn forward_call(
             download.into_reusable_window(),
             width,
         ) {
-            Ok(response) => response,
+            Ok(response) => {
+                encode_stream_response(response, &budget, compress_response, &route_name)
+            }
             Err(error) => phased_resource_unavailable_response(
                 &route_name,
                 format!("cannot create call cancellation token: {error}"),
@@ -3195,6 +3376,18 @@ async fn forward_call(
                 {
                     request_body_timeout_response(&route_name)
                 }
+                c2_ipc::IpcError::Io(ref source)
+                    if compressed
+                        && phase == c2_ipc::TransportPhase::PreDispatch
+                        && source.to_string().contains("request body stream error") =>
+                {
+                    c2_error_response(
+                        StatusCode::BAD_REQUEST,
+                        c2_error::ErrorCode::ProtocolViolation,
+                        source.to_string(),
+                        [("dispatch_phase", "pre_dispatch")],
+                    )
+                }
                 error if matches!(phase, c2_ipc::TransportPhase::PreDispatch) => {
                     drop(download);
                     if let Some(reason) = semantic_withdrawal_reason(&error) {
@@ -3244,6 +3437,85 @@ async fn forward_call(
             }
         }
     }
+}
+
+fn encode_unary_response(
+    response: Response,
+    budget: &DomainBudget,
+    enabled: bool,
+    route: &str,
+) -> Response {
+    if !enabled || response.status() != StatusCode::OK {
+        return response;
+    }
+    let Ok(Some(length)) = content_length_from_headers(response.headers()) else {
+        return response;
+    };
+    if length < compression::MIN_COMPRESS_BYTES {
+        return response;
+    }
+    let Some(guard) = compression::reserve_encoder(budget) else {
+        return response;
+    };
+    let (mut parts, body) = response.into_parts();
+    let body = match compression::encode_body(body, guard, compression::Flow::Unary) {
+        Ok(body) => body,
+        Err(error) => {
+            return phased_resource_unavailable_response(
+                route,
+                error.to_string(),
+                "dispatch_uncertain",
+            );
+        }
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_ENCODING,
+        header::HeaderValue::from_static(compression::ZSTD_ENCODING),
+    );
+    parts.headers.insert(
+        header::VARY,
+        header::HeaderValue::from_static("Accept-Encoding"),
+    );
+    parts.headers.insert(
+        compression::DECODED_LENGTH_HEADER,
+        header::HeaderValue::from_str(&length.to_string()).expect("length header"),
+    );
+    Response::from_parts(parts, body)
+}
+
+fn encode_stream_response(
+    response: Response,
+    budget: &DomainBudget,
+    enabled: bool,
+    route: &str,
+) -> Response {
+    if !enabled {
+        return response;
+    }
+    let Some(guard) = compression::reserve_encoder(budget) else {
+        return response;
+    };
+    let (mut parts, body) = response.into_parts();
+    let body = match compression::encode_stream_body(body, guard) {
+        Ok(body) => body,
+        Err(error) => {
+            return phased_resource_unavailable_response(
+                route,
+                error.to_string(),
+                "dispatch_uncertain",
+            );
+        }
+    };
+    parts.headers.insert(
+        header::CONTENT_ENCODING,
+        header::HeaderValue::from_static(compression::ZSTD_ENCODING),
+    );
+    parts.headers.insert(
+        header::VARY,
+        header::HeaderValue::from_static("Accept-Encoding"),
+    );
+    Response::from_parts(parts, body)
 }
 
 async fn finish_stream_upload(
@@ -4304,6 +4576,32 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn compressed_unknown_length_uses_decoded_route_limit_before_acquisition() {
+        let context = c2_config::LocalEndpointContext::default_for_platform().unwrap();
+        let state = namespace_test_state(context);
+        install_namespace_test_route(&state);
+        let body = zstd::stream::encode_all(vec![42; 1025].as_slice(), 1).unwrap();
+        let request = Request::post("/_c2/calls/call?route=grid&method=ping")
+            .header(header::CONTENT_ENCODING, "zstd")
+            .header("x-c2-expected-crm-ns", TEST_CRM_NS)
+            .header("x-c2-expected-crm-name", TEST_CRM_NAME)
+            .header("x-c2-expected-crm-ver", TEST_CRM_VER)
+            .header("x-c2-expected-abi-hash", TEST_ABI_HASH)
+            .header("x-c2-expected-signature-hash", TEST_SIGNATURE_HASH)
+            .body(Body::from(body))
+            .unwrap();
+        let response = build_mesh_router(state.clone(), MeshLane::Data)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let error: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(error["details"]["dispatch_phase"], "pre_dispatch");
+        assert_eq!(state.domain_snapshot().memory.used_bytes, 0);
+    }
+
     async fn namespace_resolve_response(
         state: Arc<RelayState>,
         namespace: Option<&str>,
@@ -4855,6 +5153,115 @@ mod tests {
 
     fn test_state() -> Arc<RelayState> {
         test_state_for_client()
+    }
+
+    #[tokio::test]
+    async fn data_and_empty_control_endpoints_reject_unsupported_content_coding() {
+        let state = test_state();
+        let surfaces = [
+            (build_local_router(state.clone()), true, true),
+            (build_edge_router(state.clone()), false, true),
+            (
+                build_mesh_router(state.clone(), MeshLane::Data),
+                false,
+                true,
+            ),
+            (build_mesh_router(state, MeshLane::Control), true, false),
+        ];
+        let cases = [
+            (
+                "POST",
+                "/_c2/calls/call?route=grid&method=ping",
+                false,
+                true,
+            ),
+            (
+                "POST",
+                "/_c2/calls/keyed?route=grid&method=ping",
+                false,
+                true,
+            ),
+            (
+                "POST",
+                "/_c2/calls/recover?route=grid&method=ping",
+                false,
+                true,
+            ),
+            (
+                "POST",
+                "/_c2/topics/subscribe?route=grid&topic=state",
+                false,
+                true,
+            ),
+            (
+                "POST",
+                "/_c2/topics/confirm?route=grid&topic=state",
+                true,
+                false,
+            ),
+            ("GET", "/_c2/calls/outcome?route=grid", true, false),
+            (
+                "DELETE",
+                "/_calls/01234567890123456789012345678901",
+                true,
+                false,
+            ),
+        ];
+        for (router, control, data) in surfaces {
+            for (method, path, needs_control, needs_data) in cases {
+                if needs_control && !control || needs_data && !data {
+                    continue;
+                }
+                for coding in ["gzip", "identity, zstd", "duplicate"] {
+                    let mut request = Request::builder().method(method).uri(path).header(
+                        header::CONTENT_ENCODING,
+                        if coding == "duplicate" {
+                            "identity"
+                        } else {
+                            coding
+                        },
+                    );
+                    if coding == "duplicate" {
+                        request = request.header(header::CONTENT_ENCODING, "identity");
+                    }
+                    let response = router
+                        .clone()
+                        .oneshot(request.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "{method} {path} {coding}"
+                    );
+                    let error: serde_json::Value = serde_json::from_slice(
+                        &to_bytes(response.into_body(), 4096).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(error["name"], "ProtocolViolation");
+                    assert_eq!(error["details"]["dispatch_phase"], "pre_dispatch");
+                }
+            }
+        }
+        for router in [
+            build_local_router(test_state()),
+            build_edge_router(test_state()),
+        ] {
+            for path in [
+                "/_c2/calls/call?route=grid&method=ping",
+                "/_c2/calls/keyed?route=grid&method=ping",
+                "/_c2/calls/recover?route=grid&method=ping",
+            ] {
+                let request = Request::post(path)
+                    .header(header::CONTENT_ENCODING, "zstd")
+                    .body(Body::empty())
+                    .unwrap();
+                assert_eq!(
+                    router.clone().oneshot(request).await.unwrap().status(),
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE
+                );
+            }
+        }
     }
 
     fn register_body(name: &str, server_id: &str, address: &str) -> Body {
@@ -7665,10 +8072,7 @@ mod tests {
             "remote-grid",
             &format!("http://{}", listener.local_addr().unwrap()),
         );
-        let source = Router::new().route(
-            "/_probe",
-            get(|| async { StatusCode::OK }),
-        );
+        let source = Router::new().route("/_probe", get(|| async { StatusCode::OK }));
         let source_task = tokio::spawn(async { axum::serve(listener, source).await.unwrap() });
         let probe_req = || {
             add_expected_echo_headers(
@@ -7684,10 +8088,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(local_probe.status(), StatusCode::NOT_FOUND);
-        let edge_probe = build_edge_router(state)
-            .oneshot(probe_req())
-            .await
-            .unwrap();
+        let edge_probe = build_edge_router(state).oneshot(probe_req()).await.unwrap();
         assert_eq!(edge_probe.status(), StatusCode::OK);
         source_task.abort();
     }

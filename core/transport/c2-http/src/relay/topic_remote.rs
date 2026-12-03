@@ -13,7 +13,7 @@ use bytes::{Buf, Bytes};
 use c2_config::CallMetadata;
 use c2_contract::ExpectedRouteContract;
 use c2_error::{C2Error, ErrorCode};
-use c2_mem::{WindowChunk, WindowSlice};
+use c2_mem::{DomainBudget, WindowChunk, WindowSlice};
 use c2_wire::rpc::CancelCause;
 use futures::StreamExt;
 use http::{Method, StatusCode, header};
@@ -29,6 +29,7 @@ use crate::topic_wire::{self, RecordKind};
 use crate::{TOPIC_CONFIRM_PATH, TOPIC_SUBSCRIBE_PATH, decode_control_error};
 
 use super::{
+    compression::{self, ContentCoding},
     iroh_transport::MeshLane,
     peer_client::{CONTROL_TIMEOUT, PeerHttpClient},
     peer_forward::{
@@ -168,6 +169,8 @@ pub(crate) struct HttpTopicUpstream {
     partial: Option<PartialRecord>,
     header: [u8; topic_wire::RECORD_HEADER_LEN],
     small: [u8; 16],
+    compressed: bool,
+    max_payload_size: u64,
 }
 
 impl Drop for HttpTopicUpstream {
@@ -186,6 +189,10 @@ enum PartialRecord {
 }
 
 impl HttpTopicUpstream {
+    pub(crate) fn is_compressed(&self) -> bool {
+        self.compressed
+    }
+
     pub(crate) fn cancel_handle(&self) -> Arc<HttpUpstreamCancel> {
         self.cancel.clone()
     }
@@ -204,6 +211,7 @@ impl HttpTopicUpstream {
     ) -> Result<bool, C2Error> {
         while *filled < dst.len() {
             if pending.is_empty() {
+                *pending = Bytes::new();
                 match response
                     .next()
                     .await
@@ -295,6 +303,21 @@ impl HttpTopicUpstream {
                 }
                 PartialRecord::Terminal { filled, bytes } => {
                     Self::read_body(&mut self.response, &mut self.pending, bytes, filled).await?;
+                    if self.compressed {
+                        if !self.pending.is_empty() {
+                            return Err(protocol("bytes after topic terminal"));
+                        }
+                        self.pending = Bytes::new();
+                        match self.response.next().await {
+                            None => {}
+                            Some(Ok(_)) => return Err(protocol("bytes after topic terminal")),
+                            Some(Err(error)) => {
+                                return Err(protocol(format!(
+                                    "invalid compressed topic end: {error}"
+                                )));
+                            }
+                        }
+                    }
                 }
             }
             match self.partial.take().expect("a completed record") {
@@ -333,6 +356,15 @@ impl HttpTopicUpstream {
                     let total = u64::from_le_bytes(self.small[8..].try_into().unwrap());
                     if seq == 0 {
                         return Err(protocol("upstream item without a sequence"));
+                    }
+                    if total > self.max_payload_size {
+                        // The upstream has violated its advertised route bound.
+                        // Drop its HTTP response immediately, so completion
+                        // cannot drain an unbounded compressed item.
+                        self.pending = Bytes::new();
+                        self.response = Body::empty().into_data_stream();
+                        self.cancel.cancel(CancelCause::Consumer);
+                        return Err(protocol("topic upstream item exceeds route payload limit"));
                     }
                     return Ok(HubUpstreamRecord::ItemBegin {
                         seq,
@@ -395,6 +427,7 @@ impl HttpTopicUpstream {
     /// When the caller broke out of `next_record`/`read_chunk` on consumer
     /// cancellation before decoding a wire terminal, returns `Ok(None)`.
     pub(crate) async fn completion(&mut self) -> Result<Option<C2Error>, C2Error> {
+        self.pending = Bytes::new();
         while let Some(chunk) = self
             .response
             .next()
@@ -432,8 +465,14 @@ pub(crate) async fn open_remote_upstream(
     expected: &ExpectedRouteContract,
     topic_name: &str,
     metadata: &CallMetadata,
+    budget: &DomainBudget,
+    max_payload_size: u64,
 ) -> Result<OpenedRemoteUpstream, C2Error> {
-    let request = contract_headers(
+    let mut decode_guard = client
+        .uses_iroh(address)
+        .then(|| compression::reserve_decoder(budget))
+        .flatten();
+    let mut request = contract_headers(
         origin_request(
             Method::POST,
             TOPIC_SUBSCRIBE_PATH,
@@ -445,9 +484,13 @@ pub(crate) async fn open_remote_upstream(
         .header(header::CONTENT_LENGTH, "0"),
         expected,
         metadata,
-    )
-    .body(Body::empty())
-    .map_err(|error| transport(format!("topic upstream request build failed: {error}")))?;
+    );
+    if decode_guard.is_some() {
+        request = request.header(header::ACCEPT_ENCODING, compression::ZSTD_ENCODING);
+    }
+    let request = request
+        .body(Body::empty())
+        .map_err(|error| transport(format!("topic upstream request build failed: {error}")))?;
     let response = client
         .send(MeshLane::Data, address, request)
         .await
@@ -470,9 +513,32 @@ pub(crate) async fn open_remote_upstream(
         .filter(|value| valid_fingerprint(value))
         .ok_or_else(|| protocol("topic upstream response has an invalid registration identity"))?
         .to_owned();
+    let coding = compression::parse_content_encoding(response.headers()).map_err(protocol)?;
+    let (compressed, body) = match coding {
+        ContentCoding::Identity => {
+            drop(decode_guard.take());
+            (false, response.into_body())
+        }
+        ContentCoding::Zstd => {
+            let guard = decode_guard
+                .take()
+                .ok_or_else(|| protocol("unsolicited compressed topic"))?;
+            if compression::parse_decoded_length(response.headers())
+                .map_err(protocol)?
+                .is_some()
+            {
+                return Err(protocol("unexpected decoded topic length"));
+            }
+            (
+                true,
+                compression::decode_body(response.into_body(), guard, None)
+                    .map_err(|error| protocol(error.to_string()))?,
+            )
+        }
+    };
     Ok(OpenedRemoteUpstream {
         source: HttpTopicUpstream {
-            response: response.into_body().into_data_stream(),
+            response: body.into_data_stream(),
             pending: Bytes::new(),
             record_remaining: 0,
             ready: None,
@@ -488,6 +554,8 @@ pub(crate) async fn open_remote_upstream(
             partial: None,
             header: [0; topic_wire::RECORD_HEADER_LEN],
             small: [0; 16],
+            compressed,
+            max_payload_size,
         },
         registration,
         token,
@@ -714,6 +782,10 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn test_budget() -> DomainBudget {
+        DomainBudget::from_limits(&c2_config::DomainLimits::default())
+    }
+
     fn peer_client() -> Arc<PeerHttpClient> {
         Arc::new(PeerHttpClient::new(&c2_config::RelayConfig::default(), None, None).unwrap())
     }
@@ -797,6 +869,8 @@ mod tests {
                 &expected_contract(),
                 "state",
                 &CallMetadata::default(),
+                &test_budget(),
+                c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
             )
             .await
             .err()
@@ -827,10 +901,18 @@ mod tests {
         let client = peer_client();
         let expected = expected_contract();
         let metadata = CallMetadata::default();
-        let open_error = open_remote_upstream(client.clone(), &base, &expected, "state", &metadata)
-            .await
-            .err()
-            .expect("bare 404 must fail");
+        let open_error = open_remote_upstream(
+            client.clone(),
+            &base,
+            &expected,
+            "state",
+            &metadata,
+            &test_budget(),
+            c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
+        )
+        .await
+        .err()
+        .expect("bare 404 must fail");
         let confirm = RemoteConfirm::new(
             client,
             &base,
@@ -1071,6 +1153,8 @@ mod tests {
             &expected_contract(),
             "state",
             &CallMetadata::default(),
+            &test_budget(),
+            c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
         )
         .await
         .unwrap();
@@ -1116,6 +1200,8 @@ mod tests {
             &expected_contract(),
             "state",
             &CallMetadata::default(),
+            &test_budget(),
+            c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
         )
         .await
         .unwrap();
@@ -1157,6 +1243,8 @@ mod tests {
             &expected_contract(),
             "state",
             &CallMetadata::default(),
+            &test_budget(),
+            c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
         )
         .await
         .unwrap();
