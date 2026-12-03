@@ -224,6 +224,96 @@ fn registry_displays_iroh_only_routes_and_prefers_http_for_dual_address_peers() 
 }
 
 #[test]
+fn peers_displays_live_connection_diagnostics_and_handles_missing_selected_path() {
+    let peers = serde_json::json!([
+        {
+            "relay_id": "nat-relay",
+            "address": {"iroh": {"endpoint_id": ENDPOINT_ID}},
+            "route_count": 1,
+            "status": "Alive",
+            "connections": [
+                {
+                    "lane": "control",
+                    "connection_id": 2,
+                    "side": "responder",
+                    "selected_path": null
+                },
+                {
+                    "lane": "data",
+                    "connection_id": 7,
+                    "side": "initiator",
+                    "selected_path": {
+                        "path_id": 0,
+                        "kind": "direct_ipv4",
+                        "rtt_ms": 110.25,
+                        "cwnd_bytes": 65536,
+                        "current_mtu": 1200,
+                        "sent_packets": 42,
+                        "lost_packets": 1,
+                        "sent_bytes": 48000
+                    }
+                }
+            ]
+        }
+    ]);
+    registry_command("peers", &peers.to_string())
+        .assert()
+        .success()
+        .stdout(format!(
+            concat!(
+                "nat-relay (iroh://{0}) - Alive\n",
+                "  control#2 (responder): no selected path\n",
+                "  data#7 (initiator): direct_ipv4 path=0 rtt=110.25ms cwnd=65536B mtu=1200 sent=48000B (42 pkts, lost=1)\n"
+            ),
+            ENDPOINT_ID
+        ));
+}
+
+#[test]
+fn peers_rejects_malformed_connection_diagnostics() {
+    for connections in [
+        serde_json::json!([{"lane": "auth", "connection_id": 1, "side": "initiator", "selected_path": null}]),
+        serde_json::json!([{"lane": "data", "connection_id": 1, "side": "initiator", "selected_path": null, "extra": 1}]),
+        serde_json::json!([{
+            "lane": "data", "connection_id": 1, "side": "initiator",
+            "selected_path": {
+                "path_id": 0, "kind": "tcp", "rtt_ms": 1.0,
+                "cwnd_bytes": 12000, "current_mtu": 1200,
+                "sent_packets": 1, "lost_packets": 0, "sent_bytes": 100
+            }
+        }]),
+        serde_json::json!([{
+            "lane": "data", "connection_id": 1, "side": "initiator",
+            "selected_path": {
+                "path_id": 0, "kind": "direct_ipv4", "rtt_ms": -1.0,
+                "cwnd_bytes": 12000, "current_mtu": 1200,
+                "sent_packets": 1, "lost_packets": 0, "sent_bytes": 100
+            }
+        }]),
+        serde_json::json!([{
+            "lane": "data", "connection_id": 1, "side": "initiator",
+            "selected_path": {
+                "path_id": 0, "kind": "direct_ipv4", "rtt_ms": 1.0,
+                "cwnd_bytes": 12000, "current_mtu": 1200,
+                "sent_packets": 1, "lost_packets": 0, "sent_bytes": 100, "extra": true
+            }
+        }]),
+    ] {
+        let peers = serde_json::json!([{
+            "relay_id": "nat-relay",
+            "address": {"iroh": {"endpoint_id": ENDPOINT_ID}},
+            "route_count": 0,
+            "status": "Alive",
+            "connections": connections
+        }]);
+        registry_command("peers", &peers.to_string())
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("invalid JSON"));
+    }
+}
+
+#[test]
 fn registry_rejects_retired_url_fields() {
     for (command, body) in [
         (

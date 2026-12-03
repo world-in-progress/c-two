@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     future::Future,
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, OnceLock, Weak},
     task::{Context, Poll},
@@ -17,10 +18,10 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, NetReportConfig, RelayMode, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, NetReportConfig, RelayMode, SecretKey, TransportAddr,
     endpoint::{
         AfterHandshakeOutcome, BeforeConnectOutcome, Connection, ConnectionError, EndpointHooks,
-        QuicTransportConfig, StoppedError, VarInt, WeakConnectionHandle, presets,
+        QuicTransportConfig, Side, StoppedError, VarInt, WeakConnectionHandle, presets,
     },
 };
 use iroh_relay::{RelayQuicConfig, tls::CaTlsConfig};
@@ -29,7 +30,14 @@ use sha2::{Digest, Sha256};
 use tokio::{sync::OnceCell, task::JoinSet, time::timeout};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-use super::{peer_client::PeerRequestError, transport::IrohQuicBiStream};
+use super::{
+    peer_client::PeerRequestError,
+    transport::IrohQuicBiStream,
+    types::{
+        PeerConnectionDiagnostics, PeerConnectionLane, PeerConnectionSide, PeerPathDiagnostics,
+        PeerPathKind,
+    },
+};
 use crate::{
     private_state::{constant_time_eq, persistent_hex32, state_dir},
     tls::relay_server_cert_verifier,
@@ -231,6 +239,77 @@ impl IrohMeshTransport {
 
     pub(super) fn is_peer_connection_active(&self, peer: AuthenticatedIrohPeer) -> bool {
         self.auth.is_peer_connection_active(peer)
+    }
+
+    /// Sample read-only diagnostics from live admitted inbound and outbound
+    /// connections for one peer without dialing or holding internal locks while
+    /// reading QUIC path statistics.
+    pub(super) fn peer_connection_diagnostics(
+        &self,
+        endpoint_id: EndpointId,
+    ) -> Vec<PeerConnectionDiagnostics> {
+        let handles: Vec<WeakConnectionHandle> = {
+            let state = self.auth.state.lock();
+            state
+                .connections
+                .get(&endpoint_id)
+                .map(|conns| conns.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        let mut diagnostics = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let Some(conn) = handle.upgrade() else {
+                continue;
+            };
+            if conn.close_reason().is_some() {
+                continue;
+            }
+            let lane = match conn.alpn() {
+                MESH_CTRL_ALPN => PeerConnectionLane::Control,
+                MESH_DATA_ALPN => PeerConnectionLane::Data,
+                _ => continue,
+            };
+            let side = match conn.side() {
+                Side::Client => PeerConnectionSide::Initiator,
+                Side::Server => PeerConnectionSide::Responder,
+            };
+            let selected_path = conn
+                .paths()
+                .into_iter()
+                .find(|path| path.is_selected())
+                .map(|path| {
+                    let stats = path.stats();
+                    let kind = match path.remote_addr() {
+                        TransportAddr::Ip(SocketAddr::V4(_)) => PeerPathKind::DirectIpv4,
+                        TransportAddr::Ip(SocketAddr::V6(_)) => PeerPathKind::DirectIpv6,
+                        TransportAddr::Relay(_) => PeerPathKind::Bridge,
+                        _ => PeerPathKind::Other,
+                    };
+                    let path_id = path
+                        .id()
+                        .to_string()
+                        .parse::<u32>()
+                        .expect("noq PathId formats as u32");
+                    PeerPathDiagnostics {
+                        path_id,
+                        kind,
+                        rtt_ms: (stats.rtt.as_micros() as f64) / 1000.0,
+                        cwnd_bytes: stats.cwnd,
+                        current_mtu: stats.current_mtu,
+                        sent_packets: stats.sent_packets,
+                        lost_packets: stats.lost_packets,
+                        sent_bytes: stats.sent_bytes,
+                    }
+                });
+            diagnostics.push(PeerConnectionDiagnostics {
+                lane,
+                connection_id: conn.stable_id(),
+                side,
+                selected_path,
+            });
+        }
+        diagnostics.sort_by_key(|entry| (entry.lane, entry.connection_id));
+        diagnostics
     }
 
     async fn connection(

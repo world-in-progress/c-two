@@ -1591,3 +1591,165 @@ fn relay_server_owns_mesh_lifetime_and_reuses_endpoint_identity() {
     assert_eq!(relay.state_for_test().relay_id(), "custom-relay");
     relay.stop().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_peer_snapshot() {
+    use crate::relay::types::{
+        LocalPeerView, PeerConnectionLane, PeerConnectionSide, PeerPathKind, PeerSnapshot,
+    };
+
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), true).await;
+    let cfg = config(&bridge, "diagnostics-fixture-0123456789abcdef");
+
+    // 1. Relay-only path verifies bridge classification, both inbound and outbound
+    //    connections, closed-connection filtering, and PeerSnapshot isolation.
+    let mut relay = start_test_relay(&cfg, parent.path().join("relay-bridge"));
+    let mesh = relay.iroh_transport().unwrap();
+    bounded(mesh.endpoint.online()).await;
+    let relay_addr = mesh.endpoint_addr();
+    let peer = MeshNode::start(&cfg, true, Router::new()).await;
+    let peer_addr = peer.relay_hint();
+
+    let join = PeerEnvelope::new(
+        "relay-peer",
+        PeerMessage::RelayJoin {
+            relay_id: "relay-peer".into(),
+            address: PeerAddress::iroh(peer_addr.clone(), None),
+        },
+    );
+    assert_eq!(
+        mesh_peer_request(&peer, &relay_addr, "/_peer/join", &join)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let _inbound_data = bounded(peer.transport.connection(MeshLane::Data, &relay_addr))
+        .await
+        .unwrap();
+    let outbound_data = bounded(mesh.connection(MeshLane::Data, &peer_addr))
+        .await
+        .unwrap();
+    wait_for_connections(mesh, peer_addr.id, 3).await;
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let raw: serde_json::Value = bounded(async {
+        http.get(format!("http://{}/_peers", relay.local_addr()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    })
+    .await;
+    let views: Vec<LocalPeerView> = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(views.len(), 1);
+    let view = &views[0];
+    assert_eq!(view.relay_id, "relay-peer");
+    assert_eq!(view.connections.len(), 3);
+    assert!(
+        view.connections
+            .windows(2)
+            .all(|pair| (pair[0].lane, pair[0].connection_id)
+                <= (pair[1].lane, pair[1].connection_id))
+    );
+    assert!(view.connections.iter().any(|conn| {
+        conn.lane == PeerConnectionLane::Control && conn.side == PeerConnectionSide::Responder
+    }));
+    assert!(view.connections.iter().any(|conn| {
+        conn.lane == PeerConnectionLane::Data && conn.side == PeerConnectionSide::Responder
+    }));
+    assert!(view.connections.iter().any(|conn| {
+        conn.lane == PeerConnectionLane::Data
+            && conn.side == PeerConnectionSide::Initiator
+            && conn.connection_id == outbound_data.stable_id()
+    }));
+    for conn in &view.connections {
+        let path = conn
+            .selected_path
+            .as_ref()
+            .expect("active bridge connection should have a selected path");
+        assert_eq!(path.kind, PeerPathKind::Bridge);
+        assert!(path.rtt_ms.is_finite() && path.rtt_ms >= 0.0);
+        assert!(path.cwnd_bytes > 0);
+        assert!(path.current_mtu >= 1200);
+        assert!(path.sent_packets > 0);
+        assert!(path.sent_bytes > 0);
+    }
+
+    // Mesh sync PeerSnapshot must stay clean and reject local diagnostic fields.
+    assert!(serde_json::from_value::<Vec<PeerSnapshot>>(raw).is_err());
+
+    // Closing one connection removes it immediately from `/_peers`.
+    let closed_id = outbound_data.stable_id();
+    outbound_data.close(VarInt::from_u32(0), b"done");
+    let views_after_close: Vec<LocalPeerView> = bounded(async {
+        http.get(format!("http://{}/_peers", relay.local_addr()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(views_after_close[0].connections.len(), 2);
+    assert!(
+        views_after_close[0]
+            .connections
+            .iter()
+            .all(|conn| conn.connection_id != closed_id)
+    );
+
+    peer.done().await;
+    tokio::task::block_in_place(|| relay.stop().unwrap());
+
+    // 2. Direct IP path verifies direct_ipv4 / direct_ipv6 classification on data lane.
+    let receiver = MeshNode::start(
+        &cfg,
+        false,
+        Router::new().route("/ping", get(|| async { "pong" })),
+    )
+    .await;
+    let sender = MeshNode::start(&cfg, false, Router::new()).await;
+    let target = receiver.relay_hint();
+    let response = bounded(sender.transport.send_request(
+        MeshLane::Data,
+        &target,
+        get_request("/ping"),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let data_conn = bounded(sender.transport.connection(MeshLane::Data, &target))
+        .await
+        .unwrap();
+    bounded(
+        data_conn
+            .paths_stream()
+            .wait_any(|path| path.is_selected() && path.is_ip()),
+    )
+    .await
+    .expect("direct IP path");
+
+    let direct_diags = sender.transport.peer_connection_diagnostics(target.id);
+    let data_diag = direct_diags
+        .iter()
+        .find(|conn| conn.lane == PeerConnectionLane::Data)
+        .expect("sender data connection diagnostics");
+    assert_eq!(data_diag.side, PeerConnectionSide::Initiator);
+    let path = data_diag
+        .selected_path
+        .as_ref()
+        .expect("selected direct path");
+    assert!(matches!(
+        path.kind,
+        PeerPathKind::DirectIpv4 | PeerPathKind::DirectIpv6
+    ));
+    assert!(path.sent_bytes > 0);
+
+    sender.done().await;
+    receiver.done().await;
+    bridge.stop().await.unwrap();
+}

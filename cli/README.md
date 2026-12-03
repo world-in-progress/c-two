@@ -233,7 +233,7 @@ List known mesh peers:
 c3 registry peers --relay http://127.0.0.1:8080
 ```
 
-Both listings display the relay’s HTTP URL when available, or `iroh://<endpoint-id>` for an iroh-only address. The iroh address is for relay peering. Use the anchor’s HTTP(S) URL for SDK clients.
+Both listings display the relay’s HTTP URL when available, or `iroh://<endpoint-id>` for an iroh-only address. The iroh address is for relay peering. Use the anchor’s HTTP(S) URL for SDK clients. When an iroh peer has live admitted connections, `c3 registry peers` also prints each connection's lane, ID, side, selected path kind (`direct_ipv4`, `direct_ipv6`, `bridge` or `other`), and path QUIC statistics (`rtt`, `cwnd`, `mtu`, sent bytes/packets, and lost packets).
 
 Force an unreachable relay to leave the mesh:
 

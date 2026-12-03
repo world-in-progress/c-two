@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use c2_config::{ConfigResolver, ConfigSources, EnvCatalog, ResolvedRelayClientConfig};
-use c2_http::relay::PeerAddress;
+use c2_http::relay::{PeerAddress, PeerConnectionDiagnostics};
 use clap::{Args, Subcommand};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
@@ -47,6 +47,8 @@ struct PeerRecord {
     address: PeerAddress,
     route_count: u32,
     status: PeerStatus,
+    #[serde(default)]
+    connections: Vec<PeerConnectionDiagnostics>,
 }
 
 fn deserialize_peer_address<'de, D: Deserializer<'de>>(
@@ -226,6 +228,30 @@ fn peers(relay: &str) -> Result<()> {
             peer.address.display_target(),
             peer.status.as_str()
         );
+        for conn in peer.connections {
+            match conn.selected_path {
+                Some(path) => println!(
+                    "  {}#{} ({}): {} path={} rtt={:.2}ms cwnd={}B mtu={} sent={}B ({} pkts, lost={})",
+                    conn.lane.as_str(),
+                    conn.connection_id,
+                    conn.side.as_str(),
+                    path.kind.as_str(),
+                    path.path_id,
+                    path.rtt_ms,
+                    path.cwnd_bytes,
+                    path.current_mtu,
+                    path.sent_bytes,
+                    path.sent_packets,
+                    path.lost_packets,
+                ),
+                None => println!(
+                    "  {}#{} ({}): no selected path",
+                    conn.lane.as_str(),
+                    conn.connection_id,
+                    conn.side.as_str(),
+                ),
+            }
+        }
     }
     Ok(())
 }
