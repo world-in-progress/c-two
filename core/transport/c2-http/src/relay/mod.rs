@@ -93,4 +93,7 @@ pub(crate) mod url;
 
 pub use c2_config::RelayConfig;
 pub use server::{RelayControlError, RelayServer, RelayServerOptions, RelayShutdownReceipt};
-pub use types::{IrohPeerAddr, PeerAddress};
+pub use types::{
+    IrohPeerAddr, LocalPeerView, PeerAddress, PeerConnectionDiagnostics, PeerConnectionLane,
+    PeerConnectionSide, PeerPathDiagnostics, PeerPathKind,
+};

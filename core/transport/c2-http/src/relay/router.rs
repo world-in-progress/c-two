@@ -2191,9 +2191,9 @@ fn resolve_route(
     with_local_namespace_response(&state, Json([route]).into_response())
 }
 
-/// `GET /_peers` — list known peer relays.
+/// `GET /_peers` — list known peer relays with local transport diagnostics.
 async fn handle_peers(State(state): State<Arc<RelayState>>) -> impl IntoResponse {
-    Json(state.list_peers()).into_response()
+    Json(state.list_peer_views()).into_response()
 }
 
 pub(super) struct PreparedUnknownInput {
