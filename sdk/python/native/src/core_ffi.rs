@@ -24,6 +24,7 @@ use crate::admission_ffi::{dispatch_in_call_context, metadata_dict};
 use crate::config_ffi::PyConnectAttempt;
 use crate::core_error_ffi::{core_error_to_py, ensure_owner_process, lifecycle_error_to_py};
 use crate::local_copy_ffi::PyLocalCopyTracker;
+use crate::python_owner::PythonOwned;
 
 #[pyclass(name = "CoreClient", frozen, skip_from_py_object)]
 pub(crate) struct PyCoreClient {
@@ -214,19 +215,17 @@ impl PyNativePreparedCall {
         })?;
         if let Ok(bytes) = data.cast_exact::<PyBytes>() {
             let owner = PyBackedBytes::from(bytes.clone());
-            return py
-                .detach(move || {
-                    let nbytes = owner.len();
-                    if let Some(mut slab) = prepared.try_alloc_request_slab(nbytes)? {
-                        slab.as_mut_slice().copy_from_slice(&owner);
-                        prepared.encode_slab(slab).and_then(finish)
-                    } else {
-                        prepared
-                            .encode(nbytes, move || Ok(owner.to_vec()))
-                            .and_then(finish)
-                    }
-                })
-                .map_err(core_error_to_py);
+            let result = py.detach(|| {
+                let nbytes = owner.len();
+                if let Some(mut slab) = prepared.try_alloc_request_slab(nbytes)? {
+                    slab.as_mut_slice().copy_from_slice(&owner);
+                    prepared.encode_slab(slab).and_then(finish)
+                } else {
+                    prepared.encode_slice(&owner).and_then(finish)
+                }
+            });
+            drop(owner);
+            return result.map_err(core_error_to_py);
         }
 
         let plan_len = deferred_plan_len(data)?;
@@ -906,14 +905,14 @@ impl PyCoreRequestBuffer {
 
 pub(crate) struct PyCoreService {
     route_name: String,
-    dispatcher: Py<PyAny>,
+    dispatcher: PythonOwned<Py<PyAny>>,
 }
 
 impl PyCoreService {
     pub(crate) fn new(route_name: String, dispatcher: Py<PyAny>) -> Self {
         Self {
             route_name,
-            dispatcher,
+            dispatcher: PythonOwned::new(dispatcher),
         }
     }
 }
@@ -932,7 +931,7 @@ impl PyCoreService {
                 let scoped = ResponseSinkScope(sink.get());
                 let args =
                     (self.route_name.as_str(), method_index, request, &sink).into_pyobject(py)?;
-                let result = dispatch_in_call_context(py, &self.dispatcher, args)?;
+                let result = dispatch_in_call_context(py, self.dispatcher.get(), args)?;
                 if scoped.0.state.lock().response.is_none() {
                     let value = &result;
                     let written = scoped.0.write(py, value);
@@ -989,10 +988,10 @@ impl EncodedStreamService for PyCoreService {
                 .map_err(|error| python_error_to_c2(py, error))?;
             let iterator = (|| {
                 let args = (self.route_name.as_str(), method_index, request).into_pyobject(py)?;
-                dispatch_in_call_context(py, &self.dispatcher, args).map(Bound::unbind)
+                dispatch_in_call_context(py, self.dispatcher.get(), args).map(Bound::unbind)
             })()
             .map_err(|error| python_error_to_c2(py, error))?;
-            Ok(Box::new(crate::stream_ffi::PyEncodedStream { iterator })
+            Ok(Box::new(crate::stream_ffi::PyEncodedStream::new(iterator))
                 as Box<dyn c2_core::EncodedStream>)
         })
     }
@@ -1588,12 +1587,17 @@ mod payload_tests {
             let worker_response = response.clone_ref(py);
             let worker = std::thread::spawn(move || {
                 Python::attach(|py| {
-                    let owner = worker_response.borrow(py);
-                    if invalidate {
-                        owner.invalidate_then_release(py, worker_invalidator, py.None(), 0)
-                    } else {
-                        owner.release()
-                    }
+                    let result = {
+                        let owner = worker_response.borrow(py);
+                        if invalidate {
+                            owner.invalidate_then_release(py, worker_invalidator, py.None(), 0)
+                        } else {
+                            drop(worker_invalidator);
+                            owner.release()
+                        }
+                    };
+                    drop(worker_response);
+                    result
                 })
             });
             py.detach(move || reached.recv_timeout(Duration::from_secs(10)))
@@ -1909,7 +1913,11 @@ class Plan:
             let (reached, resume) = pause_once(&request.borrow(py).before_release);
             let worker_request = request.clone_ref(py);
             let worker = std::thread::spawn(move || {
-                Python::attach(|py| worker_request.borrow(py).release())
+                Python::attach(|py| {
+                    let result = worker_request.borrow(py).release();
+                    drop(worker_request);
+                    result
+                })
             });
             py.detach(move || reached.recv_timeout(Duration::from_secs(10)))
                 .unwrap();
@@ -1959,12 +1967,14 @@ class Plan:
             let worker_tracker = tracker.clone();
             let worker = std::thread::spawn(move || {
                 Python::attach(|py| {
-                    worker_request.borrow(py).track_retained(
+                    let result = worker_request.borrow(py).track_retained(
                         &worker_tracker,
                         "request",
                         "late",
                         "resource_input",
-                    )
+                    );
+                    drop(worker_request);
+                    result
                 })
             });
             py.detach(move || reached.recv_timeout(Duration::from_secs(10)))
@@ -2085,9 +2095,9 @@ def dispatch(route, method, request, response_sink):
         Python::initialize();
         Python::attach(|py| {
             let source = PyBytes::new(py, b"factory-owned input");
-            let owner = pyo3::pybacked::PyBackedBytes::from(source.clone());
-            assert_eq!(owner.as_ptr(), source.as_bytes().as_ptr());
-            let factory = move || owner.to_vec();
+            let owner = PythonOwned::new(pyo3::pybacked::PyBackedBytes::from(source.clone()));
+            assert_eq!(owner.get().as_ptr(), source.as_bytes().as_ptr());
+            let factory = move || owner.get().to_vec();
             drop(source);
 
             let bytes = py.detach(move || std::thread::spawn(factory).join().unwrap());

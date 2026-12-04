@@ -8,41 +8,21 @@ use c2_core::{
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyTuple};
 
-/// Release Python-owned Host values on the thread that retires them, including
-/// when Core releases the last Arc on a thread outside the interpreter.
-struct PythonOwner(Option<Py<PyAny>>);
-
-impl PythonOwner {
-    fn new(value: Py<PyAny>) -> Self {
-        Self(Some(value))
-    }
-
-    fn value(&self) -> &Py<PyAny> {
-        self.0.as_ref().expect("live Python owner")
-    }
-}
-
-impl Drop for PythonOwner {
-    fn drop(&mut self) {
-        if let Some(value) = self.0.take() {
-            Python::try_attach(|py| value.drop_ref(py));
-        }
-    }
-}
+use crate::python_owner::PythonOwned;
 
 pub(crate) struct PyAdmissionHook {
-    callable: PythonOwner,
+    callable: PythonOwned<Py<PyAny>>,
 }
 
 impl PyAdmissionHook {
     pub(crate) fn new(callable: Py<PyAny>) -> Self {
         Self {
-            callable: PythonOwner::new(callable),
+            callable: PythonOwned::new(callable),
         }
     }
 
     pub(crate) fn is_same_callable(&self, other: &Self) -> bool {
-        self.callable.value().as_ptr() == other.callable.value().as_ptr()
+        self.callable.get().as_ptr() == other.callable.get().as_ptr()
     }
 
     fn invoke(
@@ -71,7 +51,7 @@ impl PyAdmissionHook {
             context.call_id(),
             metadata_dict(py, context.metadata())?,
         ))?;
-        let decision = self.callable.value().bind(py).call1((context,))?;
+        let decision = self.callable.get().bind(py).call1((context,))?;
         if decision.is_none() {
             return Ok(AdmissionDecision::allow());
         }
@@ -92,7 +72,7 @@ impl PyAdmissionHook {
             return Ok(if extension.is_none() {
                 AdmissionDecision::allow()
             } else {
-                AdmissionDecision::allow_with_extension(Arc::new(PythonOwner::new(
+                AdmissionDecision::allow_with_extension(Arc::new(PythonOwned::new(
                     extension.unbind(),
                 )))
             });
@@ -149,8 +129,8 @@ pub(crate) fn project_call_context<'py>(
     py: Python<'py>,
     context: &CallContext,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let extension = context.extension::<PythonOwner>();
-    let extension = extension.as_ref().map(|value| value.value().bind(py));
+    let extension = context.extension::<PythonOwned<Py<PyAny>>>();
+    let extension = extension.as_ref().map(|value| value.get().bind(py));
     py.import("c_two._call_context")?
         .getattr("CallContext")?
         .call1((

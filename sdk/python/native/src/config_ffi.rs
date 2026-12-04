@@ -149,8 +149,12 @@ mod connect_attempt_tests {
                     .unwrap();
                 ready_tx.send(()).unwrap();
                 let _ = release_rx.recv();
-                Python::attach(|py| owner_lock.bind(py).call_method0("release").map(|_| ()))
-                    .unwrap();
+                Python::attach(|py| {
+                    let result = owner_lock.bind(py).call_method0("release").map(|_| ());
+                    drop(owner_lock);
+                    result
+                })
+                .unwrap();
             });
             ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             let waiter_lock = Python::attach(|py| lock.clone_ref(py));
@@ -165,6 +169,7 @@ mod connect_attempt_tests {
                         .unwrap()
                         .extract::<bool>()
                         .unwrap();
+                    drop(waiter_lock);
                     (result, still_locked)
                 });
                 done_tx.send(observation).unwrap();
@@ -176,8 +181,8 @@ mod connect_attempt_tests {
             let (result, still_locked) =
                 observed.expect("connect must expire before owner release");
             assert!(still_locked);
-            let error = result.unwrap_err();
             Python::attach(|py| {
+                let error = result.unwrap_err();
                 let value = error.value(py);
                 assert_eq!(
                     value.getattr("code").unwrap().extract::<u16>().unwrap(),
@@ -205,6 +210,7 @@ mod connect_attempt_tests {
             Python::attach(|py| {
                 recovered.acquire_lock(py, lock.bind(py), stage).unwrap();
                 lock.bind(py).call_method0("release").unwrap();
+                drop(lock);
             });
         }
     }
