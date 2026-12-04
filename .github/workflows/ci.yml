@@ -139,7 +139,7 @@ jobs:
           assert 'host: aarch64-pc-windows-msvc' in subprocess.check_output(['rustc', '-vV'], text=True)
           assert subprocess.check_output(['node', '-p', 'process.arch'], text=True).strip() == 'arm64'
       - name: Set up Go for relay benchmark tool
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.2'
           cache: false
