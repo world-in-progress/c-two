@@ -136,6 +136,10 @@ impl PeerHttpClient {
         self.iroh.as_ref()
     }
 
+    pub(super) fn uses_iroh(&self, address: &PeerAddress) -> bool {
+        self.iroh.is_some() && address.iroh.is_some()
+    }
+
     pub(super) fn is_peer_connection_active(&self, peer: AuthenticatedIrohPeer) -> bool {
         self.iroh
             .as_ref()

@@ -252,7 +252,7 @@ async fn force_leave_admin_status_body_and_no_broadcast_on_rejection() {
 #[test]
 fn force_leave_wire_validation_distinguishes_deployer_from_graceful_leave() {
     let message: PeerEnvelope = serde_json::from_str(&force_message("relay-a", "relay-c")).unwrap();
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
     assert!(validate_route_state_envelope(message.clone(), Some("relay-a")).is_ok());
     let wire = serde_json::to_string(&message).unwrap();
     assert_eq!(
@@ -267,7 +267,7 @@ fn force_leave_wire_validation_distinguishes_deployer_from_graceful_leave() {
         let envelope = serde_json::from_str(&force_message(sender, target)).unwrap();
         assert!(validate_route_state_envelope(envelope, None).is_err());
     }
-    for version in [9, 11] {
+    for version in [10, 12] {
         let mut envelope = message.clone();
         envelope.protocol_version = version;
         assert!(validate_route_state_envelope(envelope, None).is_err());

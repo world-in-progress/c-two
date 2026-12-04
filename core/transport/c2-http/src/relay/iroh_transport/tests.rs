@@ -544,7 +544,7 @@ async fn revoked_handshake_cannot_restore_grant() {
 }
 
 #[tokio::test]
-async fn mesh_ten_requires_initiator_proof_before_responder_proof() {
+async fn mesh_eleven_requires_initiator_proof_before_responder_proof() {
     let parent = tempfile::tempdir().unwrap();
     let bridge = bridge(parent.path(), false).await;
     let cfg = config(&bridge, "mesh-proof-fixture-0123456789abcdef");
@@ -552,7 +552,7 @@ async fn mesh_ten_requires_initiator_proof_before_responder_proof() {
     let address = node.relay_hint();
     let client = raw_mesh_endpoint(&bridge).await;
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
     let mut retired = PeerEnvelope::new(
         "relay-a",
         PeerMessage::Heartbeat {
@@ -560,13 +560,19 @@ async fn mesh_ten_requires_initiator_proof_before_responder_proof() {
             route_count: 0,
         },
     );
-    retired.protocol_version = 9;
+    retired.protocol_version = 10;
     assert!(crate::relay::peer::validate_route_state_envelope(retired, None).is_err());
-    assert!(
-        bounded(client.connect(address.clone(), b"c2/mesh-auth/9"))
-            .await
-            .is_err()
-    );
+    for alpn in [
+        b"c2/mesh-auth/10".as_slice(),
+        b"c2/mesh-ctrl/10".as_slice(),
+        b"c2/mesh-data/10".as_slice(),
+    ] {
+        assert!(
+            bounded(client.connect(address.clone(), alpn))
+                .await
+                .is_err()
+        );
+    }
 
     let conn = bounded(client.connect(address.clone(), MESH_AUTH_ALPN))
         .await
@@ -594,6 +600,152 @@ async fn mesh_ten_requires_initiator_proof_before_responder_proof() {
     bridge.stop().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compressed_iroh_responses_reject_length_bombs_and_truncated_frames() {
+    use crate::relay::{
+        peer_client::PeerHttpClient, peer_forward, state::RelayState,
+        test_support::NoopDisseminator,
+    };
+    use axum::{extract::Query, routing::post};
+    use c2_mem::DomainBudget;
+    use futures::StreamExt;
+    use std::collections::HashMap;
+
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), false).await;
+    let mut cfg = config(&bridge, "mesh-bad-response-fixture-0123456789abcdef");
+    cfg.domain_limits.memory_budget_bytes = 32 * 1024 * 1024;
+    let app = Router::new().route(
+        crate::CALL_PATH,
+        post(|Query(query): Query<HashMap<String, String>>| async move {
+            let mode = query.get("method").unwrap().as_str();
+            let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+            encoder.include_checksum(true).unwrap();
+            std::io::Write::write_all(&mut encoder, &vec![7; 4096]).unwrap();
+            let mut bytes = if mode == "zero_truncated" {
+                let mut empty = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+                empty.include_checksum(true).unwrap();
+                let mut encoded = empty.finish().unwrap();
+                encoded.pop();
+                encoded
+            } else {
+                encoder.finish().unwrap()
+            };
+            let length = match mode {
+                "oversized" => "131073",
+                "bomb" => "1",
+                "zero_truncated" => "0",
+                "truncated" => {
+                    bytes.pop();
+                    "4096"
+                }
+                "duplicate" | "unknown" => "4096",
+                _ => panic!("unexpected mode"),
+            };
+            let mut response = Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    http::header::CONTENT_ENCODING,
+                    if mode == "unknown" { "br" } else { "zstd" },
+                )
+                .header("x-c2-decoded-length", length);
+            if mode == "duplicate" {
+                response = response.header("x-c2-decoded-length", length);
+            }
+            response.body(Body::from(bytes)).unwrap()
+        }),
+    );
+    let target = MeshNode::start(&cfg, true, app).await;
+    let source = MeshNode::start(&cfg, true, Router::new()).await;
+    let spec = cfg.validate_with_bridge_spec().unwrap();
+    let client =
+        Arc::new(PeerHttpClient::new(&cfg, Some(source.transport.clone()), spec.as_ref()).unwrap());
+    let state = Arc::new(RelayState::new_with_peer_client(
+        Arc::new(cfg.clone()),
+        Arc::new(NoopDisseminator),
+        client,
+        c2_config::LocalEndpointContext::default_for_platform().unwrap(),
+        DomainBudget::from_limits(&cfg.domain_limits),
+        c2_config::IDLE_CONNECTION_TIMEOUT,
+    ));
+    let address = PeerAddress::iroh(target.relay_hint(), None);
+    let route = RouteEntry {
+        name: "grid".into(),
+        relay_id: "origin".into(),
+        address,
+        server_id: None,
+        server_instance_id: None,
+        ipc_address: None,
+        crm_ns: "test".into(),
+        crm_name: "Grid".into(),
+        crm_ver: "1".into(),
+        abi_hash: String::new(),
+        signature_hash: String::new(),
+        max_payload_size: 128 * 1024,
+        route_uid: None,
+        locality: Locality::Peer,
+        registered_at: 0.0,
+    };
+    for mode in [
+        "oversized",
+        "duplicate",
+        "unknown",
+        "zero_truncated",
+        "bomb",
+        "truncated",
+    ] {
+        let work = state.clone();
+        let route = route.clone();
+        let waiter = state
+            .forwarding
+            .spawn(move |permit, cancelled| async move {
+                let headers = http::HeaderMap::new();
+                peer_forward::forward_call(
+                    work,
+                    peer_forward::Call {
+                        route,
+                        path: crate::CALL_PATH,
+                        method: mode,
+                        headers: &headers,
+                        content_length: Some(0),
+                        body: Body::empty(),
+                        stream: false,
+                    },
+                    permit,
+                    cancelled,
+                )
+                .await
+            })
+            .unwrap();
+        let response = bounded(waiter).await.unwrap();
+        if matches!(
+            mode,
+            "oversized" | "duplicate" | "unknown" | "zero_truncated"
+        ) {
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let bytes = bounded(response.into_body().collect())
+                .await
+                .unwrap()
+                .to_bytes();
+            let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["details"]["dispatch_phase"], "dispatch_uncertain");
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body().into_data_stream();
+            assert!(
+                matches!(bounded(body.next()).await, Some(Err(_))),
+                "malformed {mode} response released plaintext"
+            );
+        }
+    }
+    state.forwarding.close();
+    bounded(state.forwarding.drain()).await;
+    assert_eq!(state.domain_snapshot().memory.used_bytes, 0);
+    source.done().await;
+    target.done().await;
+    bridge.stop().await.unwrap();
+}
+
 async fn wait_in_flight_auth_empty(auth: &MeshAuth) {
     let deadline = Instant::now() + WAIT;
     while !auth.state.lock().in_flight_auth.is_empty() {
@@ -608,18 +760,18 @@ async fn wait_in_flight_auth_empty(auth: &MeshAuth) {
 #[test]
 fn responder_proof_delivery_distinguishes_normal_close_from_failures() {
     assert!(responder_proof_delivered(Ok(None)));
-    assert!(responder_proof_delivered(Err(StoppedError::ConnectionLost(
-        ConnectionError::ApplicationClosed(ApplicationClose {
+    assert!(responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::ApplicationClosed(ApplicationClose {
             error_code: AUTH_OK,
             reason: Bytes::new(),
-        }),
-    ))));
-    assert!(responder_proof_delivered(Err(StoppedError::ConnectionLost(
-        ConnectionError::ApplicationClosed(ApplicationClose {
+        }),)
+    )));
+    assert!(responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::ApplicationClosed(ApplicationClose {
             error_code: AUTH_OK,
             reason: Bytes::from_static(b"peer-chosen-diagnostic"),
-        }),
-    ))));
+        }),)
+    )));
     assert!(!responder_proof_delivered(Ok(Some(AUTH_OK))));
     assert!(!responder_proof_delivered(Ok(Some(VarInt::from_u32(7)))));
     assert!(!responder_proof_delivered(Err(
@@ -749,7 +901,7 @@ async fn responder_proof_stop_sending_and_initiator_cancel_emit_exact_close_and_
     let mut nonce_b = [0; 32];
     bounded(recv.read_exact(&mut nonce_b)).await.unwrap();
     let tag_a = HmacSha256::new(secret.as_bytes()).tag(
-        b"c2-mesh-auth-v10-init",
+        b"c2-mesh-auth-v11-init",
         client_id,
         address.id,
         &nonce_a,

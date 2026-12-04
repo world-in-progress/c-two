@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use axum::body::Body;
 use c2_config::{BridgeConfig, CallMetadata, DomainLimits, LocalEndpointContext, RelayConfig};
 use c2_contract::ExpectedRouteContract;
 use c2_server::{
@@ -13,7 +14,10 @@ use c2_server::{
 
 use super::{
     RelayServer,
+    iroh_transport::MeshLane,
+    peer_client::PeerHttpClient,
     test_support::{TEST_ABI_HASH, TEST_SIGNATURE_HASH},
+    types::PeerAddress,
 };
 use crate::{
     bridge::BridgeServer,
@@ -66,7 +70,48 @@ fn contract_headers(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder
         .header("x-c2-expected-signature-hash", TEST_SIGNATURE_HASH)
 }
 
-async fn run_mesh_forwarding(relay_only: bool) {
+fn checked_frame(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+    encoder.include_checksum(true).unwrap();
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+async fn raw_mesh_upload(
+    client: &PeerHttpClient,
+    address: &PeerAddress,
+    encoded: Vec<u8>,
+    decoded_length: Option<&str>,
+    accept_encoding: Option<&str>,
+) -> http::Response<Body> {
+    let mut request = super::peer_forward::contract_headers(
+        super::peer_forward::origin_request(
+            http::Method::POST,
+            crate::CALL_PATH,
+            &[("route", "grid"), ("method", "echo")],
+        )
+        .header(http::header::CONTENT_ENCODING, "zstd"),
+        &expected(),
+        &CallMetadata::empty(),
+    );
+    if let Some(length) = decoded_length {
+        request = request.header("x-c2-decoded-length", length);
+    }
+    if let Some(accept) = accept_encoding {
+        request = request.header(http::header::ACCEPT_ENCODING, accept);
+    }
+    client
+        .send(
+            MeshLane::Data,
+            address,
+            request.body(Body::from(encoded)).unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn run_mesh_forwarding(relay_only: bool, compression_enabled: bool) {
     let files = tempfile::tempdir().unwrap();
     let bridge = BridgeServer::start(BridgeConfig {
         bind: "127.0.0.1:0".into(),
@@ -84,9 +129,10 @@ async fn run_mesh_forwarding(relay_only: bool) {
     let context = LocalEndpointContext::default_for_platform().unwrap();
 
     let address = format!(
-        "ipc://mesh-origin-{}-{}",
+        "ipc://mesh-origin-{}-{}-{}",
         std::process::id(),
-        u8::from(relay_only)
+        u8::from(relay_only),
+        u8::from(compression_enabled)
     );
     let endpoint = context.endpoint(&address).unwrap();
     let host = Arc::new(
@@ -157,6 +203,15 @@ async fn run_mesh_forwarding(relay_only: bool) {
         start(
             RelayConfig {
                 state_dir: Some(files.path().join("origin")),
+                domain_limits: if compression_enabled {
+                    DomainLimits {
+                        memory_budget_bytes: 12 * 1024 * 1024,
+                        file_spill_budget_bytes: 0,
+                        max_outstanding_calls: 8,
+                    }
+                } else {
+                    base.domain_limits.clone()
+                },
                 ..base.clone()
             },
             context.clone(),
@@ -172,7 +227,11 @@ async fn run_mesh_forwarding(relay_only: bool) {
                 state_dir: Some(files.path().join("anchor")),
                 seeds: vec![format!("iroh://{origin_id}")],
                 domain_limits: DomainLimits {
-                    memory_budget_bytes: 64 * 1024,
+                    memory_budget_bytes: if compression_enabled {
+                        32 * 1024 * 1024
+                    } else {
+                        64 * 1024
+                    },
                     file_spill_budget_bytes: 0,
                     max_outstanding_calls: 8,
                 },
@@ -184,6 +243,8 @@ async fn run_mesh_forwarding(relay_only: bool) {
     .unwrap();
 
     let anchor_url = format!("http://{}", anchor.local_addr());
+    let anchor_domain = anchor.state_for_test().forwarding.budget().domain_id();
+    let origin_domain = origin.state_for_test().forwarding.budget().domain_id();
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let resolve_url = format!(
         "{anchor_url}/_resolve?route=grid&crm_ns=test.echo&crm_name=Echo&crm_ver=0.1.0&abi_hash={TEST_ABI_HASH}&signature_hash={TEST_SIGNATURE_HASH}"
@@ -242,6 +303,27 @@ async fn run_mesh_forwarding(relay_only: bool) {
             .unwrap(),
         b"small"
     );
+    let small = contract_headers(client.post(format!(
+        "{anchor_url}/_c2/calls/call?route=grid&method=echo"
+    )))
+    .body("small")
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        small.headers().get(http::header::CONTENT_LENGTH).unwrap(),
+        "5"
+    );
+    assert!(!small.headers().contains_key(http::header::CONTENT_ENCODING));
+    assert_eq!(small.bytes().await.unwrap().as_ref(), b"small");
+    assert_eq!(
+        super::compression::observation(anchor_domain, super::compression::Flow::Upload).streams,
+        0
+    );
+    assert_eq!(
+        super::compression::observation(origin_domain, super::compression::Flow::Unary).streams,
+        0
+    );
 
     let done = Arc::new(AtomicBool::new(false));
     let peak = Arc::new(AtomicU64::new(0));
@@ -265,10 +347,29 @@ async fn run_mesh_forwarding(relay_only: bool) {
     .await
     .unwrap();
     assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        payload.len().to_string()
+    );
+    assert!(
+        !response
+            .headers()
+            .contains_key(http::header::CONTENT_ENCODING)
+    );
     assert_eq!(response.bytes().await.unwrap().as_ref(), payload);
     done.store(true, Ordering::Release);
     monitor.await.unwrap();
-    assert!(peak.load(Ordering::Relaxed) <= 64 * 1024);
+    let capacity = if compression_enabled {
+        32 * 1024 * 1024
+    } else {
+        64 * 1024
+    };
+    assert!(peak.load(Ordering::Relaxed) <= capacity);
     tokio::time::timeout(WAIT, async {
         while anchor.domain_snapshot().memory.used_bytes != 0 {
             tokio::task::yield_now().await;
@@ -276,6 +377,172 @@ async fn run_mesh_forwarding(relay_only: bool) {
     })
     .await
     .expect("forwarding memory was not released");
+    let upload = super::compression::observation(anchor_domain, super::compression::Flow::Upload);
+    let download = super::compression::observation(origin_domain, super::compression::Flow::Unary);
+    if compression_enabled {
+        assert_eq!(upload.streams, 1);
+        assert_eq!(download.streams, 1);
+        assert_eq!(upload.plain_bytes, payload.len() as u64);
+        assert_eq!(download.plain_bytes, payload.len() as u64);
+        assert!(upload.wire_bytes < upload.plain_bytes / 4);
+        assert!(download.wire_bytes < download.plain_bytes / 4);
+        eprintln!(
+            "iroh unary upload: {} -> {} bytes; download: {} -> {} bytes",
+            upload.plain_bytes, upload.wire_bytes, download.plain_bytes, download.wire_bytes
+        );
+
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let random: Vec<u8> = (0..128 * 1024)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+        let response = contract_headers(client.post(format!(
+            "{anchor_url}/_c2/calls/call?route=grid&method=echo"
+        )))
+        .body(random.clone())
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), random);
+        assert_eq!(
+            super::compression::observation(anchor_domain, super::compression::Flow::Upload)
+                .streams,
+            2
+        );
+        assert_eq!(
+            super::compression::observation(origin_domain, super::compression::Flow::Unary).streams,
+            2
+        );
+
+        let state = anchor.state_for_test();
+        let peer = state
+            .with_route_table(|table| table.resolve_entry_matching(&expected()).unwrap().unwrap());
+        let peer_client = state.peer_client();
+        let before = invocations.load(Ordering::Relaxed);
+        for length in [0usize, 4096] {
+            let mut frame = checked_frame(&vec![7; length]);
+            frame.pop();
+            let response = raw_mesh_upload(
+                peer_client,
+                &peer.address,
+                frame,
+                Some(&length.to_string()),
+                None,
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                http::StatusCode::BAD_REQUEST,
+                "truncated {length}-byte frame"
+            );
+        }
+        let response = raw_mesh_upload(
+            peer_client,
+            &peer.address,
+            checked_frame(&vec![7; 128 * 1024]),
+            Some("1"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            http::StatusCode::BAD_REQUEST,
+            "decoded-length bomb"
+        );
+        let response = raw_mesh_upload(
+            peer_client,
+            &peer.address,
+            checked_frame(&vec![7; 64 * 1024 + 1]),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), http::StatusCode::LENGTH_REQUIRED);
+        let response = raw_mesh_upload(
+            peer_client,
+            &peer.address,
+            checked_frame(&[]),
+            Some("invalid"),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+        let too_large = peer.max_payload_size.checked_add(1).unwrap().to_string();
+        let response = raw_mesh_upload(
+            peer_client,
+            &peer.address,
+            checked_frame(&[]),
+            Some(&too_large),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
+        let mut truncated_large = checked_frame(&vec![7; 4 * 1024 * 1024]);
+        truncated_large.pop();
+        let response = raw_mesh_upload(
+            peer_client,
+            &peer.address,
+            truncated_large,
+            Some("4194304"),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), http::StatusCode::BAD_GATEWAY);
+        let error: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(error["details"]["dispatch_phase"], "dispatch_uncertain");
+        assert_eq!(
+            invocations.load(Ordering::Relaxed),
+            before,
+            "malformed input reached the resource"
+        );
+
+        let uncompressed = vec![5; 64 * 1024];
+        let response = raw_mesh_upload(
+            peer_client,
+            &peer.address,
+            checked_frame(&uncompressed),
+            Some("65536"),
+            Some("zstd;q=0"),
+        )
+        .await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert!(
+            !response
+                .headers()
+                .contains_key(http::header::CONTENT_ENCODING)
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .unwrap(),
+            "65536"
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), uncompressed.len())
+                .await
+                .unwrap()
+                .as_ref(),
+            uncompressed
+        );
+        assert_eq!(
+            super::compression::observation(origin_domain, super::compression::Flow::Unary).streams,
+            2
+        );
+    } else {
+        assert_eq!(upload.streams, 0);
+        assert_eq!(download.streams, 0);
+    }
 
     let outcome =
         contract_headers(client.get(format!("{anchor_url}/_c2/calls/outcome?route=grid")))
@@ -368,12 +635,17 @@ async fn run_mesh_forwarding(relay_only: bool) {
     let body = unavailable.bytes().await.unwrap();
     let error = c2_error::C2Error::from_wire_bytes(&body).unwrap().unwrap();
     assert_eq!(error.code, c2_error::ErrorCode::CallResultUnavailable);
-    assert_eq!(invocations.load(Ordering::Relaxed), 5);
+    assert_eq!(
+        invocations.load(Ordering::Relaxed),
+        if compression_enabled { 8 } else { 6 }
+    );
 
     tokio::task::block_in_place(|| {
         anchor.stop().unwrap();
         origin.stop().unwrap();
     });
+    assert_eq!(anchor.domain_snapshot().memory.used_bytes, 0);
+    assert_eq!(origin.domain_snapshot().memory.used_bytes, 0);
     host.shutdown_and_wait(WAIT).await.unwrap();
     host_task.await.unwrap().unwrap();
     bridge.stop().await.unwrap();
@@ -381,12 +653,17 @@ async fn run_mesh_forwarding(relay_only: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forwarding_works_with_direct_iroh_paths() {
-    run_mesh_forwarding(false).await;
+    run_mesh_forwarding(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forwarding_works_via_private_bridge_without_ip_transports() {
-    run_mesh_forwarding(true).await;
+    run_mesh_forwarding(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compressed_unary_roundtrips_over_iroh_with_32_mib_budget() {
+    run_mesh_forwarding(false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -488,8 +765,12 @@ async fn three_relay_iroh_route_conflict_and_withdrawal_recovery() {
     })
     .unwrap();
     tokio::task::block_in_place(|| {
-        origin_a.register_upstream("grid", &server_a, &addr_a).unwrap();
-        origin_b.register_upstream("grid", &server_b, &addr_b).unwrap();
+        origin_a
+            .register_upstream("grid", &server_a, &addr_a)
+            .unwrap();
+        origin_b
+            .register_upstream("grid", &server_b, &addr_b)
+            .unwrap();
     });
     let id_a = hex::encode(origin_a.iroh_endpoint_id().unwrap().as_bytes());
     let id_b = hex::encode(origin_b.iroh_endpoint_id().unwrap().as_bytes());

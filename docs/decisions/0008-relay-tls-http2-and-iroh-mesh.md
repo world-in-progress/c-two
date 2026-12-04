@@ -108,3 +108,11 @@ relay 对认证失败、超时和业务通道准入拒绝发出限流告警，�
 ## 2026-12-01 修订：跳板日志与凭据
 
 `c3 bridge` 常规启动启用 tracing，遵循 `RUST_LOG`，默认为 `info`。跳板准入层的 `bridge connection denied` 告警使用固定原因，每 5 秒最多记录一次，并在下一条告警中汇报此前抑制的次数。启动时输出私有 `bridge-token` 文件路径或提示使用显式配置，标准输出不包含明文 token。跳板运行期间只保留 token 的 SHA-256 摘要用于准入校验。
+
+## 2026-12-03 修订：Mesh 11 有界流式压缩
+
+Mesh 11（`PROTOCOL_VERSION = 11`）替换 Mesh 10，不保留兼容路径。认证、控制与数据 ALPN 分别为 `c2/mesh-auth/11`、`c2/mesh-ctrl/11` 和 `c2/mesh-data/11`，互证 HMAC 使用 `c2-mesh-auth-v11-init` 和 `c2-mesh-auth-v11-resp` 域分隔。
+
+仅跨机 `IrohMesh` 数据通道使用 zstd：长度已知且不少于 4 KiB 的一元与服务端流请求可压缩，响应通过 `Accept-Encoding` 显式协商，服务端流与主题记录在条目边界刷新。压缩一元请求和响应使用 `x-c2-decoded-length` 声明明文长度；接收方限制解码输出，验证完整帧和干净 EOF 后才交付可能完成 IPC 派发的最后一片。缺少解码长度的请求仍按解码后的字节执行 64 KiB 和路由上限检查。
+
+编解码器使用单线程 buffer-to-buffer 操作，编码窗口上限为 1 MiB，解码窗口上限为 8 MiB。工作区根据 zstd 的流式估算、保底值和余量从 relay 角色域非阻塞预留，输出使用独立的有界窗口；无法预留时，发送端在提交头之前回落到 identity。回环客户端、LocalControl、PublicEdge、本地 IPC 和 SHM 不启用压缩。主题订阅按实际编码输出保留单片在途计数，并保留慢订阅者带外驱逐。

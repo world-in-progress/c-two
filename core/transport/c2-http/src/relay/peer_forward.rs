@@ -26,6 +26,7 @@ use crate::{
 };
 
 use super::{
+    compression::{self, ContentCoding, DECODED_LENGTH_HEADER, MIN_COMPRESS_BYTES},
     forwarding::StreamCancellation,
     iroh_transport::MeshLane,
     peer_client::{CONTROL_TIMEOUT, PeerHttpClient, PeerRequestError},
@@ -319,8 +320,9 @@ impl Upload {
                 body
             };
             let limit = budget.snapshot().memory.limit_bytes;
-            let plan = SendBufferPlan::streaming(limit, length.min(COPY_CAP), COPY_CAP)
-                .map_err(|error| forwarding_capacity_response(&call.route.name, error.to_string()))?;
+            let plan = SendBufferPlan::streaming(limit, length.min(COPY_CAP), COPY_CAP).map_err(
+                |error| forwarding_capacity_response(&call.route.name, error.to_string()),
+            )?;
             let SendBuffers {
                 input,
                 upload,
@@ -431,18 +433,44 @@ pub(super) async fn forward_call(
     } else {
         None
     };
-    let request = forward_headers(
+    let client = state.peer_client().clone();
+    let mesh = client.uses_iroh(&call.route.address);
+    let mut request = forward_headers(
         origin_request(
             Method::POST,
             call.path,
             &[("route", &call.route.name), ("method", call.method)],
         ),
         call.headers,
-    )
-    .header(header::CONTENT_LENGTH, length)
-    .body(body)
-    .expect("validated relay forwarding request");
-    let client = state.peer_client().clone();
+    );
+    let body = if mesh && call.path != crate::RECOVER_PATH && length >= MIN_COMPRESS_BYTES {
+        if let Some(guard) = compression::reserve_encoder(state.forwarding.budget()) {
+            request = request
+                .header(header::CONTENT_ENCODING, compression::ZSTD_ENCODING)
+                .header(DECODED_LENGTH_HEADER, length);
+            match compression::encode_body(body, guard, compression::Flow::Upload) {
+                Ok(body) => body,
+                Err(error) => {
+                    return forwarding_capacity_response(&call.route.name, error.to_string());
+                }
+            }
+        } else {
+            request = request.header(header::CONTENT_LENGTH, length);
+            body
+        }
+    } else {
+        request = request.header(header::CONTENT_LENGTH, length);
+        body
+    };
+    let mut decode_guard = mesh
+        .then(|| compression::reserve_decoder(state.forwarding.budget()))
+        .flatten();
+    if decode_guard.is_some() {
+        request = request.header(header::ACCEPT_ENCODING, compression::ZSTD_ENCODING);
+    }
+    let request = request
+        .body(body)
+        .expect("validated relay forwarding request");
     let prepared = tokio::select! {
         biased;
         _ = cancelled.cancelled() => return StatusCode::NO_CONTENT.into_response(),
@@ -479,10 +507,101 @@ pub(super) async fn forward_call(
             response.await
         }
     };
-    let response = match response {
+    let mut response = match response {
         Ok(response) => response,
         Err(error) => return forwarding_error(&call.route.name, error),
     };
+    let mut compressed_stream = false;
+    let coding = match compression::parse_content_encoding(response.headers()) {
+        Ok(coding) => coding,
+        Err(error) => {
+            return phased_resource_unavailable_response(
+                &call.route.name,
+                error,
+                "dispatch_uncertain",
+            );
+        }
+    };
+    match coding {
+        ContentCoding::Identity => drop(decode_guard.take()),
+        ContentCoding::Zstd => {
+            let Some(guard) = decode_guard.take().filter(|_| mesh) else {
+                return phased_resource_unavailable_response(
+                    &call.route.name,
+                    "origin sent unsolicited zstd",
+                    "dispatch_uncertain",
+                );
+            };
+            if response.status() != StatusCode::OK {
+                return phased_resource_unavailable_response(
+                    &call.route.name,
+                    "origin compressed an error response",
+                    "dispatch_uncertain",
+                );
+            }
+            let expected = match compression::parse_decoded_length(response.headers()) {
+                Ok(length) => length,
+                Err(error) => {
+                    return phased_resource_unavailable_response(
+                        &call.route.name,
+                        error.to_string(),
+                        "dispatch_uncertain",
+                    );
+                }
+            };
+            if !call.stream && !expected.is_some_and(|length| length <= call.route.max_payload_size)
+            {
+                return phased_resource_unavailable_response(
+                    &call.route.name,
+                    "invalid decoded response length",
+                    "dispatch_uncertain",
+                );
+            }
+            if call.stream && expected.is_some() {
+                return phased_resource_unavailable_response(
+                    &call.route.name,
+                    "unexpected decoded stream length",
+                    "dispatch_uncertain",
+                );
+            }
+            let (mut parts, body) = response.into_parts();
+            parts.headers.remove(header::CONTENT_ENCODING);
+            parts.headers.remove(DECODED_LENGTH_HEADER);
+            parts.headers.remove(header::CONTENT_LENGTH);
+            if let Some(length) = expected {
+                parts.headers.insert(
+                    header::CONTENT_LENGTH,
+                    header::HeaderValue::from_str(&length.to_string()).expect("length header"),
+                );
+            }
+            let body = match compression::decode_body(body, guard, expected, None) {
+                Ok(body) => body,
+                Err(error) => {
+                    return phased_resource_unavailable_response(
+                        &call.route.name,
+                        error.to_string(),
+                        "dispatch_uncertain",
+                    );
+                }
+            };
+            let body = if !call.stream && expected == Some(0) {
+                match super::router::drain_empty_body(body).await {
+                    Ok(()) => Body::empty(),
+                    Err(error) => {
+                        return phased_resource_unavailable_response(
+                            &call.route.name,
+                            error.to_string(),
+                            "dispatch_uncertain",
+                        );
+                    }
+                }
+            } else {
+                body
+            };
+            response = Response::from_parts(parts, body);
+            compressed_stream = call.stream;
+        }
+    }
     let hold = Arc::new(ForwardHold {
         _permit: permit,
         _tracked: state.forwarding.track_body(),
@@ -491,7 +610,15 @@ pub(super) async fn forward_call(
     if let Some(stream) = stream
         && response.status() == StatusCode::OK
     {
-        return stream_response(client, call.route, stream, response, download, hold);
+        return stream_response(
+            client,
+            call.route,
+            stream,
+            response,
+            download,
+            hold,
+            compressed_stream,
+        );
     }
     let status = response.status();
     let length = match content_length_from_headers(response.headers()) {
@@ -543,6 +670,7 @@ impl Reader {
 
     async fn fill(&mut self, idle_timeout: Option<Duration>) -> io::Result<bool> {
         if self.pending.is_empty() {
+            self.pending = Bytes::new();
             let Some(chunk) = next_body_chunk(&mut self.body, idle_timeout).await? else {
                 return Ok(false);
             };
@@ -636,6 +764,7 @@ fn stream_response(
     response: Response,
     download: ReusableWindow,
     hold: Arc<ForwardHold>,
+    compressed: bool,
 ) -> Response {
     let headers = response.headers();
     let token = single_header(headers, CALL_TOKEN_HEADER).filter(|token| valid_token(token));
@@ -665,6 +794,8 @@ fn stream_response(
         item_remaining: 0,
         record_remaining: 0,
         complete_items: 0,
+        max_payload_size: route.max_payload_size,
+        compressed,
     };
     state.forwarding.spawn_driver(async move {
         let cancellation = async {
@@ -686,9 +817,13 @@ fn stream_response(
         let response_ended = async {
             let drain = async {
                 if let Ok(mut reader) = abandoned.await {
+                    // Release any buffered decoded slice back to the decoder's
+                    // reusable window before pulling the remainder of the body.
+                    reader.pending = Bytes::new();
                     // Keep observing the original response independently of
                     // cancellation acknowledgements on the control lane.
-                    while let Some(Ok(_)) = reader.body.next().await {
+                    while let Some(Ok(chunk)) = reader.body.next().await {
+                        drop(chunk);
                         tokio::task::yield_now().await;
                     }
                 }
@@ -752,6 +887,8 @@ struct StreamBody {
     item_remaining: u64,
     record_remaining: u64,
     complete_items: u64,
+    max_payload_size: u64,
+    compressed: bool,
 }
 
 impl StreamBody {
@@ -783,6 +920,11 @@ impl StreamBody {
                     let mut payload = [0; 8];
                     reader.read_exact(&mut payload).await?;
                     self.item_remaining = stream_wire::decode_item_begin(payload);
+                    if self.item_remaining > self.max_payload_size {
+                        return Err(io::Error::other(
+                            "origin stream item exceeds route payload limit",
+                        ));
+                    }
                     if self.item_remaining == 0 {
                         self.complete_items += 1;
                     }
@@ -830,6 +972,9 @@ impl StreamBody {
                     } else {
                         stream_wire::decode_failure(payload).map_err(io::Error::other)?;
                     }
+                    if self.compressed && reader.fill(None).await? {
+                        return Err(io::Error::other("bytes after origin stream terminal"));
+                    }
                     self.finish();
                     return Ok(Bytes::from(terminal));
                 }
@@ -857,7 +1002,8 @@ impl Drop for StreamBody {
     fn drop(&mut self) {
         if !self.finished.is_cancelled() {
             self.control.cancel(CancelCause::Consumer);
-            if let (Some(abandon), Some(reader)) = (self.abandon.take(), self.reader.take()) {
+            if let (Some(abandon), Some(mut reader)) = (self.abandon.take(), self.reader.take()) {
+                reader.pending = Bytes::new();
                 let _ = abandon.send(reader);
             }
         }

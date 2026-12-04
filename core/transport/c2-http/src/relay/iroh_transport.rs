@@ -43,9 +43,9 @@ use crate::{
     tls::relay_server_cert_verifier,
 };
 
-pub const MESH_AUTH_ALPN: &[u8] = b"c2/mesh-auth/10";
-pub const MESH_CTRL_ALPN: &[u8] = b"c2/mesh-ctrl/10";
-pub const MESH_DATA_ALPN: &[u8] = b"c2/mesh-data/10";
+pub const MESH_AUTH_ALPN: &[u8] = b"c2/mesh-auth/11";
+pub const MESH_CTRL_ALPN: &[u8] = b"c2/mesh-ctrl/11";
+pub const MESH_DATA_ALPN: &[u8] = b"c2/mesh-data/11";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_GRANT_TTL: Duration = Duration::from_secs(60);
 const MAX_AUTH_GRANTS: usize = 1024;
@@ -782,7 +782,7 @@ impl MeshAuth {
         send.write_all(
             &self
                 .key
-                .tag(b"c2-mesh-auth-v10-init", a, b, &nonce_a, &nonce_b),
+                .tag(b"c2-mesh-auth-v11-init", a, b, &nonce_a, &nonce_b),
         )
         .await
         .map_err(|_| "could not send mesh initiator proof")?;
@@ -796,7 +796,7 @@ impl MeshAuth {
             .map_err(|_| "invalid mesh responder proof length")?;
         let expected = self
             .key
-            .tag(b"c2-mesh-auth-v10-resp", b, a, &nonce_a, &nonce_b);
+            .tag(b"c2-mesh-auth-v11-resp", b, a, &nonce_a, &nonce_b);
         if !constant_time_eq(&expected, &tag_b) {
             return Err("invalid mesh responder proof");
         }
@@ -879,7 +879,7 @@ impl MeshAuth {
             .map_err(|_| "invalid mesh initiator proof length")?;
         let expected = self
             .key
-            .tag(b"c2-mesh-auth-v10-init", a, b, &nonce_a, &nonce_b);
+            .tag(b"c2-mesh-auth-v11-init", a, b, &nonce_a, &nonce_b);
         if !constant_time_eq(&expected, &tag_a) {
             return Err("invalid mesh initiator proof");
         }
@@ -890,7 +890,7 @@ impl MeshAuth {
         send.write_all(
             &self
                 .key
-                .tag(b"c2-mesh-auth-v10-resp", b, a, &nonce_a, &nonce_b),
+                .tag(b"c2-mesh-auth-v11-resp", b, a, &nonce_a, &nonce_b),
         )
         .await
         .map_err(|_| "could not send mesh responder proof")?;
