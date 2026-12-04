@@ -352,6 +352,25 @@ fn edge_h2_caps_active_streams_and_retires_the_idle_connection() {
         request_body_idle_timeout: EDGE_IDLE,
         ..edge_config("127.0.0.1:0")
     });
+    use super::test_support::{TEST_ABI_HASH, TEST_SIGNATURE_HASH};
+
+    // The recover request waits for its body only after the route and
+    // contract pass precheck. No Host is needed before that point.
+    test_commit_registration!(
+        &relay.state_for_test(),
+        "grid".into(),
+        "server-grid".into(),
+        "grid-instance".into(),
+        "ipc://grid".into(),
+        "test.echo".into(),
+        "Echo".into(),
+        "0.1.0".into(),
+        TEST_ABI_HASH.into(),
+        TEST_SIGNATURE_HASH.into(),
+        1024,
+        "grid-uid".into(),
+        None,
+    );
     runtime().block_on(async {
         let edge = relay.edge_local_addr().unwrap();
         let tcp = tokio::net::TcpStream::connect(edge).await.unwrap();
@@ -371,6 +390,11 @@ fn edge_h2_caps_active_streams_and_retires_the_idle_connection() {
             "http://{edge}/_c2/calls/recover?route=grid&method=ping"
         ))
         .header("x-c2-call-id", "test")
+        .header("x-c2-expected-crm-ns", "test.echo")
+        .header("x-c2-expected-crm-name", "Echo")
+        .header("x-c2-expected-crm-ver", "0.1.0")
+        .header("x-c2-expected-abi-hash", TEST_ABI_HASH)
+        .header("x-c2-expected-signature-hash", TEST_SIGNATURE_HASH)
         .body(())
         .unwrap();
         send = send.ready().await.unwrap();

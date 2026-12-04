@@ -208,6 +208,93 @@ async fn unreachable_peer_keeps_name_unavailable() {
 }
 
 #[tokio::test]
+async fn edge_preserves_route_error_codes_without_exposing_registrations() {
+    use super::iroh_transport::MeshLane;
+    use super::router::{build_edge_router, build_mesh_router};
+    use c2_error::ErrorCode;
+
+    let state = test_state_for_client();
+    let peer_id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    let address = PeerAddress::iroh(iroh::EndpointAddr::new(peer_id), None);
+    state.register_peer(PeerInfo {
+        relay_id: "relay-peer".into(),
+        address: address.clone(),
+        route_count: 1,
+        last_heartbeat: Instant::now(),
+        status: PeerStatus::Alive,
+    });
+    state.with_route_table_mut(|table| {
+        let mut peer = entry("relay-peer", Locality::Peer);
+        peer.address = address;
+        assert!(table.register_route(peer));
+        assert!(table.register_route(entry("test-relay", Locality::Local)));
+    });
+
+    let resolve = || {
+        Request::get(format!(
+        "/_resolve/grid?crm_ns=test.echo&crm_name=Echo&crm_ver=0.1.0&abi_hash={TEST_ABI_HASH}&signature_hash={TEST_SIGNATURE_HASH}"
+    )).body(Body::empty()).unwrap()
+    };
+    let probe = || {
+        Request::get("/_probe/grid")
+            .header("x-c2-expected-crm-ns", "test.echo")
+            .header("x-c2-expected-crm-name", "Echo")
+            .header("x-c2-expected-crm-ver", "0.1.0")
+            .header("x-c2-expected-abi-hash", TEST_ABI_HASH)
+            .header("x-c2-expected-signature-hash", TEST_SIGNATURE_HASH)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let inspect = |response: axum::response::Response| async move {
+        let status = response.status().as_u16();
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let error = crate::http_wire::matched_control_error(status, &bytes).unwrap();
+        (status, error, String::from_utf8(bytes.to_vec()).unwrap())
+    };
+
+    let edge = build_edge_router(state.clone());
+    let local = build_local_router(state.clone());
+    let mesh = build_mesh_router(state.clone(), MeshLane::Control);
+    for (app, request, public) in [
+        (edge.clone(), resolve(), true),
+        (edge.clone(), probe(), true),
+        (local.clone(), resolve(), false),
+        (local.clone(), probe(), false),
+        (mesh, probe(), false),
+    ] {
+        let (status, error, wire) = inspect(app.oneshot(request).await.unwrap()).await;
+        assert_eq!((status, error.code), (409, ErrorCode::RouteConflict));
+        assert_eq!(error.details.contains_key("registrations"), !public);
+        assert_eq!(wire.contains("relay_id"), !public);
+        assert_eq!(wire.contains("iroh://"), !public);
+    }
+    let mut mismatch = probe();
+    *mismatch.method_mut() = axum::http::Method::POST;
+    *mismatch.uri_mut() = "/_c2/calls/call?route=grid&method=ping".parse().unwrap();
+    mismatch
+        .headers_mut()
+        .insert("x-c2-expected-crm-name", "Other".parse().unwrap());
+    let (status, error, _) = inspect(edge.oneshot(mismatch).await.unwrap()).await;
+    assert_eq!((status, error.code), (409, ErrorCode::ContractMismatch));
+
+    state.with_route_table_mut(|table| {
+        assert!(
+            table
+                .unregister_route_with_tombstone("grid", state.relay_id(), 1001.0)
+                .is_some()
+        );
+        table.set_peer_status("relay-peer", PeerStatus::Suspect);
+    });
+    for (app, public) in [(build_edge_router(state), true), (local, false)] {
+        let (status, error, wire) = inspect(app.oneshot(resolve()).await.unwrap()).await;
+        assert_eq!((status, error.code), (503, ErrorCode::ResourceUnavailable));
+        assert_eq!(error.details.contains_key("registrations"), !public);
+        assert_eq!(wire.contains("relay_id"), !public);
+        assert_eq!(wire.contains("iroh://"), !public);
+    }
+}
+
+#[tokio::test]
 async fn alive_heartbeat_and_metadata_writes_do_not_compare_conflicts() {
     use super::peer::{PeerEnvelope, PeerMessage};
     let state = test_state_for_client();

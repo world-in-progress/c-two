@@ -29,6 +29,7 @@ mod local_copy_ffi;
 #[cfg(feature = "python")]
 mod mem_ffi;
 #[cfg(feature = "python")]
+mod python_owner;
 #[cfg(feature = "python")]
 mod route_concurrency_ffi;
 #[cfg(feature = "python")]

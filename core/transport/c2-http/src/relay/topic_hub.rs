@@ -8,6 +8,7 @@ use axum::{
     http::{StatusCode, header},
     response::Response,
 };
+use bytes::Buf;
 use c2_config::CallMetadata;
 use c2_error::{C2Error, ErrorCode};
 use c2_ipc::{IpcForwardTopic, IpcTopicSynchronizer, RouteBinding};
@@ -17,6 +18,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
+use super::compression::{self, BudgetedZstdEncoder};
 use super::conn_pool::UpstreamLease;
 use super::forwarding::StreamCancellation;
 use super::state::RelayState;
@@ -88,8 +90,79 @@ pub(crate) struct TopicHubTable {
 #[derive(Default)]
 struct LatestBudgets {
     totals: Mutex<(u64, u64)>,
+    codec_bytes: AtomicU64,
+}
+
+/// Topic codec reservations can live for the entire subscription. Track them
+/// separately from transient frame memory so frame admission never waits for
+/// capacity that the same active topic needs in order to make progress.
+pub(super) struct TopicCodecHold {
+    ledger: Arc<LatestBudgets>,
+    changed: Arc<Notify>,
+    bytes: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct TopicCodecTracker {
+    ledger: Arc<LatestBudgets>,
+    changed: Arc<Notify>,
+}
+
+impl TopicCodecTracker {
+    pub(super) fn track(&self, bytes: u64) -> Option<Arc<TopicCodecHold>> {
+        self.ledger
+            .codec_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes)
+            })
+            .ok()?;
+        self.changed.notify_waiters();
+        self.changed.notify_one();
+        Some(Arc::new(TopicCodecHold {
+            ledger: self.ledger.clone(),
+            changed: self.changed.clone(),
+            bytes,
+        }))
+    }
+}
+
+impl TopicCodecHold {
+    fn new(hub: &Hub, bytes: u64) -> Option<Arc<Self>> {
+        hub.codec_tracker().track(bytes)
+    }
+}
+
+impl Drop for TopicCodecHold {
+    fn drop(&mut self) {
+        self.ledger
+            .codec_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+        self.changed.notify_waiters();
+        self.changed.notify_one();
+    }
 }
 impl TopicHubTable {
+    #[cfg(test)]
+    pub(super) fn test_origin_stream_control(
+        &self,
+        token: &str,
+    ) -> Option<Arc<ResponseStreamControl>> {
+        let hubs: Vec<_> = self
+            .hubs
+            .lock()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for hub in hubs {
+            let state = hub.inner.lock();
+            if let Some(origin) = state.origin_subscribers.get(token)
+                && let Some(subscriber) = state.subscribers.get(&origin.id).and_then(Weak::upgrade)
+            {
+                return subscriber.stream_control.clone();
+            }
+        }
+        None
+    }
     pub(crate) fn cancel_sources_for_shutdown(&self) {
         let hubs: Vec<_> = self
             .hubs
@@ -741,6 +814,12 @@ impl Hub {
         let state = self.inner.lock();
         state.last_abandoned || (state.closing && state.close_cause != Some(CancelCause::Lifecycle))
     }
+    fn codec_tracker(&self) -> TopicCodecTracker {
+        TopicCodecTracker {
+            ledger: self.latest_budgets.clone(),
+            changed: self.budget_changed.clone(),
+        }
+    }
     fn evict_history(&self) -> bool {
         let old = {
             let mut state = self.inner.lock();
@@ -869,6 +948,7 @@ pub(crate) async fn subscribe(
     tracked: TaskTrackerToken,
     stream_control: Option<Arc<ResponseStreamControl>>,
     origin_only: bool,
+    compress: bool,
 ) -> Result<Response, C2Error> {
     let key = HubKey {
         scope: HubScope::local(&route)?,
@@ -891,6 +971,7 @@ pub(crate) async fn subscribe(
         tracked,
         stream_control,
         registration_header,
+        compress,
         move |hub, metadata, leader_result| {
             drive(
                 driver_state.clone(),
@@ -935,6 +1016,7 @@ pub(crate) async fn subscribe_remote(
         tracked,
         stream_control,
         None,
+        false,
         move |hub, metadata, leader_result| {
             drive_remote(
                 driver_state.clone(),
@@ -962,6 +1044,7 @@ async fn attach<F, Fut>(
     tracked: TaskTrackerToken,
     stream_control: Option<Arc<ResponseStreamControl>>,
     registration_header: Option<String>,
+    compress: bool,
     launch: F,
 ) -> Result<Response, C2Error>
 where
@@ -1122,32 +1205,59 @@ where
         }
         monitor_state.forwarding.remove_stream(&monitor_token);
     });
-    let body = Body::from_stream(futures::stream::unfold(
-        BodyState {
-            hub,
-            subscriber,
-            control,
-            shutdown,
-            done,
-            id,
-            next_seq: start_seq,
-            lag: options.on_lag,
-            phase: BodyPhase::Ready,
-            pending: None,
-            front_offset: 0,
-            complete: 0,
-            pending_terminal: None,
-            budget: state.forwarding.budget().clone(),
-            selection_charge: None,
-            staging: None,
-        },
-        |mut body| async move {
+    let encoder = compress
+        .then(|| {
+            let mut guard = compression::reserve_encoder(state.forwarding.budget())?;
+            let bytes = guard.bytes();
+            let (encoder, window) = compression::encoder_parts(&mut guard).ok()?;
+            let hold = TopicCodecHold::new(&hub, bytes)?;
+            Some((encoder, window, hold))
+        })
+        .flatten();
+    let compressed = encoder.is_some();
+    let body_state = BodyState {
+        hub,
+        subscriber,
+        control,
+        shutdown,
+        done,
+        id,
+        next_seq: start_seq,
+        lag: options.on_lag,
+        phase: BodyPhase::Ready,
+        pending: None,
+        front_offset: 0,
+        complete: 0,
+        pending_terminal: None,
+        budget: state.forwarding.budget().clone(),
+        selection_charge: None,
+        staging: None,
+        compressed,
+        codec_hold: encoder.as_ref().map(|(_, _, hold)| hold.clone()),
+    };
+    let body = if let Some((encoder, window, _hold)) = encoder {
+        Body::from_stream(futures::stream::unfold(
+            TopicEncodedBody::new(body_state, encoder, window),
+            |mut body| async move { body.next().await.map(|result| (result, body)) },
+        ))
+    } else {
+        Body::from_stream(futures::stream::unfold(body_state, |mut body| async move {
             let result = body.next().await;
             result.map(|result| (result, body))
-        },
-    ));
+        }))
+    };
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
+    if compressed {
+        response.headers_mut().insert(
+            header::CONTENT_ENCODING,
+            header::HeaderValue::from_static(compression::ZSTD_ENCODING),
+        );
+        response.headers_mut().insert(
+            header::VARY,
+            header::HeaderValue::from_static("Accept-Encoding"),
+        );
+    }
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static(topic_wire::MEDIA_TYPE),
@@ -1193,6 +1303,219 @@ struct BodyState {
     budget: DomainBudget,
     selection_charge: Option<Arc<c2_mem::MemoryReservation>>,
     staging: Option<Arc<c2_mem::ReusableWindow>>,
+    compressed: bool,
+    codec_hold: Option<Arc<TopicCodecHold>>,
+}
+
+/// The compressed subscriber owns no reader task. It advances the hub only
+/// while Hyper pulls, and charges the in-flight marker to encoded bytes.
+/// `encoder` and `window` are declared before `source` so their memory
+/// reservations drop before `source.codec_hold` notifies `budget_changed`.
+struct TopicEncodedBody {
+    encoder: BudgetedZstdEncoder,
+    window: c2_mem::ReusableWindow,
+    source: BodyState,
+    input: Bytes,
+    item_remaining: u64,
+    expect_data: Option<u64>,
+    data: bool,
+    flush_after_input: bool,
+    finish_after_input: bool,
+    flushing: bool,
+    finishing: bool,
+    ended: bool,
+    #[cfg(test)]
+    domain_id: u64,
+}
+
+impl TopicEncodedBody {
+    fn new(
+        source: BodyState,
+        encoder: BudgetedZstdEncoder,
+        window: c2_mem::ReusableWindow,
+    ) -> Self {
+        #[cfg(test)]
+        let domain_id = source.budget.domain_id();
+        #[cfg(test)]
+        compression::observe(domain_id, compression::Flow::Topic, 1, 0, 0);
+        Self {
+            source,
+            encoder,
+            window,
+            input: Bytes::new(),
+            item_remaining: 0,
+            expect_data: None,
+            data: false,
+            flush_after_input: false,
+            finish_after_input: false,
+            flushing: false,
+            finishing: false,
+            ended: false,
+            #[cfg(test)]
+            domain_id,
+        }
+    }
+
+    fn record_input(&mut self) -> std::io::Result<()> {
+        if let Some(length) = self.expect_data.take() {
+            if self.input.len() as u64 != length || length > self.item_remaining {
+                return Err(std::io::Error::other("invalid topic item fragment"));
+            }
+            self.item_remaining -= length;
+            self.data = true;
+            self.flush_after_input = self.item_remaining == 0;
+            return Ok(());
+        }
+        if self.input.len() < topic_wire::RECORD_HEADER_LEN {
+            return Err(std::io::Error::other("invalid topic record"));
+        }
+        let header = self.input[..topic_wire::RECORD_HEADER_LEN]
+            .try_into()
+            .unwrap();
+        let (kind, length) = topic_wire::decode_header(header).map_err(std::io::Error::other)?;
+        match kind {
+            RecordKind::Ready => {
+                self.data = false;
+                self.flush_after_input = true;
+            }
+            RecordKind::ItemBegin => {
+                if self.input.len() != topic_wire::RECORD_HEADER_LEN + 16 {
+                    return Err(std::io::Error::other("invalid topic item begin"));
+                }
+                self.item_remaining = u64::from_le_bytes(self.input[17..25].try_into().unwrap());
+                self.data = true;
+                self.flush_after_input = self.item_remaining == 0;
+            }
+            RecordKind::ItemData => {
+                if self.input.len() != topic_wire::RECORD_HEADER_LEN {
+                    return Err(std::io::Error::other("invalid topic data header"));
+                }
+                self.data = true;
+                self.expect_data = Some(length);
+            }
+            RecordKind::Terminal => {
+                self.data = false;
+                self.finish_after_input = true;
+            }
+        }
+        Ok(())
+    }
+
+    async fn wait_for_output(&self) -> std::io::Result<()> {
+        loop {
+            let changed = self.source.subscriber.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.source.subscriber.evicted.load(Ordering::Acquire) {
+                return Err(std::io::ErrorKind::ConnectionAborted.into());
+            }
+            if self
+                .source
+                .subscriber
+                .inflight_chunks
+                .load(Ordering::Acquire)
+                == 0
+            {
+                return Ok(());
+            }
+            changed.await;
+        }
+    }
+
+    async fn next(&mut self) -> Option<Result<Bytes, std::io::Error>> {
+        if self.ended {
+            return None;
+        }
+        match self.try_next().await {
+            Ok(Some(bytes)) => Some(Ok(bytes)),
+            Ok(None) => None,
+            Err(error) => {
+                self.ended = true;
+                Some(Err(error))
+            }
+        }
+    }
+
+    async fn try_next(&mut self) -> std::io::Result<Option<Bytes>> {
+        loop {
+            self.wait_for_output().await?;
+            if self.input.is_empty() && !self.flushing && !self.finishing {
+                self.input = Bytes::new();
+                self.input = self
+                    .source
+                    .next()
+                    .await
+                    .ok_or_else(|| std::io::Error::other("topic ended without terminal"))??;
+                self.record_input()?;
+            }
+            let width = self.window.capacity();
+            let slice = self
+                .window
+                .reserve(width)
+                .await
+                .map_err(std::io::Error::other)?;
+            let mut output = Vec::new();
+            output
+                .try_reserve_exact(width as usize)
+                .map_err(std::io::Error::other)?;
+            if output.capacity() as u64 > slice.bytes() {
+                return Err(std::io::Error::other(
+                    "topic zstd output exceeds its window",
+                ));
+            }
+            output.resize(width as usize, 0);
+            let written = if self.flushing {
+                let (written, remaining) = self.encoder.flush(&mut output)?;
+                self.flushing = remaining != 0;
+                written
+            } else if self.finishing {
+                let (written, remaining) = self.encoder.finish(&mut output)?;
+                self.ended = remaining == 0;
+                written
+            } else {
+                let result = self.encoder.run(&self.input, &mut output)?;
+                #[cfg(test)]
+                compression::observe(
+                    self.domain_id,
+                    compression::Flow::Topic,
+                    0,
+                    result.bytes_read as u64,
+                    0,
+                );
+                if result.bytes_written == output.len() {
+                    self.flushing = true;
+                }
+                self.input.advance(result.bytes_read);
+                if self.input.is_empty() {
+                    self.input = Bytes::new();
+                    self.flushing |= std::mem::take(&mut self.flush_after_input);
+                    self.finishing = std::mem::take(&mut self.finish_after_input);
+                }
+                if result.bytes_read == 0 && result.bytes_written == 0 {
+                    return Err(std::io::Error::other("topic zstd encoder made no progress"));
+                }
+                result.bytes_written
+            };
+            if written != 0 {
+                #[cfg(test)]
+                compression::observe(
+                    self.domain_id,
+                    compression::Flow::Topic,
+                    0,
+                    0,
+                    written as u64,
+                );
+                output.truncate(written);
+                return Ok(Some(self.source.held_encoded(
+                    Bytes::from_owner(slice.into_buffer(output)),
+                    self.data,
+                )));
+            }
+            if self.ended {
+                return Ok(None);
+            }
+        }
+    }
 }
 enum BodyPhase {
     Ready,
@@ -1205,6 +1528,7 @@ struct OwnedBytes {
     subscriber: Arc<Subscriber>,
     data: bool,
     _metadata: Option<Arc<c2_mem::MemoryReservation>>,
+    _codec_hold: Option<Arc<TopicCodecHold>>,
 }
 impl AsRef<[u8]> for OwnedBytes {
     fn as_ref(&self) -> &[u8] {
@@ -1250,6 +1574,13 @@ impl BodyState {
     }
 
     fn held(&self, bytes: Bytes, data: bool) -> Bytes {
+        if self.compressed {
+            return bytes;
+        }
+        self.held_encoded(bytes, data)
+    }
+
+    fn held_encoded(&self, bytes: Bytes, data: bool) -> Bytes {
         if data {
             self.subscriber
                 .inflight_chunks
@@ -1260,6 +1591,7 @@ impl BodyState {
             subscriber: self.subscriber.clone(),
             data,
             _metadata: self.selection_charge.clone(),
+            _codec_hold: self.codec_hold.clone(),
         })
     }
     async fn next(&mut self) -> Option<Result<Bytes, std::io::Error>> {
@@ -1302,26 +1634,41 @@ impl BodyState {
                     }
                     let next_chunk = self.subscriber.unsent.lock().front().cloned();
                     if let Some(front) = next_chunk {
-                        let window = self
-                            .staging
-                            .as_ref()
-                            .expect("nonempty frame window")
-                            .clone();
-                        let length = (front.len() - self.front_offset)
-                            .min(usize::try_from(window.capacity()).unwrap_or(usize::MAX));
-                        let slice = match window.reserve(length as u64).await {
-                            Ok(slice) => slice,
-                            Err(error) => return self.abort_incomplete(error.to_string()),
+                        let width = if self.compressed {
+                            usize::try_from(c2_config::CHUNK_SIZE).unwrap_or(usize::MAX)
+                        } else {
+                            usize::try_from(
+                                self.staging
+                                    .as_ref()
+                                    .expect("nonempty frame window")
+                                    .capacity(),
+                            )
+                            .unwrap_or(usize::MAX)
                         };
-                        let mut bytes = Vec::new();
-                        if bytes.try_reserve_exact(length).is_err()
-                            || bytes.capacity() as u64 > slice.bytes()
-                        {
-                            return self.abort_incomplete("topic transport allocation failed");
-                        }
-                        bytes.extend_from_slice(
-                            &front[self.front_offset..self.front_offset + length],
-                        );
+                        let length = (front.len() - self.front_offset).min(width);
+                        let bytes = if self.compressed {
+                            front.slice(self.front_offset..self.front_offset + length)
+                        } else {
+                            let window = self
+                                .staging
+                                .as_ref()
+                                .expect("nonempty frame window")
+                                .clone();
+                            let slice = match window.reserve(length as u64).await {
+                                Ok(slice) => slice,
+                                Err(error) => return self.abort_incomplete(error.to_string()),
+                            };
+                            let mut bytes = Vec::new();
+                            if bytes.try_reserve_exact(length).is_err()
+                                || bytes.capacity() as u64 > slice.bytes()
+                            {
+                                return self.abort_incomplete("topic transport allocation failed");
+                            }
+                            bytes.extend_from_slice(
+                                &front[self.front_offset..self.front_offset + length],
+                            );
+                            Bytes::from_owner(slice.into_buffer(bytes))
+                        };
                         {
                             let mut unsent = self.subscriber.unsent.lock();
                             if self.subscriber.evicted.load(Ordering::Acquire) {
@@ -1334,7 +1681,6 @@ impl BodyState {
                                 self.front_offset = 0;
                             }
                         }
-                        let bytes = Bytes::from_owner(slice.into_buffer(bytes));
                         let length = bytes.len() as u64;
                         self.pending = Some(bytes);
                         return Some(Ok(self.held(
@@ -1513,7 +1859,7 @@ impl BodyState {
                                 }
                             };
                             self.selection_charge = Some(Arc::new(reservation));
-                            if frame.total != 0 {
+                            if frame.total != 0 && !self.compressed {
                                 let memory = self.budget.snapshot().memory;
                                 let available = memory.limit_bytes - memory.used_bytes;
                                 let max_width = c2_config::REMOTE_PAYLOAD_CHUNK_SIZE
@@ -1846,6 +2192,7 @@ async fn drive_remote(
     let shutdown = relay.forwarding.shutdown_token();
     let upstream_wait = hub.inner.lock().upstream_wait.clone();
     let client = relay.peer_client().clone();
+    let codec_tracker = hub.codec_tracker();
     let opened = match tokio::select! {
         biased;
         cause = wait_open_cancel(&upstream_wait, &shutdown) => {
@@ -1853,7 +2200,14 @@ async fn drive_remote(
             return;
         },
         opened = open_remote_upstream(
-            client.clone(), &entry.address, &expected, &topic_name, &metadata
+            client.clone(),
+            &entry.address,
+            &expected,
+            &topic_name,
+            &metadata,
+            relay.forwarding.budget(),
+            entry.max_payload_size,
+            Some(codec_tracker),
         ) => opened,
     } {
         Ok(opened) => opened,
@@ -2009,6 +2363,40 @@ async fn run_source(relay: Arc<RelayState>, hub: Arc<Hub>, mut source: TopicSour
     relay.topics.remove(&hub);
 }
 
+/// Compute one concrete memory/file layout for a frame of `total` bytes within
+/// `(available_memory, available_file)`. Reused for both live allocation and
+/// steady-state feasibility so a frame never waits on memory that cannot even
+/// cover its own file-spill staging window and chunk metadata.
+fn plan_frame_storage(
+    total: u64,
+    available_memory: u64,
+    available_file: u64,
+) -> Result<Option<(u64, u64, u64, bool)>, C2Error> {
+    // Empty frames still retain a frame and history entry, so their
+    // metadata must consume the same bounded relay memory domain.
+    let direct_width = total.min(c2_config::CHUNK_SIZE).max(1);
+    let direct_metadata = frame_metadata_bytes(total, direct_width)?;
+    if total
+        .checked_add(direct_metadata)
+        .is_some_and(|charge| charge <= available_memory)
+    {
+        return Ok(Some((total, direct_width, direct_metadata, false)));
+    }
+    if available_memory == 0 {
+        return Ok(None);
+    }
+    let width = c2_config::CHUNK_SIZE.min(total).min(available_memory / 2);
+    if width == 0 {
+        return Ok(None);
+    }
+    let metadata = frame_metadata_bytes(total, width)?;
+    Ok(width.checked_add(metadata).and_then(|overhead| {
+        let direct = available_memory.checked_sub(overhead)?;
+        let file_bytes = total.saturating_sub(direct);
+        (file_bytes <= available_file).then_some((direct, width, metadata, true))
+    }))
+}
+
 async fn receive_frame(
     budget: &DomainBudget,
     topics: &TopicHubTable,
@@ -2024,7 +2412,7 @@ async fn receive_frame(
     if max_memory == 0 {
         return Err(capacity("relay has no memory for a topic copy window"));
     }
-    if total > max_memory && total > max_memory.saturating_sub(1).saturating_add(max_file) {
+    if plan_frame_storage(total, max_memory, max_file)?.is_none() {
         return Err(capacity(
             "topic frame exceeds relay memory and file spill budgets",
         ));
@@ -2037,30 +2425,7 @@ async fn receive_frame(
         if total > available_memory && hub.evict_history() {
             continue;
         }
-        // Empty frames still retain a frame and history entry, so their
-        // metadata must consume the same bounded relay memory domain.
-        let direct_width = total.min(c2_config::CHUNK_SIZE).max(1);
-        let direct_metadata = frame_metadata_bytes(total, direct_width)?;
-        let plan = if total
-            .checked_add(direct_metadata)
-            .is_some_and(|charge| charge <= available_memory)
-        {
-            Some((total, direct_width, direct_metadata, false))
-        } else if available_memory > 0 {
-            let width = c2_config::CHUNK_SIZE.min(total).min(available_memory / 2);
-            if width == 0 {
-                None
-            } else {
-                let metadata = frame_metadata_bytes(total, width)?;
-                width.checked_add(metadata).and_then(|overhead| {
-                    let direct = available_memory.checked_sub(overhead)?;
-                    let file_bytes = total.saturating_sub(direct);
-                    (file_bytes <= available_file).then_some((direct, width, metadata, true))
-                })
-            }
-        } else {
-            None
-        };
+        let plan = plan_frame_storage(total, available_memory, available_file)?;
         if let Some((memory_data, width, metadata_bytes, file_backed)) = plan {
             let memory_charge = memory_data
                 .checked_add(metadata_bytes)
@@ -2117,21 +2482,19 @@ async fn receive_frame(
             tokio::task::yield_now().await;
             continue;
         }
-        // Other live topics retain their latest frame until they advance. If
-        // those retained backings leave too little total capacity even after
-        // every transient allocation is gone, waiting cannot make progress.
+        // Other live topics retain their latest frame until they advance, and
+        // live topic codecs retain their workspace until the subscription ends.
+        // If those retained backings leave no valid layout even after every
+        // transient allocation drains, waiting cannot make progress.
         let minimum_metadata =
             frame_metadata_bytes(total, total.min(c2_config::CHUNK_SIZE).max(1))?;
         let (retained_memory, retained_file) = *hub.latest_budgets.totals.lock();
-        let usable_memory = max_memory.saturating_sub(retained_memory);
+        let codec_memory = hub.latest_budgets.codec_bytes.load(Ordering::Acquire);
+        let usable_memory = max_memory
+            .saturating_sub(retained_memory)
+            .saturating_sub(codec_memory);
         let usable_file = max_file.saturating_sub(retained_file);
-        if usable_memory == 0
-            || (total.saturating_add(minimum_metadata) > usable_memory
-                && total
-                    > usable_memory
-                        .saturating_sub(minimum_metadata.saturating_add(1))
-                        .saturating_add(usable_file))
-        {
+        if plan_frame_storage(total, usable_memory, usable_file)?.is_none() {
             return Err(capacity("other active topics retain the relay budget"));
         }
         let minimum_memory = if available_file == 0 {
@@ -2598,6 +2961,8 @@ mod tests {
             budget: domain.budget().clone(),
             selection_charge: None,
             staging: None,
+            compressed: false,
+            codec_hold: None,
         }
     }
 
@@ -3430,7 +3795,11 @@ mod tests {
             .unwrap();
         assert_eq!(ready.as_ref(), topic_wire::ready(1).unwrap());
 
-        assert!(state.forwarding.cancel_stream(&token, CancelCause::Consumer));
+        assert!(
+            state
+                .forwarding
+                .cancel_stream(&token, CancelCause::Consumer)
+        );
         let bytes = tokio::time::timeout(WAIT, body.next())
             .await
             .unwrap()
@@ -3464,5 +3833,22 @@ mod tests {
         assert_eq!(hub_terminal.details["cause"], "consumer_cancelled");
 
         origin_task.abort();
+    }
+
+    #[test]
+    fn plan_frame_storage_rejects_infeasible_file_spill_and_empty_frame() {
+        // When remaining memory cannot even hold file-spill staging + metadata,
+        // planning must report None instead of letting receive_frame wait forever.
+        assert!(
+            plan_frame_storage(64 * 1024, 1024, 8 * 1024 * 1024)
+                .unwrap()
+                .is_none()
+        );
+        assert!(plan_frame_storage(0, 1, 8 * 1024 * 1024).unwrap().is_none());
+        assert!(plan_frame_storage(0, 4096, 0).unwrap().is_some());
+        let spilled = plan_frame_storage(1024 * 1024, 256 * 1024, 1024 * 1024)
+            .unwrap()
+            .expect("sufficient staging + file budget must plan");
+        assert!(spilled.3, "expected file-backed plan");
     }
 }

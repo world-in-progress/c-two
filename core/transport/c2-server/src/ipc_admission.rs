@@ -695,7 +695,13 @@ fn commit(
     } else {
         None
     };
-    let admitted = admit_execution(server, request, method, open.generation);
+    let admitted = admit_execution(
+        server,
+        request,
+        method,
+        open.generation,
+        chunk_request.is_some(),
+    );
     let (pending_permit, keyed) = match admitted {
         Ok(admitted) => admitted,
         Err(error) => {
@@ -759,12 +765,15 @@ fn admit_execution(
     request: &HookRequest,
     method: u16,
     generation: u64,
+    deferred: bool,
 ) -> Result<(Option<SchedulerPendingPermit>, Option<KeyedCall>), C2Error> {
+    let scheduler = &request.route.scheduler;
     let reserve = || {
-        request
-            .route
-            .scheduler
-            .reserve_pending_in_generation(method, generation)
+        if deferred {
+            scheduler.reserve_pending_deferred_in_generation(method, generation)
+        } else {
+            scheduler.reserve_pending_in_generation(method, generation)
+        }
     };
     let admission_error = |error| route_admission_error(RouteAdmissionError::Acquire(error));
     let Some(call_id) = &request.call_id else {

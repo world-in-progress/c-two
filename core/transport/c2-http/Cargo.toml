@@ -31,6 +31,7 @@ relay = [
     "dep:getrandom",
     "dep:iroh",
     "dep:iroh-relay",
+    "dep:zstd",
 ]
 
 [dependencies]
@@ -70,6 +71,7 @@ tower = { version = "0.5", features = ["util"], optional = true }
 hyper = { version = "1", features = ["client", "server", "http1"], optional = true }
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "fast-apple-datapath"], optional = true }
 iroh-relay = { version = "=1.5.0", default-features = false, features = ["server", "tls-ring"], optional = true }
+zstd = { version = "0.13", default-features = false, features = ["experimental"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 http-body-util = { version = "0.1", optional = true }
 rustls-pki-types = { version = "1", optional = true }

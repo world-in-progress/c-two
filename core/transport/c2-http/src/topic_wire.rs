@@ -4,7 +4,8 @@ use c2_error::C2Error;
 
 pub const MEDIA_TYPE: &str = "application/vnd.c-two.topic-stream;version=2";
 pub const RECORD_HEADER_LEN: usize = 9;
-pub const MAX_TERMINAL_PAYLOAD_BYTES: u64 = c2_wire::rpc::MAX_CALL_END_PAYLOAD_BYTES;
+pub const MAX_TERMINAL_PAYLOAD_BYTES: u64 =
+    (1 + 8 + c2_wire::rpc::MAX_INLINE_CALL_END_ERROR_BYTES) as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -106,6 +107,16 @@ pub fn decode_terminal(payload: &[u8]) -> Result<Terminal, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_header_limits_the_declared_payload() {
+        let limit = 9 + c2_wire::rpc::MAX_INLINE_CALL_END_ERROR_BYTES as u64;
+        assert_eq!(
+            decode_header(header(RecordKind::Terminal, limit)),
+            Ok((RecordKind::Terminal, limit)),
+        );
+        assert!(decode_header(header(RecordKind::Terminal, limit + 1)).is_err());
+    }
+
     #[test]
     fn records_roundtrip_and_reject_invalid_shapes() {
         let r = ready(1).unwrap();

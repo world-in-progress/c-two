@@ -338,6 +338,112 @@ pub struct PeerSnapshot {
     pub status: PeerStatus,
 }
 
+/// Logical mesh lane of an active iroh connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerConnectionLane {
+    Control,
+    Data,
+}
+
+impl PeerConnectionLane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Data => "data",
+        }
+    }
+}
+
+/// Whether this relay initiated or accepted an active iroh connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerConnectionSide {
+    Initiator,
+    Responder,
+}
+
+impl PeerConnectionSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Initiator => "initiator",
+            Self::Responder => "responder",
+        }
+    }
+}
+
+/// Selected transport path category for an active iroh connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerPathKind {
+    DirectIpv4,
+    DirectIpv6,
+    Bridge,
+    Other,
+}
+
+impl PeerPathKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectIpv4 => "direct_ipv4",
+            Self::DirectIpv6 => "direct_ipv6",
+            Self::Bridge => "bridge",
+            Self::Other => "other",
+        }
+    }
+}
+
+fn deserialize_non_negative_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f64::deserialize(deserializer)?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(serde::de::Error::custom(
+            "expected finite non-negative number",
+        ));
+    }
+    Ok(value)
+}
+
+/// Selected path statistics sampled from a live iroh connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerPathDiagnostics {
+    pub path_id: u32,
+    pub kind: PeerPathKind,
+    #[serde(deserialize_with = "deserialize_non_negative_f64")]
+    pub rtt_ms: f64,
+    pub cwnd_bytes: u64,
+    pub current_mtu: u16,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub sent_bytes: u64,
+}
+
+/// Read-only diagnostics for one live admitted iroh connection to a peer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConnectionDiagnostics {
+    pub lane: PeerConnectionLane,
+    pub connection_id: usize,
+    pub side: PeerConnectionSide,
+    #[serde(default)]
+    pub selected_path: Option<PeerPathDiagnostics>,
+}
+
+/// Local-only `/_peers` view combining mesh membership with live transport diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalPeerView {
+    pub relay_id: String,
+    pub address: PeerAddress,
+    pub route_count: u32,
+    pub status: PeerStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<PeerConnectionDiagnostics>,
+}
+
 pub type RouteDigestHash = String;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -813,9 +919,9 @@ mod tests {
     }
 
     #[test]
-    fn full_sync_ten_rejects_other_versions_and_retired_fields() {
+    fn full_sync_eleven_rejects_other_versions_and_retired_fields() {
         let envelope = FullSyncEnvelope {
-            protocol_version: 9,
+            protocol_version: 10,
             sender_relay_id: "relay-a".into(),
             snapshot: FullSyncSnapshot::from_internal(FullSync {
                 routes: vec![local_route("grid")],
@@ -832,17 +938,17 @@ mod tests {
         assert!(matches!(
             ValidatedFullSync::try_from(envelope.clone()),
             Err(FullSyncValidationError::UnsupportedRouteSnapshotVersion {
-                got: 9,
-                supported: 10
+                got: 10,
+                supported: 11
             })
         ));
         let mut future = envelope.clone();
-        future.protocol_version = 11;
+        future.protocol_version = 12;
         assert!(matches!(
             ValidatedFullSync::try_from(future),
             Err(FullSyncValidationError::UnsupportedRouteSnapshotVersion {
-                got: 11,
-                supported: 10
+                got: 12,
+                supported: 11
             })
         ));
         let mut current = serde_json::to_value(envelope).unwrap();

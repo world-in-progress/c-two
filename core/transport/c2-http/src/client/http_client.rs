@@ -417,7 +417,7 @@ impl HttpClient {
             self.base_url.clone(),
             token,
             budget.clone(),
-            crate::stream_wire::MAX_TERMINAL_PAYLOAD_BYTES,
+            c2_wire::rpc::MAX_CALL_END_PAYLOAD_BYTES,
             completion_owner,
             cancellation,
         ))

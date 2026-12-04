@@ -1,6 +1,6 @@
 # IPC RPC handshake, version preamble and call records
 
-IPC 18 adds keyed unary submission, recovery, independent call outcome queries, compact sorted `CallMetadata`, server-ACK `CAP_ADMISSION_HOOK`, 16-byte `READY`, and the `AdmitTopic` / `AdmitTopicResult` record pair. It keeps the 25-byte version preamble, 16-byte frame header and SHM 4, and pairs with C/FFI ABI 10. The current relay protocol is Mesh 10. [ADR 0006](../decisions/0006-post-dispatch-outcome-and-dedup.md), [ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md), [ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)
+IPC 18 adds keyed unary submission, recovery, independent call outcome queries, compact sorted `CallMetadata`, server-ACK `CAP_ADMISSION_HOOK`, 16-byte `READY`, and the `AdmitTopic` / `AdmitTopicResult` record pair. It keeps the 25-byte version preamble, 16-byte frame header and SHM 4, and pairs with C/FFI ABI 10. The current relay protocol is Mesh 11. [ADR 0006](../decisions/0006-post-dispatch-outcome-and-dedup.md), [ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md), [ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)
 
 IPC 18 accepts only its own handshake version. The fixed preamble dates to IPC 14 in C-Two 0.10.0. [Compatibility](#compatibility), [0.10.0 release notes](../releases/0.10.0.md), [preamble acceptance record](../acceptance/2026-10-26-ipc14-version-diagnostics-acceptance.md)
 
