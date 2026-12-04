@@ -21,6 +21,7 @@ use crate::core_ffi::{
     PyCoreResponse, deferred_plan_len, materialize_deferred_plan, python_error_to_c2,
     write_deferred_range,
 };
+use crate::python_owner::PythonOwned;
 
 #[pyclass(name = "CoreResponseStream", frozen, skip_from_py_object)]
 pub(crate) struct PyCoreResponseStream {
@@ -89,40 +90,53 @@ impl PyCoreResponseStream {
 }
 
 pub(crate) struct PyEncodedStream {
-    pub(crate) iterator: Py<PyAny>,
+    iterator: PythonOwned<Py<PyAny>>,
+}
+
+impl PyEncodedStream {
+    pub(crate) fn new(iterator: Py<PyAny>) -> Self {
+        Self {
+            iterator: PythonOwned::new(iterator),
+        }
+    }
 }
 
 struct PyObjectStream {
-    iterator: Py<PyAny>,
+    iterator: PythonOwned<Py<PyAny>>,
 }
 
-impl c2_core::LocalObjectStream<Py<PyAny>> for PyObjectStream {
-    fn step(&mut self) -> Result<Option<Py<PyAny>>, C2Error> {
+impl c2_core::LocalObjectStream<PythonOwned<Py<PyAny>>> for PyObjectStream {
+    fn step(&mut self) -> Result<Option<PythonOwned<Py<PyAny>>>, C2Error> {
         Python::attach(|py| {
             let item = self
                 .iterator
+                .get()
                 .call_method0(py, "step")
                 .map_err(|error| python_error_to_c2(py, error))?;
             let (present, value): (bool, Py<PyAny>) = item
                 .extract(py)
                 .map_err(|error| python_error_to_c2(py, error))?;
-            Ok(present.then_some(value))
+            Ok(present.then(|| PythonOwned::new(value)))
         })
     }
 
     fn finish(self: Box<Self>) -> Result<(), C2Error> {
         Python::attach(|py| {
-            self.iterator
+            let result = self
+                .iterator
+                .get()
                 .call_method0(py, "close")
                 .map(|_| ())
-                .map_err(|error| python_error_to_c2(py, error))
+                .map_err(|error| python_error_to_c2(py, error));
+            drop(self);
+            result
         })
     }
 }
 
 #[pyclass(name = "CoreLocalResponseStream", frozen, skip_from_py_object)]
 pub(crate) struct PyCoreLocalResponseStream {
-    inner: c2_core::CoreLocalResponseStream<Py<PyAny>>,
+    inner: c2_core::CoreLocalResponseStream<PythonOwned<Py<PyAny>>>,
 }
 
 impl PyCoreLocalResponseStream {
@@ -132,15 +146,20 @@ impl PyCoreLocalResponseStream {
         method_index: u16,
         factory: Py<PyAny>,
     ) -> PyResult<Self> {
+        let factory = PythonOwned::new(factory);
         let inner = py
             .detach(move || {
                 route.open_local_stream(method_index, move || {
                     Python::attach(|py| {
                         let iterator = factory
+                            .get()
                             .call0(py)
                             .map_err(|error| python_error_to_c2(py, error))?;
-                        Ok(Box::new(PyObjectStream { iterator })
-                            as Box<dyn c2_core::LocalObjectStream<Py<PyAny>>>)
+                        drop(factory);
+                        Ok(Box::new(PyObjectStream {
+                            iterator: PythonOwned::new(iterator),
+                        })
+                            as Box<dyn c2_core::LocalObjectStream<PythonOwned<Py<PyAny>>>>)
                     })
                 })
             })
@@ -157,7 +176,7 @@ impl PyCoreLocalResponseStream {
             .detach(|| self.inner.next_item())
             .map_err(core_error_to_py)?
         {
-            Some(item) => Ok((true, item)),
+            Some(item) => Ok((true, item.into_inner())),
             None => Ok((false, py.None())),
         }
     }
@@ -189,6 +208,7 @@ impl EncodedStream for PyEncodedStream {
         Python::attach(|py| {
             let item = self
                 .iterator
+                .get()
                 .call_method0(py, "step")
                 .map_err(|error| python_error_to_c2(py, error))?;
             let (present, value): (bool, Py<PyAny>) = item
@@ -205,17 +225,21 @@ impl EncodedStream for PyEncodedStream {
 
     fn finish(self: Box<Self>) -> Result<(), C2Error> {
         Python::attach(|py| {
-            self.iterator
+            let result = self
+                .iterator
+                .get()
                 .call_method0(py, "close")
                 .map(|_| ())
-                .map_err(|error| python_error_to_c2(py, error))
+                .map_err(|error| python_error_to_c2(py, error));
+            drop(self);
+            result
         })
     }
 }
 
 struct FastDbView {
     buffer: Option<PyBuffer<u8>>,
-    view: Py<PyMemoryView>,
+    view: Option<Py<PyMemoryView>>,
     data: *const u8,
     len: usize,
 }
@@ -255,27 +279,43 @@ impl FastDbView {
             data: buffer.buf_ptr().cast(),
             len: buffer.len_bytes(),
             buffer: Some(buffer),
-            view: view.clone().unbind(),
+            view: Some(view.clone().unbind()),
         })
     }
 }
 
 impl Drop for FastDbView {
     fn drop(&mut self) {
-        Python::attach(|py| {
-            drop(self.buffer.take());
-            if let Err(error) = self.view.call_method0(py, "release") {
-                error.write_unraisable(py, Some(self.view.bind(py).as_any()));
+        let mut buffer = self.buffer.take();
+        let mut view = self.view.take();
+        if c2_config::is_forked_child() {
+            std::mem::forget(buffer);
+            std::mem::forget(view);
+            return;
+        }
+        let _ = Python::try_attach(|py| {
+            drop(buffer.take());
+            if let Some(view) = view.take() {
+                if let Err(error) = view.call_method0(py, "release") {
+                    error.write_unraisable(py, Some(view.bind(py).as_any()));
+                }
+                drop(view);
             }
         });
+        if let Some(buffer) = buffer {
+            std::mem::forget(buffer);
+        }
+        if let Some(view) = view {
+            std::mem::forget(view);
+        }
     }
 }
 
 enum PyStreamItem {
-    Bytes(PyBackedBytes),
+    Bytes(PythonOwned<PyBackedBytes>),
     FastDb(FastDbView),
     Plan {
-        plan: Py<PyAny>,
+        plan: PythonOwned<Py<PyAny>>,
         len: usize,
         materialized: Mutex<Option<Vec<u8>>>,
     },
@@ -284,7 +324,7 @@ enum PyStreamItem {
 impl PyStreamItem {
     fn new(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(bytes) = value.cast_exact::<PyBytes>() {
-            return Ok(Self::Bytes(bytes.clone().into()));
+            return Ok(Self::Bytes(PythonOwned::new(bytes.clone().into())));
         }
         if let Ok(view) = value.cast_exact::<PyMemoryView>() {
             return FastDbView::new(view).map(Self::FastDb);
@@ -292,7 +332,7 @@ impl PyStreamItem {
         let len = deferred_plan_len(value)?
             .ok_or_else(|| PyValueError::new_err("invalid serialized stream item"))?;
         Ok(Self::Plan {
-            plan: value.clone().unbind(),
+            plan: PythonOwned::new(value.clone().unbind()),
             len,
             materialized: Mutex::new(None),
         })
@@ -302,7 +342,7 @@ impl PyStreamItem {
 impl EncodedStreamItem for PyStreamItem {
     fn len(&self) -> usize {
         match self {
-            Self::Bytes(bytes) => bytes.len(),
+            Self::Bytes(bytes) => bytes.get().len(),
             Self::FastDb(view) => view.len,
             Self::Plan { len, .. } => *len,
         }
@@ -311,7 +351,7 @@ impl EncodedStreamItem for PyStreamItem {
     fn write_range(&self, offset: usize, destination: &mut [u8]) -> Result<(), C2Error> {
         let end = offset + destination.len();
         match self {
-            Self::Bytes(bytes) => destination.copy_from_slice(&bytes[offset..end]),
+            Self::Bytes(bytes) => destination.copy_from_slice(&bytes.get()[offset..end]),
             Self::FastDb(view) => {
                 // SAFETY: the live Py_buffer holds the immutable FastDB pin.
                 let bytes = unsafe { std::slice::from_raw_parts(view.data, view.len) };
@@ -323,7 +363,7 @@ impl EncodedStreamItem for PyStreamItem {
                 materialized,
             } => {
                 Python::attach(|py| {
-                    let plan = plan.bind(py);
+                    let plan = plan.get().bind(py);
                     let result = if offset == 0 && end == *len {
                         write_deferred_range(plan, destination)
                     } else {
@@ -377,14 +417,14 @@ mod tests {
                 c"item_bytes_test",
             )
             .unwrap();
-            let mut stream = PyEncodedStream {
-                iterator: module
+            let mut stream = PyEncodedStream::new(
+                module
                     .getattr("Iterator")
                     .unwrap()
                     .call0()
                     .unwrap()
                     .unbind(),
-            };
+            );
             let item = stream.step().unwrap().unwrap();
             assert_eq!(item.len(), 8);
             let (done, received) = mpsc::channel();
@@ -447,6 +487,8 @@ view = payload.memoryview()
             // cannot release the pin.
             assert!(view.call_method0(py, "tobytes").is_err());
             payload.call_method0(py, "invalidate").unwrap();
+            drop(view);
+            drop(payload);
         });
     }
 
@@ -558,6 +600,7 @@ def dispatch(route, method, request):
                             .call_method1(py, "check", (label, precision))
                             .unwrap();
                     }
+                    drop(module);
                 })
             }));
         }
@@ -586,6 +629,7 @@ def dispatch(route, method, request):
             assert_eq!(visits[0].1, visits[1].1);
             assert_ne!(visits[1].1, visits[2].1);
             assert_eq!(visits[0].1, visits[3].1);
+            drop(module);
         });
     }
 }

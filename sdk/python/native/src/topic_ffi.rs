@@ -65,9 +65,9 @@ impl PyTopicPublisher {
         if let Ok(bytes) = payload.cast_exact::<PyBytes>() {
             let owner = PyBackedBytes::from(bytes.clone());
             let publisher = self.inner.clone();
-            return py
-                .detach(move || publisher.publish_bytes(&owner))
-                .map_err(core_error_to_py);
+            let result = py.detach(|| publisher.publish_bytes(&owner));
+            drop(owner);
+            return result.map_err(core_error_to_py);
         }
         let plan_len = deferred_plan_len(payload)?;
         let len = match plan_len {
