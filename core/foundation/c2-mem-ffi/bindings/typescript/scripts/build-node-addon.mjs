@@ -13,8 +13,10 @@ const crateRoot = resolve(packageRoot, '..', '..');
 const source = resolve(packageRoot, 'native', 'node_c2_mem_ffi_loader.c');
 const distNative = resolve(packageRoot, 'dist', 'native');
 const output = resolve(distNative, 'c2_mem_ffi_node.node');
-const nodeInclude = resolve(process.execPath, '..', '..', 'include', 'node');
 const c2MemFfiInclude = resolve(crateRoot, 'include');
+const require = createRequire(import.meta.url);
+const nodeApiHeaders = require('node-api-headers');
+const nodeApiInclude = nodeApiHeaders.include_dir;
 
 mkdirSync(distNative, { recursive: true });
 
@@ -44,18 +46,64 @@ const libraryName = nativeLibraryName();
 copyFileSync(resolve(targetDirectory, 'debug', libraryName), resolve(distNative, libraryName));
 
 if (process.platform === 'win32') {
-  // node-gyp resolves the matching Node headers/import library and MSVC tools.
-  const require = createRequire(import.meta.url);
-  const nodeGyp = require.resolve('node-gyp/bin/node-gyp.js');
-  const result = spawnSync(process.execPath, [nodeGyp, 'rebuild', '--release'], {
-    cwd: packageRoot,
-    stdio: 'inherit',
-  });
-  if (result.error || result.status !== 0) {
-    console.error(result.error?.message ?? `node-gyp failed with exit ${result.status}`);
-    process.exit(result.status ?? 1);
+  const msvcMachines = { x64: 'X64', arm64: 'ARM64', ia32: 'X86' };
+  const machine = msvcMachines[process.arch];
+  if (!machine) {
+    console.error(`Unsupported Windows architecture for MSVC Node-API build: ${process.arch}`);
+    process.exit(1);
   }
-  copyFileSync(resolve(packageRoot, 'build', 'Release', 'c2_mem_ffi_node.node'), output);
+  const buildDir = resolve(packageRoot, 'build', 'node-api');
+  mkdirSync(buildDir, { recursive: true });
+  const nodeApiLib = resolve(buildDir, 'node_api.lib');
+  const objFile = resolve(buildDir, 'node_c2_mem_ffi_loader.obj');
+  const implibFile = resolve(buildDir, 'c2_mem_ffi_node.lib');
+
+  const runMsvc = (tool, args) => {
+    const result = spawnSync(tool, args, {
+      cwd: packageRoot,
+      stdio: 'inherit',
+    });
+    if (result.error) {
+      if (result.error.code === 'ENOENT') {
+        console.error(
+          `MSVC ${tool} not found on PATH; run from a Visual Studio Developer shell for ${process.arch}.`,
+        );
+      } else {
+        console.error(result.error.message);
+      }
+      process.exit(1);
+    }
+    if (result.status !== 0) {
+      console.error(`${tool} failed with exit ${result.status}`);
+      process.exit(result.status ?? 1);
+    }
+  };
+
+  runMsvc('lib.exe', [
+    '/NOLOGO',
+    `/DEF:${nodeApiHeaders.def_paths.node_api_def}`,
+    `/MACHINE:${machine}`,
+    `/OUT:${nodeApiLib}`,
+  ]);
+  runMsvc('cl.exe', [
+    '/nologo',
+    '/std:c11',
+    '/O2',
+    '/LD',
+    '/MD',
+    '/we4133',
+    '/DBUILDING_NODE_EXTENSION',
+    '/DNAPI_VERSION=10',
+    `/I${nodeApiInclude}`,
+    `/I${c2MemFfiInclude}`,
+    `/Fo:${objFile}`,
+    `/Fe:${output}`,
+    source,
+    '/link',
+    `/MACHINE:${machine}`,
+    `/IMPLIB:${implibFile}`,
+    nodeApiLib,
+  ]);
   process.exit(0);
 }
 
@@ -66,8 +114,9 @@ const args = [
   '-O2',
   '-fPIC',
   '-shared',
-  `-I${nodeInclude}`,
+  `-I${nodeApiInclude}`,
   `-I${c2MemFfiInclude}`,
+  '-DBUILDING_NODE_EXTENSION',
   '-DNAPI_VERSION=10',
   source,
   '-o',
