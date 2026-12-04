@@ -96,27 +96,39 @@ struct LatestBudgets {
 /// Topic codec reservations can live for the entire subscription. Track them
 /// separately from transient frame memory so frame admission never waits for
 /// capacity that the same active topic needs in order to make progress.
-struct TopicCodecHold {
+pub(super) struct TopicCodecHold {
     ledger: Arc<LatestBudgets>,
     changed: Arc<Notify>,
     bytes: u64,
 }
 
-impl TopicCodecHold {
-    fn new(hub: &Hub, bytes: u64) -> Option<Arc<Self>> {
-        hub.latest_budgets
+#[derive(Clone)]
+pub(crate) struct TopicCodecTracker {
+    ledger: Arc<LatestBudgets>,
+    changed: Arc<Notify>,
+}
+
+impl TopicCodecTracker {
+    pub(super) fn track(&self, bytes: u64) -> Option<Arc<TopicCodecHold>> {
+        self.ledger
             .codec_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes)
             })
             .ok()?;
-        hub.budget_changed.notify_waiters();
-        hub.budget_changed.notify_one();
-        Some(Arc::new(Self {
-            ledger: hub.latest_budgets.clone(),
-            changed: hub.budget_changed.clone(),
+        self.changed.notify_waiters();
+        self.changed.notify_one();
+        Some(Arc::new(TopicCodecHold {
+            ledger: self.ledger.clone(),
+            changed: self.changed.clone(),
             bytes,
         }))
+    }
+}
+
+impl TopicCodecHold {
+    fn new(hub: &Hub, bytes: u64) -> Option<Arc<Self>> {
+        hub.codec_tracker().track(bytes)
     }
 }
 
@@ -802,6 +814,12 @@ impl Hub {
         let state = self.inner.lock();
         state.last_abandoned || (state.closing && state.close_cause != Some(CancelCause::Lifecycle))
     }
+    fn codec_tracker(&self) -> TopicCodecTracker {
+        TopicCodecTracker {
+            ledger: self.latest_budgets.clone(),
+            changed: self.budget_changed.clone(),
+        }
+    }
     fn evict_history(&self) -> bool {
         let old = {
             let mut state = self.inner.lock();
@@ -1189,10 +1207,10 @@ where
     });
     let encoder = compress
         .then(|| {
-            let bytes = compression::encoder_reservation_bytes()?;
-            let hold = TopicCodecHold::new(&hub, bytes)?;
             let mut guard = compression::reserve_encoder(state.forwarding.budget())?;
+            let bytes = guard.bytes();
             let (encoder, window) = compression::encoder_parts(&mut guard).ok()?;
+            let hold = TopicCodecHold::new(&hub, bytes)?;
             Some((encoder, window, hold))
         })
         .flatten();
@@ -1291,10 +1309,12 @@ struct BodyState {
 
 /// The compressed subscriber owns no reader task. It advances the hub only
 /// while Hyper pulls, and charges the in-flight marker to encoded bytes.
+/// `encoder` and `window` are declared before `source` so their memory
+/// reservations drop before `source.codec_hold` notifies `budget_changed`.
 struct TopicEncodedBody {
-    source: BodyState,
     encoder: BudgetedZstdEncoder,
     window: c2_mem::ReusableWindow,
+    source: BodyState,
     input: Bytes,
     item_remaining: u64,
     expect_data: Option<u64>,
@@ -2172,11 +2192,7 @@ async fn drive_remote(
     let shutdown = relay.forwarding.shutdown_token();
     let upstream_wait = hub.inner.lock().upstream_wait.clone();
     let client = relay.peer_client().clone();
-    let inbound_codec = if client.uses_iroh(&entry.address) {
-        compression::decoder_reservation_bytes().and_then(|bytes| TopicCodecHold::new(&hub, bytes))
-    } else {
-        None
-    };
+    let codec_tracker = hub.codec_tracker();
     let opened = match tokio::select! {
         biased;
         cause = wait_open_cancel(&upstream_wait, &shutdown) => {
@@ -2184,7 +2200,14 @@ async fn drive_remote(
             return;
         },
         opened = open_remote_upstream(
-            client.clone(), &entry.address, &expected, &topic_name, &metadata, relay.forwarding.budget(), entry.max_payload_size
+            client.clone(),
+            &entry.address,
+            &expected,
+            &topic_name,
+            &metadata,
+            relay.forwarding.budget(),
+            entry.max_payload_size,
+            Some(codec_tracker),
         ) => opened,
     } {
         Ok(opened) => opened,
@@ -2194,7 +2217,6 @@ async fn drive_remote(
         }
     };
     let mut source = opened.source;
-    let inbound_codec = source.is_compressed().then_some(inbound_codec).flatten();
     if !relay.peer_entry_matches(&entry) {
         source.cancel_handle().cancel(CancelCause::Consumer);
         let _ = source.completion().await;
@@ -2226,7 +2248,6 @@ async fn drive_remote(
         requires_admission: opened.requires_admission,
     }));
     run_source(relay, hub, TopicSource::Http(source)).await;
-    drop(inbound_codec);
 }
 
 /// The shared upstream loop of one hub: copy each frame into the relay's
@@ -2342,6 +2363,40 @@ async fn run_source(relay: Arc<RelayState>, hub: Arc<Hub>, mut source: TopicSour
     relay.topics.remove(&hub);
 }
 
+/// Compute one concrete memory/file layout for a frame of `total` bytes within
+/// `(available_memory, available_file)`. Reused for both live allocation and
+/// steady-state feasibility so a frame never waits on memory that cannot even
+/// cover its own file-spill staging window and chunk metadata.
+fn plan_frame_storage(
+    total: u64,
+    available_memory: u64,
+    available_file: u64,
+) -> Result<Option<(u64, u64, u64, bool)>, C2Error> {
+    // Empty frames still retain a frame and history entry, so their
+    // metadata must consume the same bounded relay memory domain.
+    let direct_width = total.min(c2_config::CHUNK_SIZE).max(1);
+    let direct_metadata = frame_metadata_bytes(total, direct_width)?;
+    if total
+        .checked_add(direct_metadata)
+        .is_some_and(|charge| charge <= available_memory)
+    {
+        return Ok(Some((total, direct_width, direct_metadata, false)));
+    }
+    if available_memory == 0 {
+        return Ok(None);
+    }
+    let width = c2_config::CHUNK_SIZE.min(total).min(available_memory / 2);
+    if width == 0 {
+        return Ok(None);
+    }
+    let metadata = frame_metadata_bytes(total, width)?;
+    Ok(width.checked_add(metadata).and_then(|overhead| {
+        let direct = available_memory.checked_sub(overhead)?;
+        let file_bytes = total.saturating_sub(direct);
+        (file_bytes <= available_file).then_some((direct, width, metadata, true))
+    }))
+}
+
 async fn receive_frame(
     budget: &DomainBudget,
     topics: &TopicHubTable,
@@ -2357,7 +2412,7 @@ async fn receive_frame(
     if max_memory == 0 {
         return Err(capacity("relay has no memory for a topic copy window"));
     }
-    if total > max_memory && total > max_memory.saturating_sub(1).saturating_add(max_file) {
+    if plan_frame_storage(total, max_memory, max_file)?.is_none() {
         return Err(capacity(
             "topic frame exceeds relay memory and file spill budgets",
         ));
@@ -2370,30 +2425,7 @@ async fn receive_frame(
         if total > available_memory && hub.evict_history() {
             continue;
         }
-        // Empty frames still retain a frame and history entry, so their
-        // metadata must consume the same bounded relay memory domain.
-        let direct_width = total.min(c2_config::CHUNK_SIZE).max(1);
-        let direct_metadata = frame_metadata_bytes(total, direct_width)?;
-        let plan = if total
-            .checked_add(direct_metadata)
-            .is_some_and(|charge| charge <= available_memory)
-        {
-            Some((total, direct_width, direct_metadata, false))
-        } else if available_memory > 0 {
-            let width = c2_config::CHUNK_SIZE.min(total).min(available_memory / 2);
-            if width == 0 {
-                None
-            } else {
-                let metadata = frame_metadata_bytes(total, width)?;
-                width.checked_add(metadata).and_then(|overhead| {
-                    let direct = available_memory.checked_sub(overhead)?;
-                    let file_bytes = total.saturating_sub(direct);
-                    (file_bytes <= available_file).then_some((direct, width, metadata, true))
-                })
-            }
-        } else {
-            None
-        };
+        let plan = plan_frame_storage(total, available_memory, available_file)?;
         if let Some((memory_data, width, metadata_bytes, file_backed)) = plan {
             let memory_charge = memory_data
                 .checked_add(metadata_bytes)
@@ -2450,9 +2482,10 @@ async fn receive_frame(
             tokio::task::yield_now().await;
             continue;
         }
-        // Other live topics retain their latest frame until they advance. If
-        // those retained backings leave too little total capacity even after
-        // every transient allocation is gone, waiting cannot make progress.
+        // Other live topics retain their latest frame until they advance, and
+        // live topic codecs retain their workspace until the subscription ends.
+        // If those retained backings leave no valid layout even after every
+        // transient allocation drains, waiting cannot make progress.
         let minimum_metadata =
             frame_metadata_bytes(total, total.min(c2_config::CHUNK_SIZE).max(1))?;
         let (retained_memory, retained_file) = *hub.latest_budgets.totals.lock();
@@ -2461,13 +2494,7 @@ async fn receive_frame(
             .saturating_sub(retained_memory)
             .saturating_sub(codec_memory);
         let usable_file = max_file.saturating_sub(retained_file);
-        if usable_memory == 0
-            || (total.saturating_add(minimum_metadata) > usable_memory
-                && total
-                    > usable_memory
-                        .saturating_sub(minimum_metadata.saturating_add(1))
-                        .saturating_add(usable_file))
-        {
+        if plan_frame_storage(total, usable_memory, usable_file)?.is_none() {
             return Err(capacity("other active topics retain the relay budget"));
         }
         let minimum_memory = if available_file == 0 {
@@ -3806,5 +3833,22 @@ mod tests {
         assert_eq!(hub_terminal.details["cause"], "consumer_cancelled");
 
         origin_task.abort();
+    }
+
+    #[test]
+    fn plan_frame_storage_rejects_infeasible_file_spill_and_empty_frame() {
+        // When remaining memory cannot even hold file-spill staging + metadata,
+        // planning must report None instead of letting receive_frame wait forever.
+        assert!(
+            plan_frame_storage(64 * 1024, 1024, 8 * 1024 * 1024)
+                .unwrap()
+                .is_none()
+        );
+        assert!(plan_frame_storage(0, 1, 8 * 1024 * 1024).unwrap().is_none());
+        assert!(plan_frame_storage(0, 4096, 0).unwrap().is_some());
+        let spilled = plan_frame_storage(1024 * 1024, 256 * 1024, 1024 * 1024)
+            .unwrap()
+            .expect("sufficient staging + file budget must plan");
+        assert!(spilled.3, "expected file-backed plan");
     }
 }

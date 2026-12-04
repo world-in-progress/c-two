@@ -622,10 +622,19 @@ async fn compressed_iroh_responses_reject_length_bombs_and_truncated_frames() {
             let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
             encoder.include_checksum(true).unwrap();
             std::io::Write::write_all(&mut encoder, &vec![7; 4096]).unwrap();
-            let mut bytes = encoder.finish().unwrap();
+            let mut bytes = if mode == "zero_truncated" {
+                let mut empty = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+                empty.include_checksum(true).unwrap();
+                let mut encoded = empty.finish().unwrap();
+                encoded.pop();
+                encoded
+            } else {
+                encoder.finish().unwrap()
+            };
             let length = match mode {
                 "oversized" => "131073",
                 "bomb" => "1",
+                "zero_truncated" => "0",
                 "truncated" => {
                     bytes.pop();
                     "4096"
@@ -677,7 +686,14 @@ async fn compressed_iroh_responses_reject_length_bombs_and_truncated_frames() {
         locality: Locality::Peer,
         registered_at: 0.0,
     };
-    for mode in ["oversized", "duplicate", "unknown", "bomb", "truncated"] {
+    for mode in [
+        "oversized",
+        "duplicate",
+        "unknown",
+        "zero_truncated",
+        "bomb",
+        "truncated",
+    ] {
         let work = state.clone();
         let route = route.clone();
         let waiter = state
@@ -702,7 +718,10 @@ async fn compressed_iroh_responses_reject_length_bombs_and_truncated_frames() {
             })
             .unwrap();
         let response = bounded(waiter).await.unwrap();
-        if matches!(mode, "oversized" | "duplicate" | "unknown") {
+        if matches!(
+            mode,
+            "oversized" | "duplicate" | "unknown" | "zero_truncated"
+        ) {
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
             let bytes = bounded(response.into_body().collect())
                 .await

@@ -390,3 +390,106 @@ async fn control_timeout_after_dispatch_reports_dispatch_uncertain() {
         "dispatch_uncertain"
     );
 }
+
+#[tokio::test]
+async fn abandoned_compressed_stream_drains_without_window_deadlock() {
+    let listener = listen().await;
+    let (state, mut route) = fixture(&listener);
+    route.max_payload_size = 512 * 1024;
+    let _origin = serve(
+        listener,
+        Router::new().route(
+            &format!("/_calls/{SOURCE_TOKEN}"),
+            delete(|| async { StatusCode::NO_CONTENT }),
+        ),
+    );
+    let payload = vec![7u8; 192 * 1024];
+    let mut raw_stream = Vec::new();
+    raw_stream.extend_from_slice(&stream_wire::encode_item_begin(payload.len() as u64));
+    raw_stream.extend_from_slice(&stream_wire::encode_header(
+        HttpStreamRecordKind::ItemData,
+        payload.len() as u64,
+    ));
+    raw_stream.extend_from_slice(&payload);
+    raw_stream.extend_from_slice(
+        &stream_wire::encode_terminal(&HttpStreamTerminal {
+            status: HttpStreamStatus::Success,
+            complete_items: Some(1),
+            error: None,
+        })
+        .unwrap(),
+    );
+    let encoded = zstd::stream::encode_all(raw_stream.as_slice(), 1).unwrap();
+    let guard = compression::reserve_decoder(state.forwarding.budget()).unwrap();
+    let decoded = compression::decode_body(Body::from(encoded), guard, None, None).unwrap();
+    let upstream_response = Response::builder()
+        .status(StatusCode::OK)
+        .header(CALL_TOKEN_HEADER, SOURCE_TOKEN)
+        .header(header::CONTENT_TYPE, stream_wire::MEDIA_TYPE)
+        .body(decoded)
+        .unwrap();
+    let (permit, tracked) = state.forwarding.admit_subscription().unwrap();
+    let download = state
+        .forwarding
+        .budget()
+        .try_reserve_memory(64 * 1024)
+        .unwrap()
+        .into_reusable_window();
+    let stream = StreamRegistration::new(state.clone()).unwrap();
+    let hold = Arc::new(ForwardHold {
+        _permit: permit,
+        _tracked: tracked,
+    });
+    let response = stream_response(
+        state.peer_client().clone(),
+        route,
+        stream,
+        upstream_response,
+        download,
+        hold,
+        true,
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    // Read only the first ITEM_BEGIN record so `reader.pending` still holds the
+    // remainder of the first 64 KiB decoded window slice, then drop the body.
+    let mut downstream = response.into_body().into_data_stream();
+    let first = bounded(downstream.next()).await.unwrap().unwrap();
+    assert_eq!(
+        first.as_ref(),
+        stream_wire::encode_item_begin(payload.len() as u64)
+    );
+    drop(first);
+    drop(downstream);
+    state.forwarding.close();
+    bounded(state.forwarding.drain()).await;
+    assert_eq!(state.forwarding.snapshot().used_operations, 0);
+    assert_eq!(state.domain_snapshot().memory.used_bytes, 0);
+}
+
+#[tokio::test]
+async fn loopback_peer_non_identity_response_is_rejected_dispatch_uncertain() {
+    for encoding in ["zstd", "gzip"] {
+        let listener = listen().await;
+        let (state, route) = fixture(&listener);
+        let _origin = serve(
+            listener,
+            Router::new().route(
+                CALL_PATH,
+                post(move || async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_ENCODING, encoding)
+                        .body(Body::from("raw"))
+                        .unwrap()
+                }),
+            ),
+        );
+        let response = bounded(open(&state, route, Body::empty(), 0, false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(phase(response).await, "dispatch_uncertain");
+        state.forwarding.close();
+        bounded(state.forwarding.drain()).await;
+    }
+}

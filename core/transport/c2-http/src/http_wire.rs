@@ -141,6 +141,7 @@ pub(crate) fn matched_control_error(status: u16, body: &[u8]) -> Option<C2Error>
             )
             | (410, ResourceRemoved)
             | (413 | 429, CallCapacityExceeded)
+            | (415, ProtocolViolation)
             | (502, ResourceUnavailable | ProtocolViolation | CallCancelled)
             | (
                 503,
@@ -190,5 +191,15 @@ mod tests {
             .insert("dispatch_phase".into(), "dispatch_uncertain".into());
         let bytes = serde_json::to_vec(&error.envelope()).unwrap();
         assert!(decode_control_error(408, &bytes).is_none());
+    }
+
+    #[test]
+    fn decodes_pre_dispatch_unsupported_media_type() {
+        let error = C2Error::new(ErrorCode::ProtocolViolation, "unsupported Content-Encoding")
+            .with_details([("dispatch_phase".into(), "pre_dispatch".into())].into());
+        let bytes = serde_json::to_vec(&error.envelope()).unwrap();
+        let decoded = decode_control_error(415, &bytes).expect("canonical 415 refusal");
+        assert_eq!(decoded.code, ErrorCode::ProtocolViolation);
+        assert_eq!(decoded.details["dispatch_phase"], "pre_dispatch");
     }
 }

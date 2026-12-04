@@ -416,13 +416,18 @@ fn payload_too_large_response(
     )
 }
 
-fn unknown_length_too_large_response(route_name: &str, limit: u64) -> Response {
+fn unknown_length_too_large_response(route_name: &str, limit: u64, compressed: bool) -> Response {
+    let header_name = if compressed {
+        compression::DECODED_LENGTH_HEADER
+    } else {
+        "Content-Length"
+    };
     (
         StatusCode::LENGTH_REQUIRED,
         Json(serde_json::json!({
             "error": "ContentLengthRequired",
             "route": route_name,
-            "message": format!("streaming relay calls larger than {limit} bytes require Content-Length"),
+            "message": format!("streaming relay calls larger than {limit} bytes require {header_name}"),
         })),
     )
         .into_response()
@@ -2310,13 +2315,26 @@ pub(super) fn request_body_timeout_response(route_name: &str) -> Response {
     control_error_response(StatusCode::REQUEST_TIMEOUT, error)
 }
 
+fn body_stream_io_error(error: axum::Error) -> io::Error {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(source) = current {
+        if let Some(io_error) = source.downcast_ref::<io::Error>()
+            && io_error.kind() == io::ErrorKind::TimedOut
+        {
+            return io::Error::new(io::ErrorKind::TimedOut, io_error.to_string());
+        }
+        current = source.source();
+    }
+    io::Error::other(error)
+}
+
 pub(super) async fn next_body_chunk(
     source: &mut BodyDataStream,
     idle_timeout: Option<Duration>,
 ) -> io::Result<Option<Bytes>> {
     let progress = async {
         while let Some(chunk) = source.next().await {
-            let bytes = chunk.map_err(io::Error::other)?;
+            let bytes = chunk.map_err(body_stream_io_error)?;
             if !bytes.is_empty() {
                 return Ok(Some(bytes));
             }
@@ -2330,6 +2348,14 @@ pub(super) async fn next_body_chunk(
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, REQUEST_BODY_IDLE))?,
         None => progress.await,
     }
+}
+
+pub(super) async fn drain_empty_body(body: Body) -> io::Result<()> {
+    let mut source = body.into_data_stream();
+    if next_body_chunk(&mut source, None).await?.is_some() {
+        return Err(io::Error::other("body exceeds declared zero length"));
+    }
+    Ok(())
 }
 
 pub(super) async fn read_unknown_length_body(
@@ -2363,17 +2389,21 @@ async fn read_unknown_length_body_inner(
     cancelled: &CancellationToken,
     copy_cap: u64,
     idle_timeout: Duration,
-    nonblocking: bool,
+    compressed: bool,
 ) -> ResponseResult<Option<PreparedUnknownInput>> {
     let limit = UNKNOWN_LENGTH_BODY_LIMIT_BYTES.min(max_payload_size);
     let mut payload = SegmentedPayload::new();
     let mut buffers = None;
     let mut source = body.into_data_stream();
+    // Compressed bodies enforce `idle_timeout` inside `DecodedBody` on raw
+    // network reads so steady compressed progress does not time out while
+    // assembling a plaintext slice.
+    let read_timeout = (!compressed).then_some(idle_timeout);
     loop {
         let next = tokio::select! {
             biased;
             _ = cancelled.cancelled() => return Ok(None),
-            next = next_body_chunk(&mut source, Some(idle_timeout)) => next,
+            next = next_body_chunk(&mut source, read_timeout) => next,
         };
         let chunk = match next {
             Ok(Some(chunk)) => chunk,
@@ -2383,6 +2413,18 @@ async fn read_unknown_length_body_inner(
             }
             Err(err) => {
                 drop((payload, buffers));
+                if compressed {
+                    return Err(c2_error_response(
+                        StatusCode::BAD_REQUEST,
+                        c2_error::ErrorCode::ProtocolViolation,
+                        err.to_string(),
+                        [
+                            ("route", route_name.to_string()),
+                            ("dispatch_phase", "pre_dispatch".to_string()),
+                        ],
+                    )
+                    .into());
+                }
                 return Err((
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({"error":"RequestBodyReadError", "route":route_name, "message":err.to_string()})),
@@ -2397,7 +2439,7 @@ async fn read_unknown_length_body_inner(
         }
         if next_len > limit {
             drop((payload, buffers));
-            return Err(unknown_length_too_large_response(route_name, limit).into());
+            return Err(unknown_length_too_large_response(route_name, limit, compressed).into());
         }
         if buffers.is_none() {
             let plan = SendBufferPlan::new(
@@ -2411,7 +2453,7 @@ async fn read_unknown_length_body_inner(
                 input,
                 upload,
                 download,
-            } = if nonblocking {
+            } = if compressed {
                 try_send_buffers(budget, plan)
                     .map_err(|error| forwarding_capacity_response(route_name, error))?
             } else {
@@ -2463,7 +2505,7 @@ async fn read_unknown_length_body_inner(
                 input,
                 upload,
                 download,
-            } = if nonblocking {
+            } = if compressed {
                 try_send_buffers(budget, plan)
                     .map_err(|error| forwarding_capacity_response(route_name, error))?
             } else {
@@ -2527,7 +2569,7 @@ fn try_send_buffers(budget: &DomainBudget, plan: SendBufferPlan) -> Result<SendB
 fn known_length_body_stream(
     body: Body,
     content_length: u64,
-    idle_timeout: Duration,
+    idle_timeout: Option<Duration>,
 ) -> impl futures::Stream<Item = io::Result<Bytes>> + Send {
     futures::stream::try_unfold(
         (body.into_data_stream(), content_length),
@@ -2535,7 +2577,7 @@ fn known_length_body_stream(
             if remaining == 0 {
                 return Ok(None);
             }
-            let Some(bytes) = next_body_chunk(&mut source, Some(idle_timeout)).await? else {
+            let Some(bytes) = next_body_chunk(&mut source, idle_timeout).await? else {
                 return Ok(None);
             };
             let remaining = remaining
@@ -3120,16 +3162,32 @@ async fn forward_call(
                 let Some(guard) = compression::reserve_decoder(&budget) else {
                     return forwarding_capacity_response(&route_name, "zstd decoder capacity");
                 };
-                let body = match compression::decode_body(body, guard, Some(input_len)) {
+                let body = match compression::decode_body(
+                    body,
+                    guard,
+                    Some(input_len),
+                    Some(idle_timeout),
+                ) {
                     Ok(body) => body,
                     Err(error) => {
                         return forwarding_capacity_response(&route_name, error.to_string());
                     }
                 };
                 if input_len == 0 {
-                    match tokio::time::timeout(idle_timeout, axum::body::to_bytes(body, 0)).await {
-                        Ok(Ok(_)) => Body::empty(),
-                        Ok(Err(error)) => {
+                    let verified = tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => return StatusCode::NO_CONTENT.into_response(),
+                        _ = shutdown.cancelled(), if server_stream => {
+                            return relay_shutdown_refusal(&route_name);
+                        }
+                        result = drain_empty_body(body) => result,
+                    };
+                    match verified {
+                        Ok(()) => Body::empty(),
+                        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                            return request_body_timeout_response(&route_name);
+                        }
+                        Err(error) => {
                             return c2_error_response(
                                 StatusCode::BAD_REQUEST,
                                 c2_error::ErrorCode::ProtocolViolation,
@@ -3137,7 +3195,6 @@ async fn forward_call(
                                 [("dispatch_phase", "pre_dispatch")],
                             );
                         }
-                        Err(_) => return request_body_timeout_response(&route_name),
                     }
                 } else {
                     body
@@ -3145,7 +3202,9 @@ async fn forward_call(
             } else {
                 body
             };
-            let chunks = known_length_body_stream(body, input_len, idle_timeout).boxed();
+            let chunks =
+                known_length_body_stream(body, input_len, (!compressed).then_some(idle_timeout))
+                    .boxed();
             (input_len, chunks, upload, download)
         }
         None => {
@@ -3153,7 +3212,7 @@ async fn forward_call(
                 let Some(guard) = compression::reserve_decoder(&budget) else {
                     return forwarding_capacity_response(&route_name, "zstd decoder capacity");
                 };
-                match compression::decode_body(body, guard, None) {
+                match compression::decode_body(body, guard, None, Some(idle_timeout)) {
                     Ok(body) => body,
                     Err(error) => {
                         return forwarding_capacity_response(&route_name, error.to_string());
@@ -9901,7 +9960,7 @@ mod forwarding_admission_tests {
         let mut stream = Box::pin(known_length_body_stream(
             body,
             1,
-            Duration::from_millis(100),
+            Some(Duration::from_millis(100)),
         ));
         let result = tokio::time::timeout(Duration::from_secs(2), stream.next())
             .await
@@ -9922,7 +9981,7 @@ mod forwarding_admission_tests {
             let mut stream = Box::pin(known_length_body_stream(
                 body,
                 length,
-                Duration::from_millis(150),
+                Some(Duration::from_millis(150)),
             ));
             assert_eq!(stream.next().await.unwrap().unwrap(), "abc");
             let next = stream.next().await.unwrap();

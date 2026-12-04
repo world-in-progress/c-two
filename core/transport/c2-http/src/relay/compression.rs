@@ -1,6 +1,6 @@
 //! The private content coding used between iroh mesh peers.
 
-use std::{io, sync::OnceLock};
+use std::{io, sync::OnceLock, time::Duration};
 
 use axum::body::{Body, BodyDataStream, Bytes};
 use bytes::Buf;
@@ -222,11 +222,11 @@ pub(super) fn parse_decoded_length(headers: &HeaderMap) -> Result<Option<u64>, &
         .map_err(|_| "invalid decoded length")
 }
 
-pub(super) fn encoder_reservation_bytes() -> Option<u64> {
+fn encoder_reservation_bytes() -> Option<u64> {
     workspace_sizes()?.0.checked_add(OUTPUT_BYTES)
 }
 
-pub(super) fn decoder_reservation_bytes() -> Option<u64> {
+fn decoder_reservation_bytes() -> Option<u64> {
     workspace_sizes()?.1.checked_add(OUTPUT_BYTES)
 }
 
@@ -314,6 +314,7 @@ pub(super) fn decode_body(
     body: Body,
     mut reservation: MemoryReservation,
     expected: Option<u64>,
+    idle_timeout: Option<Duration>,
 ) -> io::Result<Body> {
     let output = reservation
         .split_off(OUTPUT_BYTES)
@@ -324,6 +325,7 @@ pub(super) fn decode_body(
         decoder: BudgetedZstdDecoder::new(reservation)?,
         window: output.into_reusable_window(),
         expected,
+        idle_timeout,
         decoded: 0,
         ended: false,
     };
@@ -344,21 +346,24 @@ struct DecodedBody {
     decoder: BudgetedZstdDecoder,
     window: ReusableWindow,
     expected: Option<u64>,
+    idle_timeout: Option<Duration>,
     decoded: u64,
     ended: bool,
 }
 
 impl DecodedBody {
     async fn input(&mut self) -> io::Result<bool> {
-        while self.input.is_empty() {
-            self.input = Bytes::new();
-            match self.source.next().await {
-                Some(Ok(bytes)) => self.input = bytes,
-                Some(Err(error)) => return Err(io::Error::other(error)),
-                None => return Ok(false),
-            }
+        if !self.input.is_empty() {
+            return Ok(true);
         }
-        Ok(true)
+        self.input = Bytes::new();
+        match super::router::next_body_chunk(&mut self.source, self.idle_timeout).await? {
+            Some(bytes) => {
+                self.input = bytes;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Called after exactly the declared output is produced. A one-byte probe
@@ -788,6 +793,7 @@ mod tests {
             Body::from_stream(futures::stream::iter(pieces)),
             guard,
             Some(source.len() as u64),
+            None,
         )
         .unwrap();
         let decoded = read_body(body).await.unwrap();
@@ -842,6 +848,7 @@ mod tests {
                     Body::from(bad),
                     reserve_decoder(&budget).unwrap(),
                     Some(source.len() as u64),
+                    None,
                 )
                 .unwrap();
                 let mut stream = body.into_data_stream();
@@ -865,6 +872,7 @@ mod tests {
                 Body::from(encoded.clone()),
                 reserve_decoder(&budget).unwrap(),
                 Some(length),
+                None,
             )
             .unwrap();
             assert!(read_body(body).await.is_err());
@@ -885,7 +893,7 @@ mod tests {
             reserve_encoder(&budget).unwrap(),
         )
         .unwrap();
-        let decoded = decode_body(encoded, reserve_decoder(&budget).unwrap(), None).unwrap();
+        let decoded = decode_body(encoded, reserve_decoder(&budget).unwrap(), None, None).unwrap();
         let mut stream = decoded.into_data_stream();
         let record = crate::stream_wire::encode_item_begin(0);
         sender
@@ -912,7 +920,7 @@ mod tests {
             reserve_encoder(&budget).unwrap(),
         )
         .unwrap();
-        let decoded = decode_body(encoded, reserve_decoder(&budget).unwrap(), None).unwrap();
+        let decoded = decode_body(encoded, reserve_decoder(&budget).unwrap(), None, None).unwrap();
         let mut stream = decoded.into_data_stream();
         let begin = crate::stream_wire::encode_item_begin(3);
         let header = crate::stream_wire::encode_header(
@@ -941,6 +949,60 @@ mod tests {
         assert_eq!(received, expected);
         drop(stream);
         drop(sender);
+        assert_eq!(budget.snapshot().memory.used_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn decoder_idle_timeout_tracks_compressed_input_progress() {
+        let source = vec![9u8; 8 * 1024];
+        let encoded = zstd::stream::encode_all(source.as_slice(), 1).unwrap();
+        let budget = budget(64 * 1024 * 1024);
+
+        // Steady raw chunks spaced below idle_timeout succeed even when total
+        // assembly duration exceeds idle_timeout.
+        let (sender, receiver) = futures::channel::mpsc::unbounded::<Result<Bytes, io::Error>>();
+        let encoded_copy = encoded.clone();
+        let feeder = tokio::spawn(async move {
+            let step = (encoded_copy.len() / 5).max(1);
+            for chunk in encoded_copy.chunks(step) {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                sender
+                    .unbounded_send(Ok(Bytes::copy_from_slice(chunk)))
+                    .unwrap();
+            }
+        });
+        let body = decode_body(
+            Body::from_stream(receiver),
+            reserve_decoder(&budget).unwrap(),
+            Some(source.len() as u64),
+            Some(Duration::from_millis(120)),
+        )
+        .unwrap();
+        let decoded = read_body(body).await.unwrap();
+        feeder.await.unwrap();
+        assert_eq!(decoded, source);
+        drop(decoded);
+        assert_eq!(budget.snapshot().memory.used_bytes, 0);
+
+        // Stalling after partial compressed input surfaces TimedOut cleanly.
+        let (_stall_sender, stall_receiver) =
+            futures::channel::mpsc::unbounded::<Result<Bytes, io::Error>>();
+        _stall_sender
+            .unbounded_send(Ok(Bytes::copy_from_slice(&encoded[..encoded.len() / 2])))
+            .unwrap();
+        let body = decode_body(
+            Body::from_stream(stall_receiver),
+            reserve_decoder(&budget).unwrap(),
+            Some(source.len() as u64),
+            Some(Duration::from_millis(80)),
+        )
+        .unwrap();
+        let mut stream = body.into_data_stream();
+        let err = super::super::router::next_body_chunk(&mut stream, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(stream);
         assert_eq!(budget.snapshot().memory.used_bytes, 0);
     }
 }

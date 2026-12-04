@@ -954,6 +954,7 @@ async fn compressed_iroh_topic_evicts_a_stopped_subscriber_without_stopping_a_re
             &slow_metadata,
             state.forwarding.budget(),
             route.max_payload_size,
+            None,
         ),
     )
     .await
@@ -968,6 +969,7 @@ async fn compressed_iroh_topic_evicts_a_stopped_subscriber_without_stopping_a_re
             &fast_metadata,
             state.forwarding.budget(),
             route.max_payload_size,
+            None,
         ),
     )
     .await
@@ -1065,6 +1067,7 @@ async fn compressed_iroh_topic_evicts_a_stopped_subscriber_without_stopping_a_re
             &metadata,
             state.forwarding.budget(),
             route.max_payload_size,
+            None,
         ),
     )
     .await
