@@ -4150,14 +4150,16 @@ async fn handle_open_record(
         .await;
         return;
     }
-    let route = match reserve_accepted_route_execution(server, &identity, method_idx, mode) {
-        Ok(route) => route,
-        Err(error) => {
-            release_request_storage(conn, value.storage);
-            queue_open_refusal(writer, id, &route_admission_error(error)).await;
-            return;
-        }
-    };
+    let deferred = matches!(value.chunk, ChunkPosition::First { .. });
+    let route =
+        match reserve_accepted_route_execution(server, &identity, method_idx, mode, deferred) {
+            Ok(route) => route,
+            Err(error) => {
+                release_request_storage(conn, value.storage);
+                queue_open_refusal(writer, id, &route_admission_error(error)).await;
+                return;
+            }
+        };
     let input_size = match value.chunk {
         ChunkPosition::Whole => value.storage.len(),
         ChunkPosition::First { total_bytes } => total_bytes,
@@ -4559,9 +4561,15 @@ async fn handle_keyed_open_record(
         let (admitted, pending_permit) = server
             .outcome_store
             .admit_with(&route_uid, &call_id, method_idx, || {
-                route
-                    .scheduler
-                    .reserve_pending_in_generation(method_idx, admission_generation)
+                if matches!(value.chunk, ChunkPosition::First { .. }) {
+                    route
+                        .scheduler
+                        .reserve_pending_deferred_in_generation(method_idx, admission_generation)
+                } else {
+                    route
+                        .scheduler
+                        .reserve_pending_in_generation(method_idx, admission_generation)
+                }
             })
             .map_err(|error| route_admission_error(RouteAdmissionError::Acquire(error)))?;
         let (generation, role) = match admitted {
@@ -4962,6 +4970,7 @@ fn reserve_accepted_route_execution(
     identity: &RouteCallIdentity,
     method_idx: u16,
     call_mode: CallMode,
+    deferred: bool,
 ) -> Result<RouteExecutionAdmission, RouteAdmissionError> {
     // Lookup and route reservation share the dispatcher publication boundary.
     // Identity errors still precede host availability.
@@ -4969,10 +4978,16 @@ fn reserve_accepted_route_execution(
     let dispatcher = server.dispatcher.read();
     let route = resolve_route_contract(&dispatcher, identity)?;
     validate_route_method(&route, method_idx, call_mode)?;
-    let pending_permit = route
-        .scheduler
-        .reserve_pending_in_generation(method_idx, admission_generation)
-        .map_err(RouteAdmissionError::Acquire)?;
+    let pending_permit = if deferred {
+        route
+            .scheduler
+            .reserve_pending_deferred_in_generation(method_idx, admission_generation)
+    } else {
+        route
+            .scheduler
+            .reserve_pending_in_generation(method_idx, admission_generation)
+    }
+    .map_err(RouteAdmissionError::Acquire)?;
     Ok(RouteExecutionAdmission {
         route,
         pending_permit,

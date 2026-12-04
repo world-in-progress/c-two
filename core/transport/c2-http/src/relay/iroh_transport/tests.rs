@@ -6,7 +6,9 @@ use axum::{
 use c2_config::{BridgeConfig, ConfigResolver, ConfigSources, DomainLimits, EnvCatalog};
 use http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError, ReadError, ReadToEndError};
+use iroh::endpoint::{
+    ApplicationClose, ConnectError, ConnectingError, ConnectionError, ReadError, ReadToEndError,
+};
 use std::{sync::Arc, time::Duration};
 
 use super::*;
@@ -542,7 +544,7 @@ async fn revoked_handshake_cannot_restore_grant() {
 }
 
 #[tokio::test]
-async fn mesh_ten_requires_initiator_proof_before_responder_proof() {
+async fn mesh_eleven_requires_initiator_proof_before_responder_proof() {
     let parent = tempfile::tempdir().unwrap();
     let bridge = bridge(parent.path(), false).await;
     let cfg = config(&bridge, "mesh-proof-fixture-0123456789abcdef");
@@ -550,7 +552,7 @@ async fn mesh_ten_requires_initiator_proof_before_responder_proof() {
     let address = node.relay_hint();
     let client = raw_mesh_endpoint(&bridge).await;
 
-    assert_eq!(PROTOCOL_VERSION, 10);
+    assert_eq!(PROTOCOL_VERSION, 11);
     let mut retired = PeerEnvelope::new(
         "relay-a",
         PeerMessage::Heartbeat {
@@ -558,13 +560,19 @@ async fn mesh_ten_requires_initiator_proof_before_responder_proof() {
             route_count: 0,
         },
     );
-    retired.protocol_version = 9;
+    retired.protocol_version = 10;
     assert!(crate::relay::peer::validate_route_state_envelope(retired, None).is_err());
-    assert!(
-        bounded(client.connect(address.clone(), b"c2/mesh-auth/9"))
-            .await
-            .is_err()
-    );
+    for alpn in [
+        b"c2/mesh-auth/10".as_slice(),
+        b"c2/mesh-ctrl/10".as_slice(),
+        b"c2/mesh-data/10".as_slice(),
+    ] {
+        assert!(
+            bounded(client.connect(address.clone(), alpn))
+                .await
+                .is_err()
+        );
+    }
 
     let conn = bounded(client.connect(address.clone(), MESH_AUTH_ALPN))
         .await
@@ -589,6 +597,395 @@ async fn mesh_ten_requires_initiator_proof_before_responder_proof() {
     }
     client.close().await;
     node.done().await;
+    bridge.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compressed_iroh_responses_reject_length_bombs_and_truncated_frames() {
+    use crate::relay::{
+        peer_client::PeerHttpClient, peer_forward, state::RelayState,
+        test_support::NoopDisseminator,
+    };
+    use axum::{extract::Query, routing::post};
+    use c2_mem::DomainBudget;
+    use futures::StreamExt;
+    use std::collections::HashMap;
+
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), false).await;
+    let mut cfg = config(&bridge, "mesh-bad-response-fixture-0123456789abcdef");
+    cfg.domain_limits.memory_budget_bytes = 32 * 1024 * 1024;
+    let app = Router::new().route(
+        crate::CALL_PATH,
+        post(|Query(query): Query<HashMap<String, String>>| async move {
+            let mode = query.get("method").unwrap().as_str();
+            let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+            encoder.include_checksum(true).unwrap();
+            std::io::Write::write_all(&mut encoder, &vec![7; 4096]).unwrap();
+            let mut bytes = if mode == "zero_truncated" {
+                let mut empty = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+                empty.include_checksum(true).unwrap();
+                let mut encoded = empty.finish().unwrap();
+                encoded.pop();
+                encoded
+            } else {
+                encoder.finish().unwrap()
+            };
+            let length = match mode {
+                "oversized" => "131073",
+                "bomb" => "1",
+                "zero_truncated" => "0",
+                "truncated" => {
+                    bytes.pop();
+                    "4096"
+                }
+                "duplicate" | "unknown" => "4096",
+                _ => panic!("unexpected mode"),
+            };
+            let mut response = Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    http::header::CONTENT_ENCODING,
+                    if mode == "unknown" { "br" } else { "zstd" },
+                )
+                .header("x-c2-decoded-length", length);
+            if mode == "duplicate" {
+                response = response.header("x-c2-decoded-length", length);
+            }
+            response.body(Body::from(bytes)).unwrap()
+        }),
+    );
+    let target = MeshNode::start(&cfg, true, app).await;
+    let source = MeshNode::start(&cfg, true, Router::new()).await;
+    let spec = cfg.validate_with_bridge_spec().unwrap();
+    let client =
+        Arc::new(PeerHttpClient::new(&cfg, Some(source.transport.clone()), spec.as_ref()).unwrap());
+    let state = Arc::new(RelayState::new_with_peer_client(
+        Arc::new(cfg.clone()),
+        Arc::new(NoopDisseminator),
+        client,
+        c2_config::LocalEndpointContext::default_for_platform().unwrap(),
+        DomainBudget::from_limits(&cfg.domain_limits),
+        c2_config::IDLE_CONNECTION_TIMEOUT,
+    ));
+    let address = PeerAddress::iroh(target.relay_hint(), None);
+    let route = RouteEntry {
+        name: "grid".into(),
+        relay_id: "origin".into(),
+        address,
+        server_id: None,
+        server_instance_id: None,
+        ipc_address: None,
+        crm_ns: "test".into(),
+        crm_name: "Grid".into(),
+        crm_ver: "1".into(),
+        abi_hash: String::new(),
+        signature_hash: String::new(),
+        max_payload_size: 128 * 1024,
+        route_uid: None,
+        locality: Locality::Peer,
+        registered_at: 0.0,
+    };
+    for mode in [
+        "oversized",
+        "duplicate",
+        "unknown",
+        "zero_truncated",
+        "bomb",
+        "truncated",
+    ] {
+        let work = state.clone();
+        let route = route.clone();
+        let waiter = state
+            .forwarding
+            .spawn(move |permit, cancelled| async move {
+                let headers = http::HeaderMap::new();
+                peer_forward::forward_call(
+                    work,
+                    peer_forward::Call {
+                        route,
+                        path: crate::CALL_PATH,
+                        method: mode,
+                        headers: &headers,
+                        content_length: Some(0),
+                        body: Body::empty(),
+                        stream: false,
+                    },
+                    permit,
+                    cancelled,
+                )
+                .await
+            })
+            .unwrap();
+        let response = bounded(waiter).await.unwrap();
+        if matches!(
+            mode,
+            "oversized" | "duplicate" | "unknown" | "zero_truncated"
+        ) {
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let bytes = bounded(response.into_body().collect())
+                .await
+                .unwrap()
+                .to_bytes();
+            let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["details"]["dispatch_phase"], "dispatch_uncertain");
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body().into_data_stream();
+            assert!(
+                matches!(bounded(body.next()).await, Some(Err(_))),
+                "malformed {mode} response released plaintext"
+            );
+        }
+    }
+    state.forwarding.close();
+    bounded(state.forwarding.drain()).await;
+    assert_eq!(state.domain_snapshot().memory.used_bytes, 0);
+    source.done().await;
+    target.done().await;
+    bridge.stop().await.unwrap();
+}
+
+async fn wait_in_flight_auth_empty(auth: &MeshAuth) {
+    let deadline = Instant::now() + WAIT;
+    while !auth.state.lock().in_flight_auth.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "in-flight mesh auth did not drain"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[test]
+fn responder_proof_delivery_distinguishes_normal_close_from_failures() {
+    assert!(responder_proof_delivered(Ok(None)));
+    assert!(responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: AUTH_OK,
+            reason: Bytes::new(),
+        }),)
+    )));
+    assert!(responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: AUTH_OK,
+            reason: Bytes::from_static(b"peer-chosen-diagnostic"),
+        }),)
+    )));
+    assert!(!responder_proof_delivered(Ok(Some(AUTH_OK))));
+    assert!(!responder_proof_delivered(Ok(Some(VarInt::from_u32(7)))));
+    assert!(!responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: AUTH_DENIED,
+            reason: Bytes::from_static(AUTH_DENIED_REASON),
+        })),
+    )));
+    assert!(!responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::LocallyClosed),
+    )));
+    assert!(!responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::Reset),
+    )));
+    assert!(!responder_proof_delivered(Err(
+        StoppedError::ConnectionLost(ConnectionError::TimedOut),
+    )));
+    assert!(!responder_proof_delivered(Err(
+        StoppedError::ZeroRttRejected,
+    )));
+}
+
+#[tokio::test]
+async fn normal_mesh_auth_leaves_responder_warnings_empty_across_direct_and_bridge() {
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), true).await;
+    let cfg = config(&bridge, "mesh-clean-close-fixture-0123456789abcdef");
+    let wrong_cfg = config(&bridge, "mesh-wrong-close-fixture-0123456789abcdef");
+    for relay_only in [false, true] {
+        let router = Router::new().route("/ok", get(|| async { "ok" }));
+        let target = MeshNode::start(&cfg, relay_only, router).await;
+        let source = MeshNode::start(&cfg, relay_only, Router::new()).await;
+        let wrong = MeshNode::start(&wrong_cfg, relay_only, Router::new()).await;
+        let addr = target.relay_hint();
+
+        for _ in 0..4 {
+            assert!(bounded(source.transport.auth.authenticate(&addr)).await);
+            wait_in_flight_auth_empty(&target.transport.auth).await;
+        }
+        assert!(
+            target
+                .transport
+                .auth
+                .state
+                .lock()
+                .has_valid_grant(source.transport.endpoint_id())
+        );
+        assert!(
+            source
+                .transport
+                .auth
+                .state
+                .lock()
+                .has_valid_grant(target.transport.endpoint_id())
+        );
+        let response = bounded(source.transport.send_request(
+            MeshLane::Control,
+            &addr,
+            get_request("/ok"),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            target
+                .transport
+                .auth
+                .auth_warnings
+                .lock()
+                .last_warning
+                .is_none(),
+            "normal auth unexpectedly recorded an auth warning (relay_only={relay_only})"
+        );
+        assert!(
+            target
+                .transport
+                .auth
+                .proof_delivery_warnings
+                .lock()
+                .last_warning
+                .is_none(),
+            "normal auth unexpectedly recorded a proof delivery warning (relay_only={relay_only})"
+        );
+
+        // A subsequent wrong-secret peer must still receive the first unthrottled auth warning.
+        assert!(!bounded(wrong.transport.auth.authenticate(&addr)).await);
+        wait_in_flight_auth_empty(&target.transport.auth).await;
+        let target_auth = target.transport.auth.clone();
+        wrong.done().await;
+        source.done().await;
+        target.done().await;
+        {
+            let auth_warnings = target_auth.auth_warnings.lock();
+            assert!(auth_warnings.last_warning.is_some());
+            assert_eq!(auth_warnings.suppressed, 0);
+        }
+        assert!(
+            target_auth
+                .proof_delivery_warnings
+                .lock()
+                .last_warning
+                .is_none()
+        );
+    }
+    bridge.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn responder_proof_stop_sending_and_initiator_cancel_emit_exact_close_and_warnings() {
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), false).await;
+    let secret = "mesh-stop-cancel-fixture-0123456789abcdef";
+    let cfg = config(&bridge, secret);
+    let target = MeshNode::start(&cfg, true, Router::new()).await;
+    let address = target.relay_hint();
+
+    // 1. After proving tag_a, STOP_SENDING(0) on the responder proof stream closes with 403,
+    // preserves the committed grant, and records a proof-delivery warning without touching auth_warnings.
+    let client = raw_mesh_endpoint(&bridge).await;
+    let client_id = client.id();
+    let conn = bounded(client.connect(address.clone(), MESH_AUTH_ALPN))
+        .await
+        .unwrap();
+    let (mut send, mut recv) = bounded(conn.open_bi()).await.unwrap();
+    let nonce_a = [0x42; 32];
+    bounded(send.write_all(&nonce_a)).await.unwrap();
+    let mut nonce_b = [0; 32];
+    bounded(recv.read_exact(&mut nonce_b)).await.unwrap();
+    let tag_a = HmacSha256::new(secret.as_bytes()).tag(
+        b"c2-mesh-auth-v11-init",
+        client_id,
+        address.id,
+        &nonce_a,
+        &nonce_b,
+    );
+    bounded(send.write_all(&tag_a)).await.unwrap();
+    send.finish().unwrap();
+    recv.stop(AUTH_OK).unwrap();
+    assert_auth_close(bounded(conn.closed()).await, AUTH_DENIED_REASON);
+    wait_in_flight_auth_empty(&target.transport.auth).await;
+    let target_auth = target.transport.auth.clone();
+    client.close().await;
+    target.done().await;
+    assert!(target_auth.state.lock().has_valid_grant(client_id));
+    assert!(target_auth.auth_warnings.lock().last_warning.is_none());
+    assert!(
+        target_auth
+            .proof_delivery_warnings
+            .lock()
+            .last_warning
+            .is_some()
+    );
+
+    // 2. Canceling an in-flight initiator handshake closes the auth connection with 403
+    // and leaves no local grant or in-flight entry behind.
+    let spec = RelayBridgeSpec::parse(&bridge.bridge_url_template()).unwrap();
+    let pin = spec.cert_sha256().unwrap();
+    let relay = iroh::RelayConfig::new(spec.base_url().parse().unwrap(), None)
+        .with_auth_token(bridge.read_token_for_test());
+    let peer = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .alpns(vec![MESH_AUTH_ALPN.to_vec()])
+        .relay_mode(RelayMode::Custom(relay.into()))
+        .net_report_config(mesh_net_report_config())
+        .ca_tls_config(CaTlsConfig::custom_server_cert_verifier(Arc::new(
+            move |provider| {
+                relay_server_cert_verifier(&RelayTlsTrust::CertSha256(pin), provider)
+                    .map_err(std::io::Error::other)
+            },
+        )))
+        .bind()
+        .await
+        .unwrap();
+    bounded(peer.online()).await;
+    let peer_addr = EndpointAddr::new(peer.id())
+        .with_relay_url(peer.addr().relay_urls().next().unwrap().clone());
+
+    let source = MeshNode::start(&cfg, true, Router::new()).await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (_resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    *source.transport.auth.pause_after_nonce.lock() = Some((entered_tx, resume_rx));
+    let accept_task = tokio::spawn({
+        let peer = peer.clone();
+        async move {
+            let incoming = bounded(peer.accept()).await.unwrap();
+            let conn = bounded(async move { incoming.await }).await.unwrap();
+            let (mut send, mut recv) = bounded(conn.accept_bi()).await.unwrap();
+            let mut nonce_a = [0; 32];
+            bounded(recv.read_exact(&mut nonce_a)).await.unwrap();
+            bounded(send.write_all(&[0x7f; 32])).await.unwrap();
+            bounded(conn.closed()).await
+        }
+    });
+    let auth_task = tokio::spawn({
+        let transport = source.transport.clone();
+        let peer_addr = peer_addr.clone();
+        async move { transport.auth.authenticate(&peer_addr).await }
+    });
+    bounded(entered_rx).await.unwrap();
+    auth_task.abort();
+    let _ = auth_task.await;
+    assert_auth_close(bounded(accept_task).await.unwrap(), AUTH_DENIED_REASON);
+    assert!(
+        !source
+            .transport
+            .auth
+            .state
+            .lock()
+            .has_valid_grant(peer_addr.id)
+    );
+    assert!(source.transport.auth.state.lock().in_flight_auth.is_empty());
+
+    source.done().await;
+    peer.close().await;
     bridge.stop().await.unwrap();
 }
 
@@ -1345,4 +1742,166 @@ fn relay_server_owns_mesh_lifetime_and_reuses_endpoint_identity() {
     assert_eq!(relay.iroh_endpoint_id(), Some(id));
     assert_eq!(relay.state_for_test().relay_id(), "custom-relay");
     relay.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_peer_snapshot() {
+    use crate::relay::types::{
+        LocalPeerView, PeerConnectionLane, PeerConnectionSide, PeerPathKind, PeerSnapshot,
+    };
+
+    let parent = tempfile::tempdir().unwrap();
+    let bridge = bridge(parent.path(), true).await;
+    let cfg = config(&bridge, "diagnostics-fixture-0123456789abcdef");
+
+    // 1. Relay-only path verifies bridge classification, both inbound and outbound
+    //    connections, closed-connection filtering, and PeerSnapshot isolation.
+    let mut relay = start_test_relay(&cfg, parent.path().join("relay-bridge"));
+    let mesh = relay.iroh_transport().unwrap();
+    bounded(mesh.endpoint.online()).await;
+    let relay_addr = mesh.endpoint_addr();
+    let peer = MeshNode::start(&cfg, true, Router::new()).await;
+    let peer_addr = peer.relay_hint();
+
+    let join = PeerEnvelope::new(
+        "relay-peer",
+        PeerMessage::RelayJoin {
+            relay_id: "relay-peer".into(),
+            address: PeerAddress::iroh(peer_addr.clone(), None),
+        },
+    );
+    assert_eq!(
+        mesh_peer_request(&peer, &relay_addr, "/_peer/join", &join)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let _inbound_data = bounded(peer.transport.connection(MeshLane::Data, &relay_addr))
+        .await
+        .unwrap();
+    let outbound_data = bounded(mesh.connection(MeshLane::Data, &peer_addr))
+        .await
+        .unwrap();
+    wait_for_connections(mesh, peer_addr.id, 3).await;
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let raw: serde_json::Value = bounded(async {
+        http.get(format!("http://{}/_peers", relay.local_addr()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    })
+    .await;
+    let views: Vec<LocalPeerView> = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(views.len(), 1);
+    let view = &views[0];
+    assert_eq!(view.relay_id, "relay-peer");
+    assert_eq!(view.connections.len(), 3);
+    assert!(
+        view.connections
+            .windows(2)
+            .all(|pair| (pair[0].lane, pair[0].connection_id)
+                <= (pair[1].lane, pair[1].connection_id))
+    );
+    assert!(view.connections.iter().any(|conn| {
+        conn.lane == PeerConnectionLane::Control && conn.side == PeerConnectionSide::Responder
+    }));
+    assert!(view.connections.iter().any(|conn| {
+        conn.lane == PeerConnectionLane::Data && conn.side == PeerConnectionSide::Responder
+    }));
+    assert!(view.connections.iter().any(|conn| {
+        conn.lane == PeerConnectionLane::Data
+            && conn.side == PeerConnectionSide::Initiator
+            && conn.connection_id == outbound_data.stable_id()
+    }));
+    for conn in &view.connections {
+        let path = conn
+            .selected_path
+            .as_ref()
+            .expect("active bridge connection should have a selected path");
+        assert_eq!(path.kind, PeerPathKind::Bridge);
+        assert!(path.rtt_ms.is_finite() && path.rtt_ms >= 0.0);
+        assert!(path.cwnd_bytes > 0);
+        assert!(path.current_mtu >= 1200);
+        assert!(path.sent_packets > 0);
+        assert!(path.sent_bytes > 0);
+    }
+
+    // Mesh sync PeerSnapshot must stay clean and reject local diagnostic fields.
+    assert!(serde_json::from_value::<Vec<PeerSnapshot>>(raw).is_err());
+
+    // Closing one connection removes it immediately from `/_peers`.
+    let closed_id = outbound_data.stable_id();
+    outbound_data.close(VarInt::from_u32(0), b"done");
+    let views_after_close: Vec<LocalPeerView> = bounded(async {
+        http.get(format!("http://{}/_peers", relay.local_addr()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(views_after_close[0].connections.len(), 2);
+    assert!(
+        views_after_close[0]
+            .connections
+            .iter()
+            .all(|conn| conn.connection_id != closed_id)
+    );
+
+    peer.done().await;
+    tokio::task::block_in_place(|| relay.stop().unwrap());
+
+    // 2. Direct IP path verifies direct_ipv4 / direct_ipv6 classification on data lane.
+    let receiver = MeshNode::start(
+        &cfg,
+        false,
+        Router::new().route("/ping", get(|| async { "pong" })),
+    )
+    .await;
+    let sender = MeshNode::start(&cfg, false, Router::new()).await;
+    let target = receiver.relay_hint();
+    let response = bounded(sender.transport.send_request(
+        MeshLane::Data,
+        &target,
+        get_request("/ping"),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let data_conn = bounded(sender.transport.connection(MeshLane::Data, &target))
+        .await
+        .unwrap();
+    bounded(
+        data_conn
+            .paths_stream()
+            .wait_any(|path| path.is_selected() && path.is_ip()),
+    )
+    .await
+    .expect("direct IP path");
+
+    let direct_diags = sender.transport.peer_connection_diagnostics(target.id);
+    let data_diag = direct_diags
+        .iter()
+        .find(|conn| conn.lane == PeerConnectionLane::Data)
+        .expect("sender data connection diagnostics");
+    assert_eq!(data_diag.side, PeerConnectionSide::Initiator);
+    let path = data_diag
+        .selected_path
+        .as_ref()
+        .expect("selected direct path");
+    assert!(matches!(
+        path.kind,
+        PeerPathKind::DirectIpv4 | PeerPathKind::DirectIpv6
+    ));
+    assert!(path.sent_bytes > 0);
+
+    sender.done().await;
+    receiver.done().await;
+    bridge.stop().await.unwrap();
 }

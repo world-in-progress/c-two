@@ -1692,7 +1692,7 @@ async fn relay_control_error_declared_length_above_protocol_limit_rejects_before
         let limit = if status == 502 {
             crate::http_wire::MAX_CONTROL_ERROR_BYTES as u64
         } else {
-            crate::stream_wire::MAX_TERMINAL_PAYLOAD_BYTES
+            c2_wire::rpc::MAX_CALL_END_PAYLOAD_BYTES
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

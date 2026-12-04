@@ -157,6 +157,7 @@ cc.error.CoreError.__init__ = observe_error
                             .and_then(|value| value.extract::<String>()),
                     )
                     .unwrap();
+                    drop(worker_runtime);
                 });
             });
             let result = py.detach(move || observed.recv_timeout(Duration::from_secs(3)));
@@ -388,6 +389,7 @@ native_mod.NativeServerBridge.__init__ = gated_init
                                 .unwrap_or_default()
                         });
                     result_tx.send(outcome).unwrap();
+                    drop(worker_session);
                 });
             });
 
@@ -485,34 +487,44 @@ native_mod.NativeServerBridge.__init__ = gated_init
             let w1 = std::thread::spawn(move || {
                 Python::attach(|py| {
                     t1.send("host_started").unwrap();
-                    s1.borrow(py).host_started(py).unwrap()
+                    let result = s1.borrow(py).host_started(py).unwrap();
+                    drop(s1);
+                    result
                 })
             });
             let t2 = entered_tx.clone();
             let w2 = std::thread::spawn(move || {
                 Python::attach(|py| {
                     t2.send("server_credential").unwrap();
-                    s2.borrow(py).server_credential(py).unwrap().is_none()
+                    let result = s2.borrow(py).server_credential(py).unwrap().is_none();
+                    drop(s2);
+                    result
                 })
             });
             let t3 = entered_tx.clone();
             let w3 = std::thread::spawn(move || {
                 Python::attach(|py| {
                     t3.send("native_lifecycle_snapshot").unwrap();
-                    s3.borrow(py)
+                    let result = s3
+                        .borrow(py)
                         .native_lifecycle_snapshot(py)
                         .unwrap()
-                        .is_none()
+                        .is_none();
+                    drop(s3);
+                    result
                 })
             });
             let t4 = entered_tx.clone();
             let w4 = std::thread::spawn(move || {
                 Python::attach(|py| {
                     t4.send("native_terminal_outcome").unwrap();
-                    s4.borrow(py)
+                    let result = s4
+                        .borrow(py)
                         .native_terminal_outcome(py)
                         .unwrap()
-                        .is_none()
+                        .is_none();
+                    drop(s4);
+                    result
                 })
             });
             let t5 = entered_tx.clone();
@@ -520,6 +532,7 @@ native_mod.NativeServerBridge.__init__ = gated_init
                 Python::attach(|py| {
                     t5.send("set_relay_anchor_address").unwrap();
                     s5.borrow(py).set_relay_anchor_address(py, None).unwrap();
+                    drop(s5);
                     true
                 })
             });
@@ -528,6 +541,7 @@ native_mod.NativeServerBridge.__init__ = gated_init
                 Python::attach(|py| {
                     t6.send("clear_server_identity").unwrap();
                     s6.borrow(py).clear_server_identity(py).unwrap();
+                    drop(s6);
                     true
                 })
             });

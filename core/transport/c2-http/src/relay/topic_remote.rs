@@ -13,7 +13,7 @@ use bytes::{Buf, Bytes};
 use c2_config::CallMetadata;
 use c2_contract::ExpectedRouteContract;
 use c2_error::{C2Error, ErrorCode};
-use c2_mem::{WindowChunk, WindowSlice};
+use c2_mem::{DomainBudget, WindowChunk, WindowSlice};
 use c2_wire::rpc::CancelCause;
 use futures::StreamExt;
 use http::{Method, StatusCode, header};
@@ -29,11 +29,13 @@ use crate::topic_wire::{self, RecordKind};
 use crate::{TOPIC_CONFIRM_PATH, TOPIC_SUBSCRIBE_PATH, decode_control_error};
 
 use super::{
+    compression::{self, ContentCoding},
     iroh_transport::MeshLane,
     peer_client::{CONTROL_TIMEOUT, PeerHttpClient},
     peer_forward::{
         contract_headers, origin_request, peer_error, read_control_body, retry_peer_cancellation,
     },
+    topic_hub::{TopicCodecHold, TopicCodecTracker},
     types::PeerAddress,
 };
 
@@ -154,10 +156,13 @@ impl HttpUpstreamCancel {
 /// One topic response from the source relay, parsed as the same record stream
 /// an HTTP client consumes. Payload bytes are pulled through caller-charged
 /// windows exactly like the IPC upstream.
+/// `response` is declared before `_codec_hold` so the decoder's memory
+/// reservation drops before `TopicCodecHold` notifies `budget_changed`.
 pub(crate) struct HttpTopicUpstream {
     response: BodyDataStream,
     pending: Bytes,
     record_remaining: usize,
+    item_remaining: u64,
     ready: Option<u64>,
     terminal: Option<C2Error>,
     cancel: Arc<HttpUpstreamCancel>,
@@ -168,6 +173,9 @@ pub(crate) struct HttpTopicUpstream {
     partial: Option<PartialRecord>,
     header: [u8; topic_wire::RECORD_HEADER_LEN],
     small: [u8; 16],
+    compressed: bool,
+    max_payload_size: u64,
+    _codec_hold: Option<Arc<TopicCodecHold>>,
 }
 
 impl Drop for HttpTopicUpstream {
@@ -190,6 +198,13 @@ impl HttpTopicUpstream {
         self.cancel.clone()
     }
 
+    fn abort_body(&mut self) {
+        self.pending = Bytes::new();
+        self.response = Body::empty().into_data_stream();
+        self._codec_hold = None;
+        self.cancel.cancel(CancelCause::Consumer);
+    }
+
     /// Copy bytes into `dst` starting at `*filled`, advancing `filled` as
     /// each byte arrives so a dropped future resumes with the copied prefix
     /// intact. `Ok(false)` reports a clean end of stream while nothing of
@@ -204,6 +219,7 @@ impl HttpTopicUpstream {
     ) -> Result<bool, C2Error> {
         while *filled < dst.len() {
             if pending.is_empty() {
+                *pending = Bytes::new();
                 match response
                     .next()
                     .await
@@ -295,25 +311,64 @@ impl HttpTopicUpstream {
                 }
                 PartialRecord::Terminal { filled, bytes } => {
                     Self::read_body(&mut self.response, &mut self.pending, bytes, filled).await?;
+                    if self.compressed {
+                        if !self.pending.is_empty() {
+                            self.abort_body();
+                            return Err(protocol("bytes after topic terminal"));
+                        }
+                        self.pending = Bytes::new();
+                        while let Some(chunk) = self.response.next().await {
+                            match chunk {
+                                Ok(bytes) if bytes.is_empty() => continue,
+                                Ok(_) => {
+                                    self.abort_body();
+                                    return Err(protocol("bytes after topic terminal"));
+                                }
+                                Err(error) => {
+                                    self.abort_body();
+                                    return Err(protocol(format!(
+                                        "invalid compressed topic end: {error}"
+                                    )));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             match self.partial.take().expect("a completed record") {
                 PartialRecord::Header { .. } => {
-                    let (kind, len) = topic_wire::decode_header(self.header).map_err(protocol)?;
+                    let (kind, len) = match topic_wire::decode_header(self.header) {
+                        Ok(header) => header,
+                        Err(error) => {
+                            self.abort_body();
+                            return Err(protocol(error));
+                        }
+                    };
                     self.partial = Some(match kind {
                         RecordKind::Ready => PartialRecord::Ready { filled: 0 },
                         RecordKind::ItemBegin => {
-                            if self.ready.is_none() || self.record_remaining != 0 {
+                            if self.ready.is_none()
+                                || self.record_remaining != 0
+                                || self.item_remaining != 0
+                            {
+                                self.abort_body();
                                 return Err(protocol("upstream ITEM_BEGIN outside an item"));
                             }
                             PartialRecord::ItemBegin { filled: 0 }
                         }
                         RecordKind::ItemData => {
+                            self.abort_body();
                             return Err(protocol("upstream ITEM_DATA outside an item"));
                         }
                         RecordKind::Terminal => {
-                            let length =
-                                usize::try_from(len).map_err(|_| protocol("terminal too large"))?;
+                            if self.record_remaining != 0 || self.item_remaining != 0 {
+                                self.abort_body();
+                                return Err(protocol("upstream TERMINAL inside an item"));
+                            }
+                            let Ok(length) = usize::try_from(len) else {
+                                self.abort_body();
+                                return Err(protocol("terminal too large"));
+                            };
                             PartialRecord::Terminal {
                                 filled: 0,
                                 bytes: vec![0; length],
@@ -324,6 +379,7 @@ impl HttpTopicUpstream {
                 PartialRecord::Ready { .. } => {
                     let start = u64::from_le_bytes(self.small[..8].try_into().unwrap());
                     if self.ready.replace(start).is_some() || start == 0 {
+                        self.abort_body();
                         return Err(protocol("invalid upstream READY"));
                     }
                     self.partial = Some(PartialRecord::Header { filled: 0 });
@@ -332,15 +388,30 @@ impl HttpTopicUpstream {
                     let seq = u64::from_le_bytes(self.small[..8].try_into().unwrap());
                     let total = u64::from_le_bytes(self.small[8..].try_into().unwrap());
                     if seq == 0 {
+                        self.abort_body();
                         return Err(protocol("upstream item without a sequence"));
                     }
+                    if total > self.max_payload_size {
+                        // The upstream has violated its advertised route bound.
+                        // Drop its HTTP response immediately, so completion
+                        // cannot drain an unbounded compressed item.
+                        self.abort_body();
+                        return Err(protocol("topic upstream item exceeds route payload limit"));
+                    }
+                    self.item_remaining = total;
                     return Ok(HubUpstreamRecord::ItemBegin {
                         seq,
                         total_bytes: total,
                     });
                 }
                 PartialRecord::Terminal { bytes, .. } => {
-                    let terminal = topic_wire::decode_terminal(&bytes).map_err(protocol)?;
+                    let terminal = match topic_wire::decode_terminal(&bytes) {
+                        Ok(terminal) => terminal,
+                        Err(error) => {
+                            self.abort_body();
+                            return Err(protocol(error));
+                        }
+                    };
                     let mut error = terminal.error;
                     if terminal.status == topic_wire::Status::NotExecuted {
                         error
@@ -362,6 +433,10 @@ impl HttpTopicUpstream {
         slice: WindowSlice,
         max_bytes: usize,
     ) -> Result<WindowChunk, C2Error> {
+        if max_bytes as u64 > self.item_remaining {
+            self.abort_body();
+            return Err(protocol("topic upstream read exceeds item length"));
+        }
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(max_bytes)
@@ -375,17 +450,34 @@ impl HttpTopicUpstream {
             if self.record_remaining == 0 {
                 let mut header = [0; topic_wire::RECORD_HEADER_LEN];
                 self.read_exact_bytes(&mut header).await?;
-                let (kind, len) = topic_wire::decode_header(header).map_err(protocol)?;
+                let (kind, len) = match topic_wire::decode_header(header) {
+                    Ok(header) => header,
+                    Err(error) => {
+                        self.abort_body();
+                        return Err(protocol(error));
+                    }
+                };
                 if kind != RecordKind::ItemData {
+                    self.abort_body();
                     return Err(protocol("topic upstream data interrupted"));
                 }
-                self.record_remaining =
-                    usize::try_from(len).map_err(|_| protocol("data record too large"))?;
+                if len > self.item_remaining {
+                    self.abort_body();
+                    return Err(protocol("topic upstream data record exceeds item length"));
+                }
+                self.record_remaining = match usize::try_from(len) {
+                    Ok(len) => len,
+                    Err(_) => {
+                        self.abort_body();
+                        return Err(protocol("data record too large"));
+                    }
+                };
             }
             let take = (max_bytes - filled).min(self.record_remaining);
             self.read_exact_bytes(&mut bytes[filled..filled + take])
                 .await?;
             self.record_remaining -= take;
+            self.item_remaining -= take as u64;
             filled += take;
         }
         Ok(slice.into_buffer(bytes))
@@ -395,6 +487,7 @@ impl HttpTopicUpstream {
     /// When the caller broke out of `next_record`/`read_chunk` on consumer
     /// cancellation before decoding a wire terminal, returns `Ok(None)`.
     pub(crate) async fn completion(&mut self) -> Result<Option<C2Error>, C2Error> {
+        self.pending = Bytes::new();
         while let Some(chunk) = self
             .response
             .next()
@@ -426,14 +519,28 @@ pub(crate) struct OpenedRemoteUpstream {
 /// Open the single cross-relay upstream subscription toward the source relay.
 /// The request always carries the one-hop loop-prevention header; the source
 /// relays only local routes for it and never forwards again.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_remote_upstream(
     client: Arc<PeerHttpClient>,
     address: &PeerAddress,
     expected: &ExpectedRouteContract,
     topic_name: &str,
     metadata: &CallMetadata,
+    budget: &DomainBudget,
+    max_payload_size: u64,
+    codec_tracker: Option<TopicCodecTracker>,
 ) -> Result<OpenedRemoteUpstream, C2Error> {
-    let request = contract_headers(
+    let mut decode_guard = client
+        .uses_iroh(address)
+        .then(|| compression::reserve_decoder(budget))
+        .flatten()
+        .map(|guard| {
+            let hold = codec_tracker
+                .as_ref()
+                .and_then(|tracker| tracker.track(guard.bytes()));
+            (guard, hold)
+        });
+    let mut request = contract_headers(
         origin_request(
             Method::POST,
             TOPIC_SUBSCRIBE_PATH,
@@ -445,14 +552,22 @@ pub(crate) async fn open_remote_upstream(
         .header(header::CONTENT_LENGTH, "0"),
         expected,
         metadata,
-    )
-    .body(Body::empty())
-    .map_err(|error| transport(format!("topic upstream request build failed: {error}")))?;
+    );
+    if decode_guard.is_some() {
+        request = request.header(header::ACCEPT_ENCODING, compression::ZSTD_ENCODING);
+    }
+    let request = request
+        .body(Body::empty())
+        .map_err(|error| transport(format!("topic upstream request build failed: {error}")))?;
     let response = client
         .send(MeshLane::Data, address, request)
         .await
         .map_err(peer_error)?;
+    let coding = compression::parse_content_encoding(response.headers()).map_err(protocol)?;
     if response.status() != StatusCode::OK {
+        if coding != ContentCoding::Identity {
+            return Err(protocol("topic upstream compressed an error response"));
+        }
         return Err(upstream_refusal(response).await);
     }
     if single_header(response.headers(), "content-type") != Some(crate::topic_wire::MEDIA_TYPE) {
@@ -470,11 +585,35 @@ pub(crate) async fn open_remote_upstream(
         .filter(|value| valid_fingerprint(value))
         .ok_or_else(|| protocol("topic upstream response has an invalid registration identity"))?
         .to_owned();
+    let (compressed, body, codec_hold) = match coding {
+        ContentCoding::Identity => {
+            drop(decode_guard.take());
+            (false, response.into_body(), None)
+        }
+        ContentCoding::Zstd => {
+            let (guard, hold) = decode_guard
+                .take()
+                .ok_or_else(|| protocol("unsolicited compressed topic"))?;
+            if compression::parse_decoded_length(response.headers())
+                .map_err(protocol)?
+                .is_some()
+            {
+                return Err(protocol("unexpected decoded topic length"));
+            }
+            (
+                true,
+                compression::decode_body(response.into_body(), guard, None, None)
+                    .map_err(|error| protocol(error.to_string()))?,
+                hold,
+            )
+        }
+    };
     Ok(OpenedRemoteUpstream {
         source: HttpTopicUpstream {
-            response: response.into_body().into_data_stream(),
+            response: body.into_data_stream(),
             pending: Bytes::new(),
             record_remaining: 0,
+            item_remaining: 0,
             ready: None,
             terminal: None,
             cancel: Arc::new(HttpUpstreamCancel {
@@ -488,6 +627,9 @@ pub(crate) async fn open_remote_upstream(
             partial: None,
             header: [0; topic_wire::RECORD_HEADER_LEN],
             small: [0; 16],
+            compressed,
+            max_payload_size,
+            _codec_hold: codec_hold,
         },
         registration,
         token,
@@ -714,6 +856,10 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn test_budget() -> DomainBudget {
+        DomainBudget::from_limits(&c2_config::DomainLimits::default())
+    }
+
     fn peer_client() -> Arc<PeerHttpClient> {
         Arc::new(PeerHttpClient::new(&c2_config::RelayConfig::default(), None, None).unwrap())
     }
@@ -797,6 +943,9 @@ mod tests {
                 &expected_contract(),
                 "state",
                 &CallMetadata::default(),
+                &test_budget(),
+                c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
+                None,
             )
             .await
             .err()
@@ -827,10 +976,19 @@ mod tests {
         let client = peer_client();
         let expected = expected_contract();
         let metadata = CallMetadata::default();
-        let open_error = open_remote_upstream(client.clone(), &base, &expected, "state", &metadata)
-            .await
-            .err()
-            .expect("bare 404 must fail");
+        let open_error = open_remote_upstream(
+            client.clone(),
+            &base,
+            &expected,
+            "state",
+            &metadata,
+            &test_budget(),
+            c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
+            None,
+        )
+        .await
+        .err()
+        .expect("bare 404 must fail");
         let confirm = RemoteConfirm::new(
             client,
             &base,
@@ -1071,6 +1229,9 @@ mod tests {
             &expected_contract(),
             "state",
             &CallMetadata::default(),
+            &test_budget(),
+            c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
+            None,
         )
         .await
         .unwrap();
@@ -1116,6 +1277,9 @@ mod tests {
             &expected_contract(),
             "state",
             &CallMetadata::default(),
+            &test_budget(),
+            c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
+            None,
         )
         .await
         .unwrap();
@@ -1157,6 +1321,9 @@ mod tests {
             &expected_contract(),
             "state",
             &CallMetadata::default(),
+            &test_budget(),
+            c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
+            None,
         )
         .await
         .unwrap();
@@ -1195,5 +1362,158 @@ mod tests {
         }
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn compressed_non_200_error_response_is_rejected_as_protocol_violation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request_head(&mut stream).await;
+            let body = zstd::stream::encode_all(&b"error"[..], 1).unwrap();
+            let head = format!(
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-encoding: zstd\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        });
+        let error = open_remote_upstream(
+            peer_client(),
+            &PeerAddress::http(format!("http://{address}")),
+            &expected_contract(),
+            "state",
+            &CallMetadata::default(),
+            &test_budget(),
+            c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
+            None,
+        )
+        .await
+        .err()
+        .expect("compressed non-200 response must fail");
+        assert_eq!(error.code, ErrorCode::ProtocolViolation);
+        assert!(error.message.contains("compressed an error response"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn item_data_exceeding_item_begin_length_is_rejected_and_aborts_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request_head(&mut stream).await;
+            let mut body = topic_wire::ready(1).unwrap();
+            body.extend_from_slice(&topic_wire::item_begin(1, 4).unwrap());
+            // Declare 8 bytes of data for a 4-byte item.
+            body.extend_from_slice(&topic_wire::header(RecordKind::ItemData, 8));
+            body.extend_from_slice(&[1u8; 8]);
+            let mut out = topic_response_head();
+            out.extend_from_slice(&body);
+            let _ = stream.write_all(&out).await;
+            // Keep the connection open briefly to ensure completion() returns
+            // immediately after abort_body() rather than draining.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        });
+        let opened = open_remote_upstream(
+            peer_client(),
+            &PeerAddress::http(format!("http://{address}")),
+            &expected_contract(),
+            "state",
+            &CallMetadata::default(),
+            &test_budget(),
+            c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut upstream = opened.source;
+        match upstream.next_record().await.unwrap() {
+            HubUpstreamRecord::ItemBegin { seq, total_bytes } => {
+                assert_eq!((seq, total_bytes), (1, 4));
+            }
+            other => panic!("expected ITEM_BEGIN, got {other:?}"),
+        }
+        let budget = c2_mem::DomainBudget::from_limits(&c2_config::DomainLimits::default());
+        let window = budget.try_reserve_memory(4).unwrap().into_reusable_window();
+        let slice = window.reserve(4).await.unwrap();
+        let error = upstream.read_chunk(slice, 4).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProtocolViolation);
+        assert!(error.message.contains("exceeds item length"));
+        let completed =
+            tokio::time::timeout(std::time::Duration::from_millis(200), upstream.completion())
+                .await
+                .expect("completion() must not keep draining an aborted topic body");
+        assert!(completed.is_ok());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bytes_after_compressed_topic_terminal_abort_body_without_draining() {
+        let budget = c2_mem::DomainBudget::from_limits(&c2_config::DomainLimits {
+            memory_budget_bytes: 32 * 1024 * 1024,
+            ..Default::default()
+        });
+        let mut payload = topic_wire::ready(1).unwrap();
+        payload.extend_from_slice(&topic_wire::terminal(&topic_wire::Terminal {
+            status: topic_wire::Status::Failed,
+            complete_items: 0,
+            error: C2Error::new(ErrorCode::ResourceClosed, "ended"),
+        }));
+        // Flush the zstd block without ending the frame so the sender stays
+        // open like a misbehaving peer continuing to stream after Terminal.
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+        std::io::Write::write_all(&mut encoder, &payload).unwrap();
+        std::io::Write::flush(&mut encoder).unwrap();
+        let chunk1 = std::mem::take(encoder.get_mut());
+        std::io::Write::write_all(&mut encoder, b"trailing").unwrap();
+        std::io::Write::flush(&mut encoder).unwrap();
+        let chunk2 = std::mem::take(encoder.get_mut());
+        let (sender, receiver) =
+            futures::channel::mpsc::unbounded::<Result<Bytes, std::io::Error>>();
+        sender.unbounded_send(Ok(Bytes::from(chunk1))).unwrap();
+        sender.unbounded_send(Ok(Bytes::from(chunk2))).unwrap();
+        // Deliberately leave `sender` open so an un-aborted body would hang in completion().
+        let decoded = compression::decode_body(
+            Body::from_stream(receiver),
+            compression::reserve_decoder(&budget).unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut upstream = HttpTopicUpstream {
+            response: decoded.into_data_stream(),
+            pending: Bytes::new(),
+            record_remaining: 0,
+            item_remaining: 0,
+            ready: None,
+            terminal: None,
+            cancel: Arc::new(HttpUpstreamCancel {
+                client: peer_client(),
+                address: PeerAddress::http("http://127.0.0.1:1"),
+                token: "0".repeat(32),
+                handle: tokio::runtime::Handle::current(),
+                dispatched: Mutex::new(CancelDispatch::Pending),
+                finished: CancellationToken::new(),
+            }),
+            partial: None,
+            header: [0; topic_wire::RECORD_HEADER_LEN],
+            small: [0; 16],
+            compressed: true,
+            max_payload_size: c2_config::DEFAULT_MAX_PAYLOAD_SIZE,
+            _codec_hold: None,
+        };
+        let error = upstream.next_record().await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProtocolViolation);
+        assert!(error.message.contains("bytes after topic terminal"));
+        let completed =
+            tokio::time::timeout(std::time::Duration::from_millis(200), upstream.completion())
+                .await
+                .expect("completion() must not hang on a trailing-bytes aborted body");
+        assert!(completed.is_ok());
+        drop(upstream);
+        drop(sender);
+        assert_eq!(budget.snapshot().memory.used_bytes, 0);
     }
 }

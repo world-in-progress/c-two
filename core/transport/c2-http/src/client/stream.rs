@@ -832,9 +832,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_terminal_header_is_rejected_before_allocation_or_body_read() {
         for kind in [HttpStreamRecordKind::CallEnd, HttpStreamRecordKind::Failure] {
-            // An HTTP payload includes status/count, whereas IPC also has its
-            // kind byte and the twelve RID/flags bytes in total_len.
-            let length = u64::from(u32::MAX) - 12;
+            let length = stream_wire::MAX_TERMINAL_PAYLOAD_BYTES + 1;
             let header = encode_header(kind, length).to_vec();
             let router = Router::new().route(
                 "/call",
@@ -865,7 +863,7 @@ mod tests {
             assert!(
                 error
                     .message
-                    .contains("terminal payload exceeds IPC CALL_END limit")
+                    .contains("terminal payload exceeds the inline terminal limit")
             );
             assert_eq!(error.details["transport_phase"], "dispatch_uncertain");
             assert_eq!(error.details["dispatch_phase"], "dispatch_uncertain");

@@ -1,6 +1,6 @@
 # C-Two Java SDK
 
-The Java 17 SDK uses the Maven coordinates `io.github.world-in-progress:c-two-sdk:0.13.0-rc.3` and depends on `io.github.world-in-progress:fastdb-java:0.4.0` for portable payloads. The JNI library projects Core's runtime, transport, contracts and lifecycle.
+The Java 17 SDK uses the Maven coordinates `io.github.world-in-progress:c-two-sdk:0.13.0-rc.4` and depends on `io.github.world-in-progress:fastdb-java:0.4.0` for portable payloads. The JNI library projects Core's runtime, transport, contracts and lifecycle.
 
 Generate a Java client and resource adapter from a portable contract descriptor using the c3 built from this checkout:
 

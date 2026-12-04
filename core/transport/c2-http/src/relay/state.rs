@@ -1164,6 +1164,32 @@ impl RelayState {
             .collect()
     }
 
+    /// Snapshot known peer relays for the local-only `/_peers` endpoint,
+    /// combining route-table membership with read-only diagnostics from live
+    /// admitted iroh connections without holding the route-table lock.
+    pub fn list_peer_views(&self) -> Vec<super::types::LocalPeerView> {
+        let peers = self.list_peers();
+        let mesh = self.peer_client.iroh();
+        peers
+            .into_iter()
+            .map(|peer| {
+                let connections = match (mesh, peer.address.endpoint_id()) {
+                    (Some(mesh), Some(endpoint_id)) => {
+                        mesh.peer_connection_diagnostics(endpoint_id)
+                    }
+                    _ => Vec::new(),
+                };
+                super::types::LocalPeerView {
+                    relay_id: peer.relay_id,
+                    address: peer.address,
+                    route_count: peer.route_count,
+                    status: peer.status,
+                    connections,
+                }
+            })
+            .collect()
+    }
+
     pub fn local_route_count(&self) -> u32 {
         self.route_table.read().local_route_count()
     }

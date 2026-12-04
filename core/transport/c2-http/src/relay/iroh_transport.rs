@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     future::Future,
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, OnceLock, Weak},
     task::{Context, Poll},
@@ -17,10 +18,10 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, NetReportConfig, RelayMode, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, NetReportConfig, RelayMode, SecretKey, TransportAddr,
     endpoint::{
-        AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks,
-        QuicTransportConfig, VarInt, WeakConnectionHandle, presets,
+        AfterHandshakeOutcome, BeforeConnectOutcome, Connection, ConnectionError, EndpointHooks,
+        QuicTransportConfig, Side, StoppedError, VarInt, WeakConnectionHandle, presets,
     },
 };
 use iroh_relay::{RelayQuicConfig, tls::CaTlsConfig};
@@ -29,19 +30,27 @@ use sha2::{Digest, Sha256};
 use tokio::{sync::OnceCell, task::JoinSet, time::timeout};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-use super::{peer_client::PeerRequestError, transport::IrohQuicBiStream};
+use super::{
+    peer_client::PeerRequestError,
+    transport::IrohQuicBiStream,
+    types::{
+        PeerConnectionDiagnostics, PeerConnectionLane, PeerConnectionSide, PeerPathDiagnostics,
+        PeerPathKind,
+    },
+};
 use crate::{
     private_state::{constant_time_eq, persistent_hex32, state_dir},
     tls::relay_server_cert_verifier,
 };
 
-pub const MESH_AUTH_ALPN: &[u8] = b"c2/mesh-auth/10";
-pub const MESH_CTRL_ALPN: &[u8] = b"c2/mesh-ctrl/10";
-pub const MESH_DATA_ALPN: &[u8] = b"c2/mesh-data/10";
+pub const MESH_AUTH_ALPN: &[u8] = b"c2/mesh-auth/11";
+pub const MESH_CTRL_ALPN: &[u8] = b"c2/mesh-ctrl/11";
+pub const MESH_DATA_ALPN: &[u8] = b"c2/mesh-data/11";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_GRANT_TTL: Duration = Duration::from_secs(60);
 const MAX_AUTH_GRANTS: usize = 1024;
 const AUTH_WARN_INTERVAL: Duration = Duration::from_secs(5);
+const AUTH_OK: VarInt = VarInt::from_u32(0);
 const AUTH_DENIED: VarInt = VarInt::from_u32(403);
 const AUTH_DENIED_REASON: &[u8] = b"unauthenticated mesh peer";
 const AUTH_REVOKED: &str = "mesh peer revoked during authentication";
@@ -230,6 +239,77 @@ impl IrohMeshTransport {
 
     pub(super) fn is_peer_connection_active(&self, peer: AuthenticatedIrohPeer) -> bool {
         self.auth.is_peer_connection_active(peer)
+    }
+
+    /// Sample read-only diagnostics from live admitted inbound and outbound
+    /// connections for one peer without dialing or holding internal locks while
+    /// reading QUIC path statistics.
+    pub(super) fn peer_connection_diagnostics(
+        &self,
+        endpoint_id: EndpointId,
+    ) -> Vec<PeerConnectionDiagnostics> {
+        let handles: Vec<WeakConnectionHandle> = {
+            let state = self.auth.state.lock();
+            state
+                .connections
+                .get(&endpoint_id)
+                .map(|conns| conns.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        let mut diagnostics = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let Some(conn) = handle.upgrade() else {
+                continue;
+            };
+            if conn.close_reason().is_some() {
+                continue;
+            }
+            let lane = match conn.alpn() {
+                MESH_CTRL_ALPN => PeerConnectionLane::Control,
+                MESH_DATA_ALPN => PeerConnectionLane::Data,
+                _ => continue,
+            };
+            let side = match conn.side() {
+                Side::Client => PeerConnectionSide::Initiator,
+                Side::Server => PeerConnectionSide::Responder,
+            };
+            let selected_path = conn
+                .paths()
+                .into_iter()
+                .find(|path| path.is_selected())
+                .map(|path| {
+                    let stats = path.stats();
+                    let kind = match path.remote_addr() {
+                        TransportAddr::Ip(SocketAddr::V4(_)) => PeerPathKind::DirectIpv4,
+                        TransportAddr::Ip(SocketAddr::V6(_)) => PeerPathKind::DirectIpv6,
+                        TransportAddr::Relay(_) => PeerPathKind::Bridge,
+                        _ => PeerPathKind::Other,
+                    };
+                    let path_id = path
+                        .id()
+                        .to_string()
+                        .parse::<u32>()
+                        .expect("noq PathId formats as u32");
+                    PeerPathDiagnostics {
+                        path_id,
+                        kind,
+                        rtt_ms: (stats.rtt.as_micros() as f64) / 1000.0,
+                        cwnd_bytes: stats.cwnd,
+                        current_mtu: stats.current_mtu,
+                        sent_packets: stats.sent_packets,
+                        lost_packets: stats.lost_packets,
+                        sent_bytes: stats.sent_bytes,
+                    }
+                });
+            diagnostics.push(PeerConnectionDiagnostics {
+                lane,
+                connection_id: conn.stable_id(),
+                side,
+                selected_path,
+            });
+        }
+        diagnostics.sort_by_key(|entry| (entry.lane, entry.connection_id));
+        diagnostics
     }
 
     async fn connection(
@@ -435,6 +515,7 @@ struct MeshAuth {
     key: HmacSha256,
     state: Mutex<MeshAuthState>,
     auth_warnings: Mutex<AuthWarnLimiter>,
+    proof_delivery_warnings: Mutex<AuthWarnLimiter>,
     admission_warnings: Mutex<AuthWarnLimiter>,
     attempts: Mutex<HashMap<EndpointId, Arc<OnceCell<bool>>>>,
     #[cfg(test)]
@@ -482,6 +563,45 @@ impl Drop for AuthAttemptGuard<'_> {
     }
 }
 
+struct AuthConnGuard {
+    conn: Connection,
+    accepted: bool,
+}
+
+impl AuthConnGuard {
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            accepted: false,
+        }
+    }
+
+    fn accept(mut self) {
+        self.accepted = true;
+    }
+}
+
+impl Drop for AuthConnGuard {
+    fn drop(&mut self) {
+        if self.accepted {
+            self.conn.close(AUTH_OK, b"");
+        } else {
+            self.conn.close(AUTH_DENIED, AUTH_DENIED_REASON);
+        }
+    }
+}
+
+fn responder_proof_delivered(stopped: Result<Option<VarInt>, StoppedError>) -> bool {
+    match stopped {
+        Ok(None) => true,
+        Ok(Some(_)) => false,
+        Err(StoppedError::ConnectionLost(ConnectionError::ApplicationClosed(close))) => {
+            close.error_code == AUTH_OK
+        }
+        Err(_) => false,
+    }
+}
+
 impl MeshAuth {
     fn new(secret: &[u8]) -> Self {
         Self {
@@ -489,6 +609,7 @@ impl MeshAuth {
             key: HmacSha256::new(secret),
             state: Mutex::default(),
             auth_warnings: Mutex::default(),
+            proof_delivery_warnings: Mutex::default(),
             admission_warnings: Mutex::default(),
             attempts: Mutex::default(),
             #[cfg(test)]
@@ -629,11 +750,14 @@ impl MeshAuth {
         {
             return Err(AUTH_REVOKED);
         }
-        let conn = endpoint
-            .connect(addr, MESH_AUTH_ALPN)
-            .await
-            .map_err(|_| "could not connect for mesh authentication")?;
+        let conn = AuthConnGuard::new(
+            endpoint
+                .connect(addr, MESH_AUTH_ALPN)
+                .await
+                .map_err(|_| "could not connect for mesh authentication")?,
+        );
         let (mut send, mut recv) = conn
+            .conn
             .open_bi()
             .await
             .map_err(|_| "auth stream unavailable")?;
@@ -658,7 +782,7 @@ impl MeshAuth {
         send.write_all(
             &self
                 .key
-                .tag(b"c2-mesh-auth-v10-init", a, b, &nonce_a, &nonce_b),
+                .tag(b"c2-mesh-auth-v11-init", a, b, &nonce_a, &nonce_b),
         )
         .await
         .map_err(|_| "could not send mesh initiator proof")?;
@@ -672,24 +796,31 @@ impl MeshAuth {
             .map_err(|_| "invalid mesh responder proof length")?;
         let expected = self
             .key
-            .tag(b"c2-mesh-auth-v10-resp", b, a, &nonce_a, &nonce_b);
+            .tag(b"c2-mesh-auth-v11-resp", b, a, &nonce_a, &nonce_b);
         if !constant_time_eq(&expected, &tag_b) {
             return Err("invalid mesh responder proof");
         }
         if !self.commit_grant(b, attempt.id) {
             return Err(AUTH_REVOKED);
         }
+        conn.accept();
         Ok(())
     }
 
     async fn serve_auth(&self, conn: &Connection) {
-        let reason = match timeout(AUTH_TIMEOUT, self.respond(conn)).await {
+        let mut grant_committed = false;
+        let reason = match timeout(AUTH_TIMEOUT, self.respond(conn, &mut grant_committed)).await {
             Ok(Ok(())) => return,
             Ok(Err(reason)) => reason,
+            Err(_) if grant_committed => "mesh responder proof delivery timed out",
             Err(_) => "authentication timed out",
         };
         conn.close(AUTH_DENIED, AUTH_DENIED_REASON);
-        self.warn_auth_failure(conn.remote_id(), reason);
+        if grant_committed {
+            self.warn_proof_delivery(conn.remote_id(), reason);
+        } else {
+            self.warn_auth_failure(conn.remote_id(), reason);
+        }
     }
 
     fn warn_auth_failure(&self, peer: EndpointId, reason: &'static str) {
@@ -701,7 +832,21 @@ impl MeshAuth {
         }
     }
 
-    async fn respond(&self, conn: &Connection) -> Result<(), &'static str> {
+    fn warn_proof_delivery(&self, peer: EndpointId, reason: &'static str) {
+        let warning = self.proof_delivery_warnings.lock().record(Instant::now());
+        if let Some(suppressed) = warning {
+            tracing::warn!(
+                remote_id = %peer, reason, suppressed,
+                "mesh responder proof delivery unconfirmed"
+            );
+        }
+    }
+
+    async fn respond(
+        &self,
+        conn: &Connection,
+        grant_committed: &mut bool,
+    ) -> Result<(), &'static str> {
         // Return fixed diagnostics so peer-supplied transport errors never enter the log.
         let a = conn.remote_id();
         let attempt = self.begin_auth(a);
@@ -734,25 +879,27 @@ impl MeshAuth {
             .map_err(|_| "invalid mesh initiator proof length")?;
         let expected = self
             .key
-            .tag(b"c2-mesh-auth-v10-init", a, b, &nonce_a, &nonce_b);
+            .tag(b"c2-mesh-auth-v11-init", a, b, &nonce_a, &nonce_b);
         if !constant_time_eq(&expected, &tag_a) {
             return Err("invalid mesh initiator proof");
         }
         if !self.commit_grant(a, attempt.id) {
             return Err(AUTH_REVOKED);
         }
+        *grant_committed = true;
         send.write_all(
             &self
                 .key
-                .tag(b"c2-mesh-auth-v10-resp", b, a, &nonce_a, &nonce_b),
+                .tag(b"c2-mesh-auth-v11-resp", b, a, &nonce_a, &nonce_b),
         )
         .await
         .map_err(|_| "could not send mesh responder proof")?;
         send.finish()
             .map_err(|_| "could not finish mesh responder proof")?;
-        send.stopped()
-            .await
-            .map_err(|_| "mesh responder proof delivery failed")?;
+        // Retain the connection until the peer ACKs tag_b + FIN or closes cleanly with code 0.
+        if !responder_proof_delivered(send.stopped().await) {
+            return Err("mesh responder proof delivery failed");
+        }
         Ok(())
     }
 }

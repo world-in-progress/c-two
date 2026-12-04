@@ -1189,7 +1189,7 @@ async fn reserved_route_pending_cannot_activate_after_generation_change() {
     let server = &fixture.server;
     let route = admission_route(server, "grid", ConcurrencyMode::Parallel).await;
     let identity = call_identity("grid");
-    let request = reserve_accepted_route_execution(server, &identity, 0, CallMode::Unary)
+    let request = reserve_accepted_route_execution(server, &identity, 0, CallMode::Unary, false)
         .ok()
         .expect("route reservation");
     assert_eq!(route.scheduler.snapshot().pending, 1);
@@ -1275,17 +1275,17 @@ async fn admission_keeps_contract_identity_and_method_error_priority() {
     let identity = call_identity("grid");
     server.close_business_admission("test").await;
     assert!(matches!(
-        reserve_accepted_route_execution(server, &identity, 0, CallMode::Unary),
+        reserve_accepted_route_execution(server, &identity, 0, CallMode::Unary, false),
         Err(RouteAdmissionError::Acquire(SchedulerAcquireError::Closed))
     ));
     assert!(matches!(
-        reserve_accepted_route_execution(server, &identity, 99, CallMode::Unary),
+        reserve_accepted_route_execution(server, &identity, 99, CallMode::Unary, false),
         Err(RouteAdmissionError::UnknownMethod { .. })
     ));
     let mut wrong = identity;
     wrong.abi_hash = "0".repeat(64);
     assert!(matches!(
-        reserve_accepted_route_execution(server, &wrong, 99, CallMode::Unary),
+        reserve_accepted_route_execution(server, &wrong, 99, CallMode::Unary, false),
         Err(RouteAdmissionError::ContractMismatch { .. })
     ));
 }
@@ -4721,11 +4721,9 @@ async fn chunked_request_payload_limit_reports_size_before_callback() {
     );
 }
 
-/// A first chunk reserves its route before a later unary frame can reserve it.
-/// Holding the real reassembly pool pauses only backing allocation; PING proves
-/// the receive loop still reaches the later unary admission.
+/// A pending upload counts toward capacity while a complete call executes.
 #[tokio::test]
-async fn first_chunk_write_precedes_later_unary_on_same_connection() {
+async fn complete_unary_precedes_incomplete_upload_on_same_connection() {
     use std::sync::Mutex;
 
     struct RecordOrder(Arc<Mutex<Vec<u16>>>);
@@ -4743,7 +4741,7 @@ async fn first_chunk_write_precedes_later_unary_on_same_connection() {
     }
 
     for mode in [ConcurrencyMode::Exclusive, ConcurrencyMode::ReadParallel] {
-        let server = chunk_test_server("ipc://first_chunk_before_unary", 3);
+        let server = chunk_test_server("ipc://unary_before_incomplete_upload", 3);
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut route = make_host_route(&server, "grid");
         route.scheduler = Arc::new(Scheduler::with_admission(
@@ -4761,8 +4759,6 @@ async fn first_chunk_write_precedes_later_unary_on_same_connection() {
         let (mut client, stream) = isolated_pair().await;
         let handler = tokio::spawn(handle_connection(Arc::clone(&server), stream));
         handshake_test_client(&mut client).await;
-        let pool = server.chunk_registry.pool();
-        let backing = pool.write();
         client
             .write_all(&value_chunk_call_frame(1, 0, 11, b"first-", "grid"))
             .await
@@ -4777,37 +4773,27 @@ async fn first_chunk_write_precedes_later_unary_on_same_connection() {
         )
         .unwrap();
         client.write_all(&unary).await.unwrap();
-        client
-            .write_all(&encode_frame(
-                3,
-                FLAG_SIGNAL,
-                &c2_wire::msg_type::PING_BYTES,
-            ))
-            .await
-            .unwrap();
         let (id, _, payload) = read_reply_frame(&mut client).await;
-        assert_eq!((id, payload.as_slice()), (3, PONG_BYTES.as_slice()));
-        assert_eq!(scheduler.snapshot().pending, 2);
-        assert!(order.lock().unwrap().is_empty());
-        drop(backing);
+        assert_eq!(id, 2);
+        let (control, used) = decode_test_call_end(&payload, 0).unwrap();
+        assert!(matches!(control, TestReply::Success));
+        assert_eq!(&payload[used..], b"read");
+        assert_eq!(*order.lock().unwrap(), [1]);
+        wait_until("only the incomplete upload holds capacity", || {
+            scheduler.snapshot().pending == 1
+        })
+        .await;
+
         client
             .write_all(&chunked_call_frame(1, 1, 2, b"write", "grid"))
             .await
             .unwrap();
-        let mut replies = HashMap::new();
-        for _ in 0..2 {
-            let (id, _, payload) = read_reply_frame(&mut client).await;
-            replies.insert(id, payload);
-        }
-        for (id, bytes) in [(1, b"first-write".as_slice()), (2, b"read".as_slice())] {
-            let (control, used) = decode_test_call_end(&replies[&id], 0).unwrap();
-            assert!(
-                matches!(control, TestReply::Success),
-                "request {id}: {control:?}"
-            );
-            assert_eq!(&replies[&id][used..], bytes);
-        }
-        assert_eq!(*order.lock().unwrap(), [0, 1]);
+        let (id, _, payload) = read_reply_frame(&mut client).await;
+        assert_eq!(id, 1);
+        let (control, used) = decode_test_call_end(&payload, 0).unwrap();
+        assert!(matches!(control, TestReply::Success));
+        assert_eq!(&payload[used..], b"first-write");
+        assert_eq!(*order.lock().unwrap(), [1, 0]);
         assert_eq!(server.chunk_registry.active_count(), 0);
         drop(client);
         handler.await.unwrap();
@@ -4927,9 +4913,21 @@ async fn pending_registration_does_not_delay_reader_route_reservations() {
         ))
         .await
         .unwrap();
-    let (id, _, payload) = read_reply_frame(&mut client).await;
-    assert_eq!((id, payload.as_slice()), (3, PONG_BYTES.as_slice()));
-    assert_eq!(scheduler.snapshot().pending, 2);
+    let mut initial_replies = HashSet::new();
+    for _ in 0..2 {
+        let (id, _, payload) = read_reply_frame(&mut client).await;
+        assert!(initial_replies.insert(id));
+        match id {
+            2 => assert!(matches!(
+                decode_test_call_end(&payload, 0).unwrap().0,
+                TestReply::Success
+            )),
+            3 => assert_eq!(payload.as_slice(), PONG_BYTES.as_slice()),
+            other => panic!("unexpected reply before second chunk: {other}"),
+        }
+    }
+    assert_eq!(initial_replies, HashSet::from([2, 3]));
+    assert_eq!(scheduler.snapshot().pending, 1);
     drop(backing);
     drop(registration);
     pending_registration.await.unwrap();
@@ -4937,16 +4935,12 @@ async fn pending_registration_does_not_delay_reader_route_reservations() {
         .write_all(&chunked_call_frame(1, 1, 2, b"-done", "grid"))
         .await
         .unwrap();
-    let mut replies = HashSet::new();
-    for _ in 0..2 {
-        let (id, _, reply) = read_reply_frame(&mut client).await;
-        assert!(replies.insert(id));
-        assert!(matches!(
-            decode_test_call_end(&reply, 0).unwrap().0,
-            TestReply::Success
-        ));
-    }
-    assert_eq!(replies, HashSet::from([1, 2]));
+    let (id, _, reply) = read_reply_frame(&mut client).await;
+    assert_eq!(id, 1);
+    assert!(matches!(
+        decode_test_call_end(&reply, 0).unwrap().0,
+        TestReply::Success
+    ));
     drop(client);
     handler.await.unwrap();
 }

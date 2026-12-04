@@ -1305,6 +1305,27 @@ impl Fixture {
         relay_config: RelayConfig,
         host_budget: DomainBudget,
     ) -> Self {
+        Self::start_with_mode(
+            carrier,
+            operations,
+            bytes,
+            input_len,
+            relay_config,
+            host_budget,
+            ConcurrencyMode::Parallel,
+        )
+        .await
+    }
+
+    async fn start_with_mode(
+        carrier: Carrier,
+        operations: u64,
+        bytes: u64,
+        input_len: usize,
+        relay_config: RelayConfig,
+        host_budget: DomainBudget,
+        concurrency_mode: ConcurrencyMode,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let socket = listener.local_addr().unwrap();
         let url = format!("http://{socket}");
@@ -1373,7 +1394,7 @@ impl Fixture {
                     signature_hash: TEST_SIGNATURE_HASH.into(),
                     method_names: vec!["other".into(), "target".into(), "ping".into()],
                     access_map: HashMap::new(),
-                    concurrency_mode: ConcurrencyMode::Parallel,
+                    concurrency_mode,
                     limits: SchedulerLimits::default(),
                 },
                 probe.clone(),
@@ -2366,6 +2387,94 @@ async fn chunked_upload_failure(timeout: bool) {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_relay_upload_keeps_ready_calls_and_reclaims_reassembly() {
+    const READY_INPUT: [u8; 32] = [7; 32];
+    let length = CHUNKED_INPUT_LEN;
+    let mut fixture = Fixture::start_with_mode(
+        Carrier::Chunked,
+        3,
+        forwarding_budget(Carrier::Chunked, length),
+        READY_INPUT.len(),
+        RelayConfig::default(),
+        server_budget(Carrier::Chunked),
+        ConcurrencyMode::Exclusive,
+    )
+    .await;
+    let result = AssertUnwindSafe(async {
+        let mut upload = bounded(tokio::net::TcpStream::connect(fixture.socket))
+            .await
+            .unwrap();
+        let head = fixture.head("target", &format!("Content-Length: {length}"));
+        bounded(upload.write_all(head.as_bytes())).await.unwrap();
+        bounded(upload.write_all(&vec![7; length / 2]))
+            .await
+            .unwrap();
+        eventually(|| fixture.server.domain_snapshot().memory.used_bytes >= length as u64).await;
+
+        let old_client = fixture.client.clone();
+        let old_binding = fixture.binding.clone();
+        let whole = tokio::spawn(async move {
+            old_client
+                .call_bound_phased(&old_binding, "other", &READY_INPUT, &CallMetadata::empty())
+                .await
+        });
+        bounded(fixture.probe.entered[0].notified()).await;
+        assert!(fixture.client.is_connected());
+
+        bounded(upload.shutdown()).await.unwrap();
+        eventually(|| !fixture.client.is_connected()).await;
+        let (replacement, binding, _) =
+            bounded(fixture.state.acquire_upstream_for_route(&fixture.entry))
+                .await
+                .unwrap_or_else(|_| panic!("a fresh connection must acquire the same route"));
+        assert!(!Arc::ptr_eq(&fixture.client, &replacement.client()));
+        let replacement_call = tokio::spawn(async move {
+            replacement
+                .client()
+                .call_bound_phased(&binding, "ping", &READY_INPUT, &CallMetadata::empty())
+                .await
+        });
+
+        fixture.release(0);
+        assert_eq!(
+            bounded(whole)
+                .await
+                .unwrap()
+                .unwrap()
+                .into_owned_bytes()
+                .unwrap(),
+            vec![0; 32]
+        );
+        assert_eq!(
+            bounded(replacement_call)
+                .await
+                .unwrap()
+                .unwrap()
+                .into_owned_bytes()
+                .unwrap(),
+            vec![2; 32]
+        );
+        eventually(|| {
+            fixture
+                .client
+                .connection_observation()
+                .unwrap()
+                .snapshot()
+                .is_some()
+        })
+        .await;
+        eventually(|| fixture.server.domain_snapshot().memory.used_bytes == 0).await;
+        assert_eq!(fixture.probe.calls[1].load(Ordering::SeqCst), 0);
+    })
+    .catch_unwind()
+    .await;
+    fixture.stop().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum WriterPausePoint {
     BeforeFirstByte,
@@ -2815,8 +2924,8 @@ async fn assert_same_upstream(fixture: &Fixture) {
     assert!(fixture.client.is_connected());
 }
 
-async fn start_fixture_edge(
-    fixture: &Fixture,
+async fn start_edge(
+    state: &Arc<RelayState>,
 ) -> (
     std::net::SocketAddr,
     tokio_util::sync::CancellationToken,
@@ -2827,12 +2936,12 @@ async fn start_fixture_edge(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = tokio_util::sync::CancellationToken::new();
-    let config = fixture.state.config();
+    let config = state.config();
     let http = HttpListener {
-        app: super::router::build_edge_router(fixture.state.clone()),
+        app: super::router::build_edge_router(state.clone()),
         surface: ListenerSurface::PublicEdge,
         tls: None,
-        memory_budget: fixture.state.domain_snapshot().memory.limit_bytes,
+        memory_budget: state.domain_snapshot().memory.limit_bytes,
         edge_limits: Some(EdgeLimits {
             max_connections: config.edge_max_connections,
             max_concurrent_streams: config.edge_max_concurrent_streams,
@@ -2948,7 +3057,7 @@ async fn active_edge_h1_and_h2_unary_calls_outlive_upload_and_edge_idle_timeouts
         server_budget(Carrier::Inline),
     )
     .await;
-    let (edge, stop, task) = start_fixture_edge(&fixture).await;
+    let (edge, stop, task) = start_edge(&fixture.state).await;
     let result = AssertUnwindSafe(async {
         for (index, (method, version)) in [
             ("other", http::Version::HTTP_11),
@@ -3023,7 +3132,7 @@ async fn h2_empty_data_frames_do_not_extend_the_upload_deadline() {
         server_budget(Carrier::Inline),
     )
     .await;
-    let (addr, stop, driver) = start_fixture_edge(&fixture).await;
+    let (addr, stop, driver) = start_edge(&fixture.state).await;
     let result = AssertUnwindSafe(async {
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
@@ -3079,7 +3188,116 @@ async fn h2_empty_data_frames_do_not_extend_the_upload_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stalled_and_invalid_h2_topic_confirms_leave_outcome_controls_free() {
+async fn edge_h2_checks_routes_before_waiting_for_request_body_end() {
+    let state = super::test_support::test_state_for_client();
+    let (addr, stop, driver) = start_edge(&state).await;
+    let result = AssertUnwindSafe(async {
+        use crate::{OUTCOME_PATH, RECOVER_PATH, TOPIC_SUBSCRIBE_PATH};
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
+        let reader = tokio::spawn(conn);
+        for (method, path, query) in [
+            ("GET", OUTCOME_PATH, "route=missing"),
+            ("POST", RECOVER_PATH, "route=missing&method=ping"),
+            ("POST", TOPIC_SUBSCRIBE_PATH, "route=missing&topic=state"),
+        ] {
+            let request = expected_http_request(
+                http::Request::builder()
+                    .method(method)
+                    .uri(format!("http://{addr}{path}?{query}"))
+                    .version(http::Version::HTTP_2),
+            )
+            .header("x-c2-call-id", "missing")
+            .header("accept", crate::topic_wire::MEDIA_TYPE)
+            .header("x-c2-topic-start", "latest")
+            .header("x-c2-topic-on-lag", "skip")
+            .body(())
+            .unwrap();
+            let (response, upload) = send.send_request(request, false).unwrap();
+            let response = bounded(response).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            drop(upload);
+        }
+        drop(send);
+        bounded(reader).await.unwrap().unwrap();
+    })
+    .catch_unwind()
+    .await;
+    stop.cancel();
+    bounded(driver).await.unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edge_h2_header_list_limit_keeps_full_call_metadata_and_the_connection_usable() {
+    let state = super::test_support::test_state_for_client();
+    let (addr, stop, driver) = start_edge(&state).await;
+    let result = AssertUnwindSafe(async {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
+        let reader = tokio::spawn(conn);
+        // The header value alone occupies 64 KiB. The header name, entry
+        // overhead and pseudo-headers put the list over the receive limit.
+        let request = http::Request::get(format!("http://{addr}/health"))
+            .version(http::Version::HTTP_2)
+            .header(
+                "x-test-header",
+                "a".repeat(c2_config::EDGE_MAX_HEADER_LIST_SIZE as usize),
+            )
+            .body(())
+            .unwrap();
+        let (response, _) = send.send_request(request, true).unwrap();
+        assert_eq!(
+            bounded(response).await.unwrap().status(),
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+        );
+
+        // Many tiny headers also exceed the 64 KiB RFC 7541 header-list size
+        // budget (32 bytes overhead per entry plus name/value bytes).
+        let mut many_entries = http::Request::get(format!("http://{addr}/health"))
+            .version(http::Version::HTTP_2);
+        for _ in 0..2_100 {
+            many_entries = many_entries.header("x", "a");
+        }
+        let (response, _) = send.send_request(many_entries.body(()).unwrap(), true).unwrap();
+        assert_eq!(
+            bounded(response).await.unwrap().status(),
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+        );
+
+        let mut request = expected_http_request(
+            http::Request::get(format!("http://{addr}/health")).version(http::Version::HTTP_2),
+        );
+        let entry_len = c2_config::MAX_CALL_METADATA_TOTAL_BYTES / 4;
+        for index in 0..4 {
+            let key = format!("context{index}");
+            let value = "v".repeat(entry_len - key.len());
+            request = request.header(format!("x-c2-meta-{key}"), value);
+        }
+        let request = request.body(()).unwrap();
+        let metadata = crate::http_wire::metadata_from_headers(request.headers()).unwrap();
+        assert_eq!(
+            metadata.total_bytes(),
+            c2_config::MAX_CALL_METADATA_TOTAL_BYTES
+        );
+        let (response, _) = send.send_request(request, true).unwrap();
+        assert_eq!(bounded(response).await.unwrap().status(), StatusCode::OK);
+        drop(send);
+        bounded(reader).await.unwrap().unwrap();
+    })
+    .catch_unwind()
+    .await;
+    stop.cancel();
+    bounded(driver).await.unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_h2_invalid_topic_confirms_reject_before_body_wait_and_leave_outcome_controls_free() {
     let fixture = Fixture::start_configured(
         Carrier::Inline,
         64,
@@ -3089,7 +3307,17 @@ async fn stalled_and_invalid_h2_topic_confirms_leave_outcome_controls_free() {
         server_budget(Carrier::Inline),
     )
     .await;
-    let (addr, stop, driver) = start_fixture_edge(&fixture).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let http = super::transport::HttpListener {
+        app: super::router::build_local_router(fixture.state.clone()),
+        surface: super::transport::ListenerSurface::LocalControl,
+        tls: None,
+        memory_budget: fixture.state.domain_snapshot().memory.limit_bytes,
+        edge_limits: None,
+    };
+    let driver = tokio::spawn(http.serve(listener, stop.clone()));
     let result = AssertUnwindSafe(async {
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
@@ -3114,25 +3342,7 @@ async fn stalled_and_invalid_h2_topic_confirms_leave_outcome_controls_free() {
         let stalled: Vec<_> = (0..65)
             .map(|_| send.send_request(confirm(), false).unwrap())
             .collect();
-        let invalid: Vec<_> = (0..4)
-            .map(|_| send.send_request(confirm(), true).unwrap())
-            .collect();
-        let outcome = expected_http_request(
-            http::Request::get(format!("http://{addr}{}?route=grid", crate::OUTCOME_PATH))
-                .version(http::Version::HTTP_2),
-        )
-        .header("x-c2-call-id", "before-any-call")
-        .body(())
-        .unwrap();
-        let (query, _) = send.send_request(outcome, true).unwrap();
-        let outcome = tokio::time::timeout(BODY_IDLE / 2, query)
-            .await
-            .expect("the outcome query must finish while topic bodies are stalled")
-            .unwrap();
-        assert_eq!(outcome.status(), StatusCode::OK);
-        assert_eq!(fixture.state.outcome_queries.available_permits(), permits);
-
-        for (response, _) in invalid {
+        for (response, upload) in stalled {
             let response = bounded(response).await.unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             let mut body = response.into_body();
@@ -3141,15 +3351,9 @@ async fn stalled_and_invalid_h2_topic_confirms_leave_outcome_controls_free() {
                 crate::decode_control_error(503, &bytes).unwrap().code,
                 c2_error::ErrorCode::ResourceClosed
             );
-        }
-        for (response, upload) in stalled {
-            let response = bounded(response).await.unwrap();
-            assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-            let mut body = response.into_body();
-            let bytes = bounded(body.data()).await.unwrap().unwrap();
-            assert_body_timeout(&bytes);
             drop(upload);
         }
+        assert_eq!(fixture.state.outcome_queries.available_permits(), permits);
         drop(send);
         bounded(reader).await.unwrap().unwrap();
     })
@@ -3179,7 +3383,7 @@ async fn concurrent_http_calls_reuse_one_host_connection_without_control_overflo
         }),
     )
     .await;
-    let (addr, stop, driver) = start_fixture_edge(&fixture).await;
+    let (addr, stop, driver) = start_edge(&fixture.state).await;
     let result = AssertUnwindSafe(async {
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (mut send, conn) = h2::client::handshake(tcp).await.unwrap();
