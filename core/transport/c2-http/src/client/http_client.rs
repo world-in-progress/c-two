@@ -214,6 +214,8 @@ pub(crate) enum HttpUnaryMode<'a> {
 }
 
 pub(super) const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DATA_H2_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+const DATA_H2_CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 
 impl HttpClient {
     /// Create independent control and data pools with the same trust policy. The data-plane
@@ -227,16 +229,25 @@ impl HttpClient {
     ) -> Result<Self, HttpError> {
         c2_config::ensure_owner_process()?;
         let tls = crate::relay_tls_config(&policy.tls_trust)?;
-        let build = |tls| {
+        let base_builder = |tls| {
             crate::tls::relay_client_builder_with_tls(policy.use_proxy, tls)
                 .pool_max_idle_per_host(max_connections)
                 .retry(reqwest::retry::never())
-                .build()
-                .map_err(|e| HttpError::Transport(e.to_string()))
         };
+        // Bound the HTTP/2 data-plane windows explicitly (no unbounded adaptive
+        // window) so high-BDP WAN downloads do not stall on hyper's 2 MiB
+        // default, while keeping the separate control pool compact.
+        let data_client = base_builder(tls.clone())
+            .http2_initial_stream_window_size(DATA_H2_STREAM_WINDOW_BYTES)
+            .http2_initial_connection_window_size(DATA_H2_CONNECTION_WINDOW_BYTES)
+            .build()
+            .map_err(|e| HttpError::Transport(e.to_string()))?;
+        let control_client = base_builder(tls)
+            .build()
+            .map_err(|e| HttpError::Transport(e.to_string()))?;
         Ok(Self {
-            data_client: build(tls.clone())?,
-            control_client: build(tls)?,
+            data_client,
+            control_client,
             base_url: base_url.trim_end_matches('/').to_owned(),
         })
     }

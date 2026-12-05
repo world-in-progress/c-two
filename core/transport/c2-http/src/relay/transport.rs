@@ -29,6 +29,19 @@ use super::stream_control::ResponseStreamControl;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const H2_FRAME_BYTES: usize = 16 * 1024;
+const H2_STREAM_WINDOW_MIN: u64 = 16 * 1024;
+const H2_STREAM_WINDOW_MAX: u64 = 4 * 1024 * 1024;
+const H2_CONNECTION_WINDOW_MAX: u64 = 32 * 1024 * 1024;
+
+fn h2_server_windows(memory_budget: u64) -> (u32, u32) {
+    // Bound each stream's receive window from the role memory budget while
+    // keeping connection-level credit significantly larger (8x–16x) so one
+    // stalled stream cannot starve sibling streams on the same connection.
+    let stream_window =
+        (memory_budget / 16).clamp(H2_STREAM_WINDOW_MIN, H2_STREAM_WINDOW_MAX) as u32;
+    let conn_window = (u64::from(stream_window) * 16).min(H2_CONNECTION_WINDOW_MAX) as u32;
+    (stream_window, conn_window)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ListenerSurface {
@@ -218,11 +231,11 @@ impl HttpListener {
         // The receive window is bounded per stream, with room for independent
         // sibling streams at connection scope. Frames and socket/TLS buffers
         // are transport overhead outside the accounted payload budget.
-        let stream_window = (self.memory_budget / 16).clamp(16 * 1024, 1024 * 1024) as u32;
+        let (stream_window, conn_window) = h2_server_windows(self.memory_budget);
         let mut builder = h2::server::Builder::new();
         builder
             .initial_window_size(stream_window)
-            .initial_connection_window_size(stream_window * 16)
+            .initial_connection_window_size(conn_window)
             .max_send_buffer_size(H2_FRAME_BYTES);
         if let Some(limits) = self.edge_limits {
             builder
@@ -747,6 +760,27 @@ mod tests {
         assert_eq!(
             stream.flush().await.unwrap_err().kind(),
             io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[test]
+    fn h2_server_windows_scale_with_budget_and_keep_connection_headroom() {
+        assert_eq!(h2_server_windows(0), (16 * 1024, 256 * 1024));
+        assert_eq!(
+            h2_server_windows(16 * 1024 * 1024),
+            (1024 * 1024, 16 * 1024 * 1024)
+        );
+        assert_eq!(
+            h2_server_windows(32 * 1024 * 1024),
+            (2 * 1024 * 1024, 32 * 1024 * 1024)
+        );
+        assert_eq!(
+            h2_server_windows(64 * 1024 * 1024),
+            (4 * 1024 * 1024, 32 * 1024 * 1024)
+        );
+        assert_eq!(
+            h2_server_windows(c2_config::DEFAULT_MEMORY_BUDGET_BYTES),
+            (4 * 1024 * 1024, 32 * 1024 * 1024)
         );
     }
 }
