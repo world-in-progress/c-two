@@ -385,10 +385,9 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
         # Include native integration tests and Core
         # call-state tests at each implementation stage, without SDK matrices.
         return [cargo("local-platform-tests", "core/Cargo.toml", "--no-fail-fast",
-                      "--features", "c2-http/relay",
                       "-p", "c2-config", "-p", "c2-error", "-p", "c2-local-security", "-p", "c2-local",
                       "-p", "c2-mem", "-p", "c2-mem-ffi", "-p", "c2-wire",
-                      "-p", "c2-ipc", "-p", "c2-server", "-p", "c2-http", "-p", "c2-core"), *windows_identity]
+                      "-p", "c2-ipc", "-p", "c2-server", "-p", "c2-http", "-p", "c2-mesh", "-p", "c2-core"), *windows_identity]
     if scope not in {FULL_SCOPE, PYTHON_SCOPE}:
         raise ValueError(f"Unknown native gate scope: {scope}")
     fastdb_typescript = "../fastdb/ts/fastdb4ts"
@@ -412,9 +411,8 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
         ("c2-mem-node-package", npm_command("run", "pack:check", "--prefix", c2_mem_typescript, "--", "--prepared"), ("c2-mem-build",)),
         cargo("fastdb-rust-test", "../fastdb/bindings/rust/Cargo.toml", "--workspace", "--all-features"),
         ("core-check", ["cargo", "check", "--locked", "--manifest-path", "core/Cargo.toml", "--workspace", "--all-targets"], ()),
-        # This subsumes the focused local-platform gate, including its relay
-        # feature and integration targets, in the same prepared runner.
-        cargo("core-test", "core/Cargo.toml", "--workspace", "--no-fail-fast", "--features", "c2-http/relay"),
+        # This subsumes the focused local-platform gate and integration targets.
+        cargo("core-test", "core/Cargo.toml", "--workspace", "--no-fail-fast"),
         ("cli-build", ["cargo", "build", "--locked", "--manifest-path", "cli/Cargo.toml", "--bins"], ()),
         ("route-scope-attestor-build", [python, str(ROOT / "tools/dev/build_route_scope_attestor.py")], ("core-dependencies",)),
         cargo("cli-test", "cli/Cargo.toml"),

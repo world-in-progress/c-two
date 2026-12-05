@@ -44,7 +44,7 @@
 
 - **批量只读的无序并发原语。** 给 `@cc.read` 方法提供一次提交多组参数、按完成先后返回结果的客户端原语，让逐元素遍历（例如逐像素读 DEM）的往返互相重叠；文档里同时说明细粒度逐元素调用的代价，推荐批量读或在资源方法里就地计算。来源：协议批的配对基准显示，小调用在 CI runner 上每次约要 0.2–0.4 ms，本批又多了 40–70 μs；写路径快速通道实验只能收回其中约 9%（见[实验记录](../research/2026-11-02-ipc-write-fast-path-experiment.md)）。
 - **跨 NAT `IrohMesh` 拥塞控制再评估（BBRv3 与 `8 MiB` 窗口）。** 2026-12 WAN 传输调优批次评估过将 `IrohMesh` QUIC 切到 `noq-proto 1.5.0` 的 `Bbr3` 配 `8 MiB` 流接收窗口：在千兆/城域网低丢包与独享高 BDP 专线上（含 `0.1%–1%` 独立随机丢包），`Bbr3` 较 `Cubic` 吞吐高数倍至数十倍且显著降低排队延迟；但在真实跨公网跨 NAT 实测与隔离仿真中，暴露出两点阻塞将其作为全体默认配置：（1）`noq-proto 1.5.0` 的 `Bbr3` 仍明确标注为 `Experimental`，且多路径 `SpaceKind` 适配未完成；（2）在深缓冲混流公网或浅缓冲限速器下，`Bbr3` 一旦触发 `2%` 丢包红线将 `inflight_longterm` 压到约 `16 KiB`（此时 `2%` 阈值小于单包 1,452 B），即使链路恢复至 `0.25%` 低丢包也会长期锁死，吞吐反而落后 `Cubic` 3×–13×。因此本批暂保持成熟 `Cubic` 配安全上限 `4 MiB / 32 MiB`（`Cubic + 8 MiB` 在高 BDP 突发丢包下会撞上 `noq-proto` `MAX_CHUNKS = 1024` 断链）。后续待上游 `iroh`/`noq-proto` 迭代使 `Bbr3` 脱离实验态并完善多路径与低窗口恢复，或在 `c3` 基础设施配置独立分层后确有跨洲专线高丢包需求时，再重新评估启用或按场景暴露。
-- **`c3` 服务端基础设施配置与 `c2-config` 客户端面隔离。** 2026-12 排查确认 `c2-config` 中的 `RelayConfig`、`BridgeConfig`、`RelayBridgeSpec`、`IrohSeedAddr` 及其 override 类型在生产上仅服务 `c3` 与 `c2-http/relay`，`c2-core` 与各语言 SDK 只消费客户端解析与 TLS 信任配置；待单独批次将 `c3` 服务端基础设施配置从公共客户端配置 crate 中拆干净。
+- **`c3` 与 `c4`（C-Two Compact Conduit）正交拆分。** `c3` 专注开发与运维交互 CLI（`contract`、`endpoint`、`registry`），移除 `relay`、`bridge` 及 `c2-mesh`、`iroh`、`axum`、`zstd` 依赖。新增纯 Rust 生产网络守护程序 `c4`（`c4 relay`、`c4 bridge`），不引入 `c2-core`、`c2-codegen` 或 `fastdb-sys` C++ 依赖，并同步更新发版流水线、安装脚本、测试与文档。
 
 ## 待维护者决定
 

@@ -19,9 +19,9 @@ use c2_core::{
 };
 use c2_error::{C2Error, ErrorCode};
 use c2_http::client::{LOCAL_ENDPOINT_NAMESPACE_HEADER, RelayRouteInfo};
-use c2_http::relay::{RelayConfig, RelayServer};
 use c2_ipc::IpcError;
 use c2_local::LocalListener;
+use c2_mesh::relay::{RelayConfig, RelayServer};
 use tokio::io::AsyncReadExt;
 
 const DESCRIPTOR: &str =

@@ -16,7 +16,7 @@ use c_two::{
     Client, ConfigSources, Connect, ContractRelease, Error, Host, HostOptions, Registration,
     Runtime, RuntimeOptions, ServiceDefinition,
 };
-use c2_http::relay::{RelayConfig, RelayServer};
+use c2_mesh::relay::{RelayConfig, RelayServer};
 use fastdb::{BuildPolicy, Builder, CompiledSpec};
 
 pub const WAIT: Duration = Duration::from_secs(20);

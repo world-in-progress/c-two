@@ -4,8 +4,8 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
-use c2_config::{BridgeConfigOverrides, ConfigResolver, ConfigSources, EnvCatalog};
-use c2_http::bridge::BridgeServer;
+use c2_config::{ConfigSources, EnvCatalog};
+use c2_mesh::bridge::{BRIDGE_ENV_KEYS, BridgeConfigOverrides, BridgeServer, resolve_bridge};
 use clap::Args;
 use tracing_subscriber::EnvFilter;
 
@@ -39,7 +39,7 @@ pub struct BridgeArgs {
 }
 
 pub fn run(args: BridgeArgs) -> Result<()> {
-    let config = ConfigResolver::resolve_bridge(
+    let config = resolve_bridge(
         BridgeConfigOverrides {
             bind: args.bind,
             quic_bind: args.quic_bind,
@@ -48,7 +48,10 @@ pub fn run(args: BridgeArgs) -> Result<()> {
             state_dir: args.state_dir,
             token: args.token,
         },
-        &EnvCatalog::load(ConfigSources::from_process())?,
+        &EnvCatalog::load_with_keys(
+            ConfigSources::from_process_with_keys(BRIDGE_ENV_KEYS),
+            BRIDGE_ENV_KEYS,
+        )?,
     )?;
     if args.dry_run {
         println!("bind={}", config.bind);

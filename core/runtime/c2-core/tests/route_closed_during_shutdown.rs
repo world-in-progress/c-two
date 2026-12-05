@@ -8,7 +8,7 @@ use c2_core::{
     RuntimeOptions, ServiceDefinition,
 };
 use c2_error::{C2Error, ErrorCode};
-use c2_http::relay::{RelayConfig, RelayServer};
+use c2_mesh::relay::{RelayConfig, RelayServer};
 
 const DESCRIPTOR: &[u8] =
     include_bytes!("../../../../tests/fixtures/contracts/portable-release.contract.json");

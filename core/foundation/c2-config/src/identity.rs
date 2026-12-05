@@ -20,14 +20,6 @@ pub fn validate_server_id(server_id: &str) -> Result<(), String> {
     validate_id("server_id", server_id)
 }
 
-pub fn validate_relay_id(relay_id: &str) -> Result<(), String> {
-    validate_id("relay_id", relay_id)?;
-    if relay_id.len() > 255 {
-        return Err("relay_id cannot exceed 255 bytes".to_string());
-    }
-    Ok(())
-}
-
 fn validate_id(label: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{label} cannot be empty"));
@@ -71,34 +63,6 @@ mod tests {
     }
 
     #[test]
-    fn relay_id_rejects_path_like_or_control_values() {
-        for value in [
-            "",
-            "../escape",
-            "bad/name",
-            "bad\\name",
-            ".",
-            "..",
-            " leading",
-            "trailing ",
-            "bad\nrelay",
-        ] {
-            assert!(
-                validate_relay_id(value).is_err(),
-                "relay_id should be rejected: {value:?}"
-            );
-        }
-        let too_long = "x".repeat(256);
-        assert!(validate_relay_id(&too_long).is_err());
-    }
-
-    #[test]
-    fn relay_id_accepts_generated_style_values() {
-        validate_relay_id("host_1234_abcd1234").unwrap();
-        validate_relay_id("relay-a").unwrap();
-    }
-
-    #[test]
     fn plain_ids_are_accepted() {
         validate_server_id("unit-server").unwrap();
     }
@@ -119,7 +83,10 @@ mod tests {
             "non_ascii_中",
             "lead\n",
         ] {
-            assert!(validate_call_id(bad).is_err(), "expected rejection: {bad:?}");
+            assert!(
+                validate_call_id(bad).is_err(),
+                "expected rejection: {bad:?}"
+            );
         }
         assert!(validate_call_id(&"a".repeat(MAX_CALL_ID_LEN + 1)).is_err());
     }

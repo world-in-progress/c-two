@@ -717,7 +717,7 @@ def _assert_no_native_transport_dependencies(cargo: str) -> None:
         for kind in ("dependencies", "build-dependencies")
         for name, spec in table.get(kind, {}).items()
     }
-    forbidden = dependencies & {"c2-server", "c2-http", "c2-ipc"}
+    forbidden = dependencies & {"c2-server", "c2-http", "c2-ipc", "c2-mesh"}
     assert not forbidden, f"PyO3 production dependencies must go through Core: {sorted(forbidden)}"
 
 
@@ -740,18 +740,19 @@ def test_native_transport_dependencies_allow_dev_tables():
     _assert_no_native_transport_dependencies('''
         [package]
         name = "boundary-test"
-        description = "c2-server, c2-http and c2-ipc are development fixtures"
+        description = "Native transport crates are development fixtures"
         [dependencies]
         c2-core = "0.1.0" # c2-ipc is reached through Core in production
         [dev-dependencies]
         c2-ipc = "0.1.0"
         c2-server = "0.1.0"
+        c2-mesh = "0.1.0"
         [target.'cfg(windows)'.dev-dependencies]
         c2-http = "0.1.0"
     ''')
 
 
-@pytest.mark.parametrize("crate", ("c2-server", "c2-http", "c2-ipc"))
+@pytest.mark.parametrize("crate", ("c2-server", "c2-http", "c2-ipc", "c2-mesh"))
 @pytest.mark.parametrize("table", (
     "dependencies",
     "build-dependencies",
@@ -792,7 +793,7 @@ def test_python_native_server_start_wait_uses_core_responsive_fence():
 
 def test_relay_does_not_keep_second_crm_tag_validator():
     root = Path(__file__).resolve().parents[4]
-    route_table = root / "core" / "transport" / "c2-http" / "src" / "relay" / "route_table.rs"
+    route_table = root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "route_table.rs"
     source = route_table.read_text(encoding="utf-8")
 
     assert "fn valid_crm_tag_field" not in source
@@ -802,17 +803,17 @@ def test_relay_does_not_keep_second_crm_tag_validator():
 
 def test_route_authority_uses_canonical_relay_id_validator():
     root = Path(__file__).resolve().parents[4]
-    authority = root / "core" / "transport" / "c2-http" / "src" / "relay" / "authority.rs"
+    authority = root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "authority.rs"
     source = authority.read_text(encoding="utf-8")
 
-    assert "c2_config::validate_relay_id" in source
+    assert "crate::relay::validate_relay_id" in source
     assert "relay_id.trim().is_empty()" not in source
 
 
 def test_route_authority_reports_invalid_ipc_address_as_validation_error():
     root = Path(__file__).resolve().parents[4]
-    authority = root / "core" / "transport" / "c2-http" / "src" / "relay" / "authority.rs"
-    state = root / "core" / "transport" / "c2-http" / "src" / "relay" / "state.rs"
+    authority = root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "authority.rs"
+    state = root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "state.rs"
     authority_source = authority.read_text(encoding="utf-8")
     state_source = state.read_text(encoding="utf-8")
 
@@ -834,17 +835,18 @@ def test_python_crm_metadata_is_not_parsed_from_slash_tag():
 
 def test_route_table_direct_mutations_validate_tombstones_and_private_identity():
     root = Path(__file__).resolve().parents[4]
-    route_table = root / "core" / "transport" / "c2-http" / "src" / "relay" / "route_table.rs"
+    route_table = root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "route_table.rs"
     source = route_table.read_text(encoding="utf-8")
 
     compact = _rust_compact(source)
     _rust_function(source, 'valid_tombstone')
     _rust_function(source, 'valid_server_instance_id')
-    _rust_function((route_table.parents[1] / 'lib.rs').read_text(encoding='utf-8'), 'valid_relay_url')
+    http_lib = root / "core" / "transport" / "c2-http" / "src" / "lib.rs"
+    _rust_function(http_lib.read_text(encoding="utf-8"), "valid_relay_url")
     address_source = (route_table.parent / 'types.rs').read_text(encoding='utf-8')
     address_validation = _rust_compact(_rust_function(address_source, 'is_valid'))
-    assert 'http_url.as_deref().is_none_or(crate::valid_relay_url)' in address_validation
-    assert 'bridge_url.as_deref().is_none_or(crate::valid_relay_url)' in address_validation
+    assert 'http_url.as_deref().is_none_or(c2_http::valid_relay_url)' in address_validation
+    assert 'bridge_url.as_deref().is_none_or(c2_http::valid_relay_url)' in address_validation
     assert 'self.valid_tombstone(&tombstone)' in compact
     assert 'entry.address.is_valid()' in compact
     assert 'address.is_valid()' in _rust_compact(_rust_function(source, 'record_peer_join'))
@@ -889,16 +891,16 @@ def test_relay_skip_ipc_validation_is_not_a_production_surface():
     root = Path(__file__).resolve().parents[4]
     cli_relay = (root / "cli" / "src" / "relay.rs").read_text(encoding="utf-8")
     relay_config = (
-        root / "core" / "foundation" / "c2-config" / "src" / "relay.rs"
+        root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "config.rs"
     ).read_text(encoding="utf-8")
     resolver = (
         root / "core" / "foundation" / "c2-config" / "src" / "resolver.rs"
     ).read_text(encoding="utf-8")
     router = (
-        root / "core" / "transport" / "c2-http" / "src" / "relay" / "router.rs"
+        root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "router.rs"
     ).read_text(encoding="utf-8").split("\n#[cfg(test)]\nmod tests")[0]
     server = (
-        root / "core" / "transport" / "c2-http" / "src" / "relay" / "server.rs"
+        root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "server.rs"
     ).read_text(encoding="utf-8").split("\n#[cfg(test)]\nmod tests")[0]
 
     production_sources = "\n".join([cli_relay, relay_config, resolver, router, server])

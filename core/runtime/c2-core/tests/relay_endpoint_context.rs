@@ -346,7 +346,7 @@ fn windows_default_projection_remains_named_pipe_and_rejects_unix_root() {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    use c2_http::relay::{RelayConfig, RelayServer};
+    use c2_mesh::relay::{RelayConfig, RelayServer};
     use std::path::{Path as FsPath, PathBuf};
     use std::sync::atomic::AtomicBool;
 

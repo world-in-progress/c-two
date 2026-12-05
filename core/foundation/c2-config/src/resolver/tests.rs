@@ -28,10 +28,6 @@ C2_FILE_SPILL_BUDGET_BYTES=98765
 C2_CALL_MAX_OUTSTANDING=12
 C2_MAX_PAYLOAD_SIZE=123456
 C2_MAX_EXECUTION_WORKERS=100
-C2_RELAY_BIND=127.0.0.1:9000
-C2_RELAY_ID=relay-a
-C2_RELAY_ADVERTISE_URL=http://relay-a:9000
-C2_RELAY_SEEDS=\"http://relay-b:9000, http://relay-c:9000\"
 C2_RELAY_USE_PROXY=yes
 ",
     )
@@ -71,13 +67,7 @@ C2_RELAY_USE_PROXY=yes
             max_outstanding_calls: 12,
         }
     );
-    let relay = ConfigResolver::resolve_relay_server(Default::default(), &catalog).unwrap();
-    assert_eq!(relay.domain_limits, domain);
-    assert_eq!(relay.bind, "127.0.0.1:9000");
-    assert_eq!(relay.relay_id, "relay-a");
-    assert_eq!(relay.effective_advertise_url(), "http://relay-a:9000");
-    assert_eq!(relay.seeds, ["http://relay-b:9000", "http://relay-c:9000"]);
-    assert!(relay.use_proxy);
+    assert!(ConfigResolver::resolve_relay_use_proxy(None, &catalog).unwrap());
     assert!(
         !ConfigResolver::resolve_relay_client(Some(false), &catalog)
             .unwrap()
@@ -97,6 +87,50 @@ C2_RELAY_USE_PROXY=yes
     );
     #[cfg(windows)]
     assert!(endpoint.unwrap_err().to_string().contains(IPC_ROOT));
+    assert_eq!(ENV_FILE_LOADS.with(std::cell::Cell::get) - before, 1);
+}
+
+#[test]
+fn catalog_only_captures_server_keys_when_requested() {
+    const EXTRA_KEYS: &[&str] = &[
+        "C2_RELAY_CLUSTER_SECRET",
+        "C2_RELAY_BRIDGE_TOKEN",
+        "C2_BRIDGE_TOKEN",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mesh.env");
+    fs::write(
+        &path,
+        "C2_RELAY_CLUSTER_SECRET=file-cluster\nC2_RELAY_BRIDGE_TOKEN=file-relay\nC2_RELAY_USE_PROXY=yes\n",
+    )
+    .unwrap();
+    let sources = ConfigSources {
+        env_file: EnvFilePolicy::Path(path.clone()),
+        process_env: sources(&[
+            ("C2_RELAY_CLUSTER_SECRET", "process-cluster"),
+            ("C2_BRIDGE_TOKEN", "process-bridge"),
+        ])
+        .process_env,
+    };
+
+    let before = ENV_FILE_LOADS.with(std::cell::Cell::get);
+    let core = EnvCatalog::load(sources.clone()).unwrap();
+    assert_eq!(ENV_FILE_LOADS.with(std::cell::Cell::get) - before, 1);
+    for key in EXTRA_KEYS {
+        assert_eq!(core.raw(key).unwrap(), None, "{key}");
+    }
+    assert!(ConfigResolver::resolve_relay_use_proxy(None, &core).unwrap());
+
+    let before = ENV_FILE_LOADS.with(std::cell::Cell::get);
+    let extended = EnvCatalog::load_with_keys(sources, EXTRA_KEYS).unwrap();
+    fs::remove_file(path).unwrap();
+    for (key, value) in EXTRA_KEYS
+        .iter()
+        .zip(["process-cluster", "file-relay", "process-bridge"])
+    {
+        assert_eq!(extended.raw(key).unwrap(), Some(value));
+    }
+    assert!(ConfigResolver::resolve_relay_use_proxy(None, &extended).unwrap());
     assert_eq!(ENV_FILE_LOADS.with(std::cell::Cell::get) - before, 1);
 }
 
@@ -423,257 +457,5 @@ fn relay_tls_requires_utf8() {
                 .to_string()
                 .contains(&format!("{key} must be valid UTF-8"))
         );
-    }
-}
-
-#[test]
-fn relay_server_resolves_edge_settings_and_rejects_conflicting_modes() {
-    use crate::RelayEdgeTlsMode;
-
-    let resolve =
-        |entries| ConfigResolver::resolve_relay_server(Default::default(), &catalog(entries));
-    let automatic = resolve(&[
-        (RELAY_EDGE_BIND, "[::]:8443"),
-        (RELAY_TLS_AUTO, "yes"),
-        (RELAY_TLS_SAN, "relay.example, 192.0.2.1"),
-        (RELAY_STATE_DIR, "edge-state"),
-    ])
-    .unwrap();
-    assert_eq!(
-        automatic.edge_tls_mode().unwrap(),
-        Some(RelayEdgeTlsMode::AutoSelfSigned)
-    );
-    assert_eq!(automatic.tls_san, ["relay.example", "192.0.2.1"]);
-    assert_eq!(automatic.state_dir, Some(PathBuf::from("edge-state")));
-    assert_eq!(automatic.effective_advertise_url(), "https://[::1]:8443");
-
-    let explicit = resolve(&[
-        (RELAY_EDGE_BIND, "localhost:8443"),
-        (RELAY_TLS_CERT, "cert.pem"),
-        (RELAY_TLS_KEY, "key.pem"),
-    ])
-    .unwrap();
-    assert_eq!(
-        explicit.edge_tls_mode().unwrap(),
-        Some(RelayEdgeTlsMode::ExplicitCert)
-    );
-    assert_eq!(explicit.tls_cert, Some(PathBuf::from("cert.pem")));
-    assert_eq!(explicit.tls_key, Some(PathBuf::from("key.pem")));
-
-    for options in [
-        &[(RELAY_BIND, "0.0.0.0:8080")][..],
-        &[(RELAY_TLS_AUTO, "true")][..],
-        &[(RELAY_INSECURE_PLAINTEXT, "yes")][..],
-        &[(RELAY_TLS_SAN, "relay.example")][..],
-        &[(RELAY_STATE_DIR, "edge-state")][..],
-        &[
-            (RELAY_EDGE_BIND, "localhost:8443"),
-            (RELAY_TLS_CERT, "cert.pem"),
-        ][..],
-        &[
-            (RELAY_EDGE_BIND, "localhost:8443"),
-            (RELAY_TLS_AUTO, "true"),
-            (RELAY_INSECURE_PLAINTEXT, "true"),
-        ][..],
-        &[(RELAY_ADVERTISE_URL, "http://0.0.0.0:8080")][..],
-    ] {
-        assert!(resolve(options).is_err(), "{options:?}");
-    }
-}
-
-#[test]
-fn bridge_overrides_resolve_and_reject_invalid_credentials_or_listeners() {
-    let variables = catalog(&[
-        (BRIDGE_BIND, "127.0.0.1:9443"),
-        (BRIDGE_QUIC_BIND, "OfF"),
-        (BRIDGE_TOKEN, "secret-token"),
-    ]);
-    let config = ConfigResolver::resolve_bridge(
-        BridgeConfigOverrides {
-            bind: Some("127.0.0.1:0".into()),
-            ..Default::default()
-        },
-        &variables,
-    )
-    .unwrap();
-    assert_eq!(config.bind, "127.0.0.1:0");
-    assert_eq!(config.quic_bind, None);
-    assert_eq!(config.token.as_deref(), Some("secret-token"));
-    assert!(!format!("{config:?}").contains("secret-token"));
-
-    for (key, value) in [
-        (BRIDGE_BIND, "127.0.0.1:65536"),
-        (BRIDGE_QUIC_BIND, "127.0.0.1:65536"),
-        (BRIDGE_TLS_CERT, "only-cert.pem"),
-        (BRIDGE_TLS_KEY, "only-key.pem"),
-        (BRIDGE_TOKEN, ""),
-        (BRIDGE_TOKEN, "secret token"),
-        (BRIDGE_TOKEN, "secret\n"),
-    ] {
-        assert!(
-            ConfigResolver::resolve_bridge(Default::default(), &catalog(&[(key, value)])).is_err(),
-            "{key}"
-        );
-    }
-}
-
-#[test]
-fn iroh_relay_resolver_keeps_cluster_and_bridge_credentials_separate() {
-    let bridge = "https://bridge.example.org?quic=off";
-    fn resolve(vars: &[(&str, &str)]) -> Result<RelayConfig, ConfigError> {
-        ConfigResolver::resolve_relay_server(Default::default(), &catalog(vars))
-    }
-    for vars in [
-        &[(RELAY_BRIDGE, bridge)][..],
-        &[(RELAY_BRIDGE_TOKEN, "bridge-only")],
-        &[(RELAY_BRIDGE, bridge), (RELAY_BRIDGE_TOKEN, "bridge-only")],
-        &[
-            (RELAY_BRIDGE, bridge),
-            (RELAY_BRIDGE_TOKEN, "same-mesh-secret-0123456789abcdef"),
-            (RELAY_CLUSTER_SECRET, "same-mesh-secret-0123456789abcdef"),
-        ],
-        &[
-            (RELAY_BRIDGE, bridge),
-            (RELAY_BRIDGE_TOKEN, " bad "),
-            (
-                RELAY_CLUSTER_SECRET,
-                "cluster-secret-fixture-0123456789abcdef",
-            ),
-        ],
-        &[(RELAY_CLUSTER_SECRET, "")],
-    ] {
-        assert!(resolve(vars).is_err());
-    }
-    let seed = format!("iroh://{}", "ab".repeat(32));
-    assert!(
-        resolve(&[
-            (RELAY_SEEDS, &seed),
-            (
-                RELAY_CLUSTER_SECRET,
-                "private-cluster-fixture-0123456789abcdef"
-            )
-        ])
-        .is_err()
-    );
-    let direct = format!("{seed}@127.0.0.1:9443");
-    let config = resolve(&[
-        (RELAY_SEEDS, &direct),
-        (
-            RELAY_CLUSTER_SECRET,
-            "private-cluster-fixture-0123456789abcdef",
-        ),
-        (RELAY_STATE_DIR, "state"),
-    ])
-    .unwrap();
-    assert!(config.iroh_enabled());
-    assert!(!config.relay_id_explicit);
-    let config = resolve(&[
-        (RELAY_BRIDGE, bridge),
-        (RELAY_BRIDGE_TOKEN, "bridge-only"),
-        (
-            RELAY_CLUSTER_SECRET,
-            "private-cluster-fixture-0123456789abcdef",
-        ),
-        (RELAY_SEEDS, &seed),
-        (RELAY_ID, "explicit"),
-    ])
-    .unwrap();
-    assert!(config.relay_id_explicit);
-    let debug = format!("{config:?}");
-    assert!(!debug.contains("bridge-only"));
-    assert!(!debug.contains("private-cluster-fixture-0123456789abcdef"));
-    assert!(crate::validate_relay_id(&RelayConfig::derive_iroh_relay_id(&[0x12; 32])).is_ok());
-}
-
-#[test]
-fn malformed_env_entries_do_not_echo_mesh_secrets() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("relay.env");
-    std::fs::write(&path, "C2_RELAY_CLUSTER_SECRET=private-secret unexpected\n").unwrap();
-    let error = EnvCatalog::load(ConfigSources {
-        env_file: EnvFilePolicy::Path(path),
-        process_env: EnvMap::new(),
-    })
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("failed to parse env file"));
-    assert!(!error.contains("private-secret"));
-}
-
-#[test]
-fn relay_admission_settings_follow_source_precedence() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("relay.env");
-    fs::write(
-        &path,
-        "C2_RELAY_EDGE_MAX_CONNECTIONS=3\nC2_RELAY_EDGE_IDLE_TIMEOUT_SECS=0.25\n",
-    )
-    .unwrap();
-    let catalog = EnvCatalog::load(ConfigSources {
-        env_file: EnvFilePolicy::Path(path),
-        process_env: sources(&[
-            (RELAY_EDGE_MAX_CONNECTIONS, "5"),
-            (RELAY_EDGE_MAX_CONCURRENT_STREAMS, "6"),
-        ])
-        .process_env,
-    })
-    .unwrap();
-    let config = ConfigResolver::resolve_relay_server(
-        RelayConfigOverrides {
-            edge_max_concurrent_streams: Some(1),
-            ..Default::default()
-        },
-        &catalog,
-    )
-    .unwrap();
-    assert_eq!(config.edge_max_connections, 5);
-    assert_eq!(config.edge_max_concurrent_streams, 1);
-    assert_eq!(config.edge_idle_timeout, Duration::from_millis(250));
-    assert_eq!(
-        config.effective_edge_handshake_timeout(),
-        Duration::from_millis(250)
-    );
-    assert_eq!(config.request_body_idle_timeout, Duration::from_secs(30));
-    assert_eq!(
-        RelayConfig::default().effective_edge_handshake_timeout(),
-        Duration::from_secs(10)
-    );
-}
-
-#[test]
-fn relay_admission_settings_reject_invalid_and_zero_values() {
-    for key in [
-        RELAY_EDGE_MAX_CONNECTIONS,
-        RELAY_EDGE_MAX_CONCURRENT_STREAMS,
-        RELAY_EDGE_IDLE_TIMEOUT_SECS,
-        RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS,
-    ] {
-        for value in ["0", "-1", "NaN", "inf", "invalid", "1e30"] {
-            assert!(
-                ConfigResolver::resolve_relay_server(Default::default(), &catalog(&[(key, value)]))
-                    .is_err(),
-                "{key} accepted {value}"
-            );
-        }
-    }
-    for config in [
-        RelayConfig {
-            edge_max_connections: 0,
-            ..Default::default()
-        },
-        RelayConfig {
-            edge_max_concurrent_streams: 0,
-            ..Default::default()
-        },
-        RelayConfig {
-            edge_idle_timeout: Duration::ZERO,
-            ..Default::default()
-        },
-        RelayConfig {
-            request_body_idle_timeout: Duration::MAX,
-            ..Default::default()
-        },
-    ] {
-        assert!(config.validate().is_err());
     }
 }

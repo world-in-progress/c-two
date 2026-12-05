@@ -25,7 +25,7 @@ pub fn relay_tls_config(trust: &RelayTlsTrust) -> Result<ClientConfig, HttpError
     Ok(config)
 }
 
-pub(crate) fn relay_server_cert_verifier(
+pub fn relay_server_cert_verifier(
     trust: &RelayTlsTrust,
     provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<Arc<dyn ServerCertVerifier>, HttpError> {

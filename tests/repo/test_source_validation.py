@@ -226,7 +226,7 @@ def test_full_scope_preserves_coverage_and_reuses_prepared_outputs(monkeypatch):
         assert "--ignore-scripts" in commands["c2-mem-npm-install"]
         assert "--prepared" in commands["c2-mem-node-package"]
         assert "--workers" in commands["python-suite"] and "--fastdb-package" in commands["python-suite"]
-        assert "--features" in commands["core-test"] and "c2-http/relay" in commands["core-test"]
+        assert commands["core-test"][-2:] == ["--workspace", "--no-fail-fast"]
         assert "--all-targets" in commands["core-check"]
         assert "--all-features" in commands["rust-sdk-test"]
         assert "--all-features" in commands["fastdb-rust-test"]
@@ -242,7 +242,7 @@ def test_full_scope_preserves_coverage_and_reuses_prepared_outputs(monkeypatch):
     assert inventories["macos"] <= inventories["windows"]
     local = runner.gates(sys.executable, Path("evidence"), runner.LOCAL_PLATFORM_SCOPE, target_platform="linux")
     assert [name for name, _, _ in local] == ["local-platform-tests"]
-    assert "c2-core" in local[0][1] and "c2-http/relay" in local[0][1] and "--lib" not in local[0][1]
+    assert "c2-core" in local[0][1] and "c2-mesh" in local[0][1] and "--lib" not in local[0][1]
     windows_local = runner.gates(sys.executable, Path("evidence"), runner.LOCAL_PLATFORM_SCOPE, target_platform="windows")
     assert [name for name, _, _ in windows_local] == ["local-platform-tests", "windows-pipe-identity-test"]
     assert windows_local[1][1][-4:] == [

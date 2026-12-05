@@ -12,9 +12,9 @@ pub const TOPIC_SUBSCRIBE_PATH: &str = "/_c2/topics/subscribe";
 pub const TOPIC_CONFIRM_PATH: &str = "/_c2/topics/confirm";
 
 const METADATA_PREFIX: &str = "x-c2-meta-";
-pub(crate) const MAX_CONTROL_ERROR_BYTES: usize = c2_wire::rpc::MAX_QUERY_CALL_ERROR_BYTES;
-pub(crate) const TOPIC_ADMISSION_REQUIRED_HEADER: &str = "x-c2-topic-admission-required";
-pub(crate) const TOPIC_HEAD_SEQ_HEADER: &str = "x-c2-topic-head-seq";
+pub const MAX_CONTROL_ERROR_BYTES: usize = c2_wire::rpc::MAX_QUERY_CALL_ERROR_BYTES;
+pub const TOPIC_ADMISSION_REQUIRED_HEADER: &str = "x-c2-topic-admission-required";
+pub const TOPIC_HEAD_SEQ_HEADER: &str = "x-c2-topic-head-seq";
 
 pub(crate) fn add_metadata(
     mut request: reqwest::RequestBuilder,
@@ -26,8 +26,7 @@ pub(crate) fn add_metadata(
     request
 }
 
-#[cfg(feature = "relay")]
-pub(crate) fn metadata_from_headers(headers: &HeaderMap) -> Result<CallMetadata, C2Error> {
+pub fn metadata_from_headers(headers: &HeaderMap) -> Result<CallMetadata, C2Error> {
     fn invalid(message: impl Into<String>) -> C2Error {
         C2Error::new(ErrorCode::ProtocolViolation, message).with_details(
             std::collections::BTreeMap::from([
@@ -57,13 +56,13 @@ pub(crate) fn metadata_from_headers(headers: &HeaderMap) -> Result<CallMetadata,
     CallMetadata::from_entries(entries).map_err(|error| invalid(error.to_string()))
 }
 
-pub(crate) fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(value)
 }
 
-pub(crate) fn topic_open_headers(headers: &HeaderMap) -> Result<(bool, u64), &'static str> {
+pub fn topic_open_headers(headers: &HeaderMap) -> Result<(bool, u64), &'static str> {
     let requires_admission = match single_header(headers, TOPIC_ADMISSION_REQUIRED_HEADER) {
         Some("0") => false,
         Some("1") => true,
@@ -118,7 +117,7 @@ pub fn decode_control_error(status: u16, body: &[u8]) -> Option<C2Error> {
 }
 
 /// Match status and non-conflicting phase fields. Probe replies omit dispatch phase.
-pub(crate) fn matched_control_error(status: u16, body: &[u8]) -> Option<C2Error> {
+pub fn matched_control_error(status: u16, body: &[u8]) -> Option<C2Error> {
     use ErrorCode::*;
 
     let error = C2Error::from_json_bytes(body).ok()?;

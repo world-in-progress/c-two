@@ -110,26 +110,26 @@ pub(crate) async fn reserve_payload_with_window(
 /// Unknown-length C-Two buffers stay segmented while they grow. Only their
 /// first positive reservation may wait; growth never waits on stored parts.
 #[derive(Default)]
-pub(crate) struct SegmentedPayload {
+pub struct SegmentedPayload {
     parts: Vec<BudgetedBuffer>,
     len: usize,
 }
 
 impl SegmentedPayload {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.len
     }
 
-    pub(crate) fn push_reserved_chunk(&mut self, chunk: &[u8], reservation: MemoryReservation) {
+    pub fn push_reserved_chunk(&mut self, chunk: &[u8], reservation: MemoryReservation) {
         self.parts
             .push(BudgetedBuffer::new(chunk.to_vec(), reservation));
         self.len += chunk.len();
     }
 
-    pub(crate) async fn push_chunk(
+    pub async fn push_chunk(
         &mut self,
         chunk: &[u8],
         budget: &DomainBudget,
@@ -150,8 +150,7 @@ impl SegmentedPayload {
         Ok(())
     }
 
-    #[cfg(feature = "relay")]
-    pub(crate) fn into_segments(self) -> Vec<BudgetedBuffer> {
+    pub fn into_segments(self) -> Vec<BudgetedBuffer> {
         self.parts
     }
 
@@ -257,7 +256,8 @@ pub(crate) async fn read_http_response_body(
     segments.into_contiguous(budget, phase)
 }
 
-pub(crate) async fn read_http_response(
+/// Collect a bounded HTTP response into its charged payload buffer.
+pub async fn read_http_response(
     response: reqwest::Response,
     budget: &DomainBudget,
     deadline: Option<Instant>,
@@ -392,7 +392,6 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    #[cfg(feature = "relay")]
     #[tokio::test]
     async fn unknown_response_contiguous_copy_rejects_instead_of_waiting_for_own_storage() {
         let budget = memory_only_budget(8);
@@ -401,7 +400,7 @@ mod tests {
             Ok::<_, Infallible>(Bytes::from_static(b"6")),
         ]);
         let response: reqwest::Response =
-            axum::http::Response::new(reqwest::Body::wrap_stream(chunks)).into();
+            http::Response::new(reqwest::Body::wrap_stream(chunks)).into();
         let mut read = Box::pin(read_http_response(response, &budget, None));
         let result = futures::poll!(&mut read);
         assert!(
@@ -413,7 +412,6 @@ mod tests {
         assert_eq!(budget.snapshot().memory.rejected_allocations, 1);
     }
 
-    #[cfg(feature = "relay")]
     #[tokio::test]
     async fn response_budget_waits_before_reading_and_tracks_success_and_errors() {
         for status in [200, 500] {
@@ -425,7 +423,7 @@ mod tests {
                 reads.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, Infallible>(Bytes::from_static(b"response"))
             });
-            let response: reqwest::Response = axum::http::Response::builder()
+            let response: reqwest::Response = http::Response::builder()
                 .status(status)
                 .body(reqwest::Body::wrap_stream(stream))
                 .unwrap()
@@ -449,13 +447,12 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "relay")]
     #[tokio::test]
     async fn known_response_wait_is_cancel_safe_and_does_not_poll_body() {
         let budget = memory_only_budget(4);
         let occupied = budget.reserve_memory(4).await.unwrap();
         let response: reqwest::Response =
-            axum::http::Response::new(reqwest::Body::from(b"data".to_vec())).into();
+            http::Response::new(reqwest::Body::from(b"data".to_vec())).into();
         let mut read = Box::pin(read_http_response(response, &budget, None));
         assert!(futures::poll!(&mut read).is_pending());
         drop(read);
@@ -466,12 +463,11 @@ mod tests {
         drop(reservation);
     }
 
-    #[cfg(feature = "relay")]
     #[tokio::test]
     async fn response_slices_and_clones_refund_only_after_last_reader() {
         let budget = memory_only_budget(4);
         let response: reqwest::Response =
-            axum::http::Response::new(reqwest::Body::from(b"data".to_vec())).into();
+            http::Response::new(reqwest::Body::from(b"data".to_vec())).into();
         let owned = read_http_response(response, &budget, None).await.unwrap();
         let bytes = Bytes::from_owner(owned);
         let slice = bytes.slice(1..3);
@@ -526,12 +522,11 @@ mod tests {
         assert_eq!(budget.snapshot().memory.used_bytes, 0);
     }
 
-    #[cfg(feature = "relay")]
     #[tokio::test]
     async fn oversized_first_response_chunk_does_not_allocate() {
         let budget = memory_only_budget(100);
         let response: reqwest::Response =
-            axum::http::Response::new(reqwest::Body::wrap_stream(stream::once(async {
+            http::Response::new(reqwest::Body::wrap_stream(stream::once(async {
                 Ok::<_, Infallible>(Bytes::from_static(b"123456789"))
             })))
             .into();
@@ -543,13 +538,12 @@ mod tests {
         assert_eq!(budget.snapshot().memory.peak_bytes, 0);
     }
 
-    #[cfg(feature = "relay")]
     #[tokio::test]
     async fn response_reader_accepts_tiny_chunk_stream_without_limit_preallocation() {
         let body = reqwest::Body::wrap_stream(stream::iter(
             (0..8192).map(|_| Ok::<_, Infallible>(Bytes::from_static(b"x"))),
         ));
-        let response: reqwest::Response = axum::http::Response::new(body).into();
+        let response: reqwest::Response = http::Response::new(body).into();
         assert_eq!(response.content_length(), None);
         let budget = memory_only_budget(u64::MAX);
         let body = read_http_response_body(response, u64::MAX, &budget, None, "dispatch_uncertain")
@@ -610,7 +604,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "relay")]
     #[tokio::test]
     async fn body_slices_retain_custom_owner_until_last_transport_reference_drops() {
         let drops = Arc::new(AtomicUsize::new(0));
@@ -633,7 +626,7 @@ mod tests {
         assert_eq!(weak.strong_count(), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
 
-        let mut stream = axum::body::Body::new(body).into_data_stream();
+        let mut stream = reqwest::Response::from(http::Response::new(body)).bytes_stream();
         let first = stream.next().await.unwrap().unwrap();
         let first_alias = first.clone();
         let second = stream.next().await.unwrap().unwrap();
@@ -732,7 +725,6 @@ mod tests {
         assert!(weak.upgrade().is_none());
     }
 
-    #[cfg(feature = "relay")]
     #[tokio::test]
     async fn owned_reqwest_body_stream_preserves_sizes_content_and_owner() {
         let width = remote_payload_chunk_size();
@@ -742,8 +734,8 @@ mod tests {
             let weak = Arc::downgrade(&data);
             let body = reqwest_body_from_owned_payload(data).unwrap();
             assert!(body.as_bytes().is_none());
-            let chunks = axum::body::Body::new(body)
-                .into_data_stream()
+            let chunks = reqwest::Response::from(http::Response::new(body))
+                .bytes_stream()
                 .collect::<Vec<_>>()
                 .await;
             let chunks = chunks.into_iter().map(Result::unwrap).collect::<Vec<_>>();
@@ -768,7 +760,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "relay")]
     #[tokio::test]
     async fn request_body_chunks_use_the_fixed_remote_granularity() {
         let data = Arc::new(
@@ -778,8 +769,8 @@ mod tests {
         );
         let body = reqwest_body_from_owned_payload(data).unwrap();
         assert!(body.as_bytes().is_none());
-        let chunks = axum::body::Body::new(body)
-            .into_data_stream()
+        let chunks = reqwest::Response::from(http::Response::new(body))
+            .bytes_stream()
             .collect::<Vec<_>>()
             .await
             .into_iter()

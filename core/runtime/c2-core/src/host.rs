@@ -713,7 +713,10 @@ impl ServiceDefinition {
                     format!("topic name {name:?} collides with a method name"),
                 ));
             }
-            if topics.insert(name.clone(), TopicConfig::default()).is_some() {
+            if topics
+                .insert(name.clone(), TopicConfig::default())
+                .is_some()
+            {
                 return Err(method_contract_error(
                     &path,
                     format!("duplicate topic name {name:?}"),
@@ -1351,7 +1354,9 @@ impl Host {
         // route so early subscribers can read initial state immediately and
         // capacity failures leave the route unopened with zero residual charge.
         for (topic_name, payload) in definition.initial_topics {
-            let publisher = route_topics.publisher(&topic_name).map_err(Error::Semantic)?;
+            let publisher = route_topics
+                .publisher(&topic_name)
+                .map_err(Error::Semantic)?;
             if let Err(error) = publisher.publish(payload) {
                 route_topics.close(TopicCloseCause::RouteUnregistered);
                 return Err(Error::Semantic(error));
@@ -1458,10 +1463,7 @@ impl Host {
         if route_topics.expected() != expected {
             return Err(Error::Semantic(C2Error::new(
                 ErrorCode::ContractMismatch,
-                format!(
-                    "route {:?} contract identity mismatch",
-                    expected.route_name
-                ),
+                format!("route {:?} contract identity mismatch", expected.route_name),
             )));
         }
         route_topics
@@ -3306,7 +3308,7 @@ mod lifecycle_tests {
     #[test]
     fn real_relay_idle_eviction_does_not_stop_persistent_host() {
         use crate::{Connect, EncodedClient};
-        use c2_http::relay::{RelayConfig, RelayServer};
+        use c2_mesh::relay::{RelayConfig, RelayServer};
         struct Echo;
         impl EncodedService for Echo {
             fn invoke(&self, _: u16, request: Vec<u8>) -> Result<Vec<u8>, C2Error> {

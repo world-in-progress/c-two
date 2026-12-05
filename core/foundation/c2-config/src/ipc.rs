@@ -12,7 +12,6 @@ pub const WRITE_TIMEOUT_SECS: f64 = WRITE_TIMEOUT.as_secs_f64();
 pub const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CHUNK_ASSEMBLER_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CHUNK_GC_INTERVAL: Duration = Duration::from_secs(5);
-pub const RELAY_ANTI_ENTROPY_INTERVAL: Duration = Duration::from_secs(60);
 /// Maximum loan IDs in one IPC release frame.
 pub const IPC_RELEASE_BATCH_CAPACITY: usize = 64;
 
