@@ -54,6 +54,9 @@ const AUTH_OK: VarInt = VarInt::from_u32(0);
 const AUTH_DENIED: VarInt = VarInt::from_u32(403);
 const AUTH_DENIED_REASON: &[u8] = b"unauthenticated mesh peer";
 const AUTH_REVOKED: &str = "mesh peer revoked during authentication";
+const MESH_STREAM_RECEIVE_WINDOW_MIN: u64 = 4096;
+const MESH_STREAM_RECEIVE_WINDOW_MAX: u64 = 4 * 1024 * 1024;
+const MESH_CONNECTION_WINDOW_MAX: u64 = 32 * 1024 * 1024;
 
 type MeshError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -146,16 +149,7 @@ impl IrohMeshTransport {
             .as_ref()
             .expect("validated mesh secret");
         let auth = Arc::new(MeshAuth::new(secret.as_bytes()));
-        // Keep eight streams' worth of credit on each connection and reserve
-        // separate send and receive windows. A small floor carries control and
-        // refusal responses even when business capacity is zero.
-        let window =
-            (config.domain_limits.memory_budget_bytes / 16).clamp(4096, 1024 * 1024) as u32;
-        let transport = QuicTransportConfig::builder()
-            .stream_receive_window(VarInt::from_u32(window))
-            .receive_window(VarInt::from_u32(window * 8))
-            .send_window(u64::from(window) * 8)
-            .build();
+        let transport = mesh_transport_config(config.domain_limits.memory_budget_bytes);
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(key)
             .alpns(
@@ -422,6 +416,28 @@ impl IrohMeshTransport {
         connections.join_all().await;
         self.lanes.lock().clear();
     }
+}
+
+fn mesh_quic_windows(memory_budget_bytes: u64) -> (u32, u64) {
+    // Scale per-stream receive credit from the role memory budget (with a small
+    // floor for control/refusal traffic when business capacity is zero), capped
+    // at 4 MiB so Cubic slow-start bursts stay safely below noq-proto's
+    // 1024-gap stream reassembly limit, while keeping 8x connection headroom.
+    let stream_window = (memory_budget_bytes / 16).clamp(
+        MESH_STREAM_RECEIVE_WINDOW_MIN,
+        MESH_STREAM_RECEIVE_WINDOW_MAX,
+    ) as u32;
+    let conn_window = (u64::from(stream_window) * 8).min(MESH_CONNECTION_WINDOW_MAX);
+    (stream_window, conn_window)
+}
+
+fn mesh_transport_config(memory_budget_bytes: u64) -> QuicTransportConfig {
+    let (stream_window, conn_window) = mesh_quic_windows(memory_budget_bytes);
+    QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(stream_window))
+        .receive_window(VarInt::try_from(conn_window).expect("bounded mesh receive window"))
+        .send_window(conn_window)
+        .build()
 }
 
 fn mesh_net_report_config() -> NetReportConfig {

@@ -1905,3 +1905,20 @@ async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_pe
     receiver.done().await;
     bridge.stop().await.unwrap();
 }
+
+#[test]
+fn mesh_quic_windows_scale_with_budget_and_stay_bounded() {
+    assert_eq!(mesh_quic_windows(0), (4096, 32 * 1024));
+    assert_eq!(
+        mesh_quic_windows(16 * 1024 * 1024),
+        (1024 * 1024, 8 * 1024 * 1024)
+    );
+    assert_eq!(
+        mesh_quic_windows(64 * 1024 * 1024),
+        (4 * 1024 * 1024, 32 * 1024 * 1024)
+    );
+    assert_eq!(
+        mesh_quic_windows(c2_config::DEFAULT_MEMORY_BUDGET_BYTES),
+        (4 * 1024 * 1024, 32 * 1024 * 1024)
+    );
+}
