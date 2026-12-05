@@ -1223,6 +1223,7 @@ mod tests {
             HttpError::ServerError(502, capacity.to_string()),
             HttpError::ServerError(429, capacity.to_string()),
             HttpError::ServerError(404, "ResourceNotFound in an untrusted body".into()),
+            HttpError::ResponseError(404, b"plain upstream 404".to_vec()),
             HttpError::CrmError({
                 let bytes = canonical_error_json(701, "ResourceNotFound", "user error", "grid")
                     .to_string()
@@ -1236,6 +1237,7 @@ mod tests {
             HttpError::Transport("connection lost after POST".into()),
         ] {
             assert!(!route_not_found(&error));
+            assert!(!terminal_route_refusal(&error));
             assert_eq!(
                 http_call_error_phase(&error),
                 HttpCallPhase::DispatchUncertain

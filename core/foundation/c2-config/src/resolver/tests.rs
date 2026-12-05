@@ -121,9 +121,19 @@ fn catalog_only_captures_server_keys_when_requested() {
     }
     assert!(ConfigResolver::resolve_relay_use_proxy(None, &core).unwrap());
 
+    let sources_debug = format!("{sources:?}");
+    assert!(sources_debug.contains("C2_RELAY_CLUSTER_SECRET"));
+    assert!(!sources_debug.contains("process-cluster"));
+    assert!(!sources_debug.contains("process-bridge"));
+
     let before = ENV_FILE_LOADS.with(std::cell::Cell::get);
     let extended = EnvCatalog::load_with_keys(sources, EXTRA_KEYS).unwrap();
     fs::remove_file(path).unwrap();
+    let extended_debug = format!("{extended:?}");
+    assert!(extended_debug.contains("C2_RELAY_CLUSTER_SECRET"));
+    for leaked in ["process-cluster", "file-relay", "process-bridge"] {
+        assert!(!extended_debug.contains(leaked));
+    }
     for (key, value) in EXTRA_KEYS
         .iter()
         .zip(["process-cluster", "file-relay", "process-bridge"])

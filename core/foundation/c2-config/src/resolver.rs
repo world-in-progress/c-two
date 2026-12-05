@@ -52,10 +52,20 @@ pub enum EnvFilePolicy {
     Path(PathBuf),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConfigSources {
     pub env_file: EnvFilePolicy,
     pub process_env: EnvMap,
+}
+
+impl fmt::Debug for ConfigSources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.process_env.keys().map(String::as_str).collect();
+        f.debug_struct("ConfigSources")
+            .field("env_file", &self.env_file)
+            .field("process_env_keys", &keys)
+            .finish()
+    }
 }
 
 impl ConfigSources {
@@ -85,9 +95,16 @@ impl ConfigSources {
 }
 
 /// Captured environment for one activation, shared across all its resolutions.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EnvCatalog {
     env: EnvMap,
+}
+
+impl fmt::Debug for EnvCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.env.keys().map(String::as_str).collect();
+        f.debug_struct("EnvCatalog").field("keys", &keys).finish()
+    }
 }
 
 impl EnvCatalog {
