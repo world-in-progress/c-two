@@ -40,7 +40,7 @@ benchmark = [
 
 [tool.uv]
 package = false
-constraint-dependencies = ["filelock>=4.2.1"]
+constraint-dependencies = ["filelock>=4.3.0"]
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "sdk/python/pyproject.toml" },

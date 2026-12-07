@@ -9,7 +9,7 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::client::HttpError;
+use crate::HttpError;
 
 /// Build the shared TLS configuration for asynchronous and blocking relay clients.
 pub fn relay_tls_config(trust: &RelayTlsTrust) -> Result<ClientConfig, HttpError> {

@@ -1,4 +1,4 @@
-"""Test-only TCP link gate and real c3 process for mesh partitions."""
+"""Test-only TCP link gate and real c4 process for mesh partitions."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import time
 
 import httpx
 
-from tests.conftest import c3_binary, free_tcp_port, wait_for_relay
+from tests.conftest import c4_binary, free_tcp_port, wait_for_relay
 
 
 class LinkGate:
@@ -95,7 +95,7 @@ class GatedRelay:
         self.stderr_path = log_dir / f"{relay_id}.stderr"
         self.stdout = self.stdout_path.open("w+", encoding="utf-8")
         self.stderr = self.stderr_path.open("w+", encoding="utf-8")
-        args = [str(c3_binary()), "relay", "--bind", f"127.0.0.1:{self.port}",
+        args = [str(c4_binary()), "relay", "--bind", f"127.0.0.1:{self.port}",
                 "--advertise-url", self.gate.url, "--relay-id", relay_id]
         if seeds:
             args.extend(("--seeds", ",".join(seeds)))

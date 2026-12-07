@@ -65,7 +65,7 @@ def test_semantic_error_fields_are_projected_from_core():
 
 
 def test_semantic_error_fields_match_direct_explicit_and_relay_aware(
-    start_c3_relay,
+    start_c4_relay,
 ):
     from c_two.error import ResourceExecutionError
 
@@ -78,7 +78,7 @@ def test_semantic_error_fields_match_direct_explicit_and_relay_aware(
         def fail(self) -> str:
             raise RuntimeError("portable Python fixture failure")
 
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     proxies = []
     client_registry = None
     try:

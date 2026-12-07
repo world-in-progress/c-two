@@ -14,10 +14,10 @@ Install the examples dependency group (includes pandas and numpy):
 uv sync --group examples
 ```
 
-Build and link `c3` once from a source checkout:
+Build and link `c4` once from a source checkout:
 
 ```bash
-python tools/dev/c3_tool.py --build --link
+python tools/dev/c4_tool.py --build --link
 ```
 
 ## Architecture
@@ -32,7 +32,7 @@ python tools/dev/c3_tool.py --build --link
          └────────────── direct local IPC (loopback) ──────────┘
 ```
 
-1. **Relay** — `c3 relay` HTTP relay server that maintains a route table (and forwards calls over HTTP when a client reaches a remote relay)
+1. **Relay** — `c4 relay` HTTP relay server that maintains a route table (and forwards calls over HTTP when a client reaches a remote relay)
 2. **CRM Process** — registers `GridPython` resource with the relay by name
 3. **Client** — resolves `grid` by name via the loopback relay, verifies the matching local namespace, and calls the Host directly over local IPC (or over HTTP through the relay when remote)
 
@@ -46,7 +46,7 @@ internet.
 
 ```bash
 # Terminal 1 — start the relay server
-c3 relay --bind 127.0.0.1:8300
+c4 relay --bind 127.0.0.1:8300
 
 # Terminal 2 — start the Grid CRM (auto-registers with the default relay)
 uv run python examples/python/relay_mesh/resource.py

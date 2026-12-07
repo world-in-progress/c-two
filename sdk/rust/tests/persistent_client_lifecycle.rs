@@ -516,7 +516,7 @@ fn relay_http_removed_route_refuses_acquire_and_old_call() {
 // Gates 2 and 6, HTTP replacement: an old proxy reaches the current registration.
 #[test]
 fn relay_http_reregistered_route_accepts_old_proxy() {
-    let fixture = Fixture::with_c3();
+    let fixture = Fixture::with_c4();
     let mut route = fixture.register("stale-http");
     let old = fixture.connect(&route);
     fixture.call(&old, &route, "before-replacement");
@@ -535,7 +535,7 @@ fn relay_http_reregistered_route_accepts_old_proxy() {
 
 #[test]
 fn relay_http_other_acquire_does_not_change_old_proxy_target() {
-    let fixture = Fixture::with_c3();
+    let fixture = Fixture::with_c4();
     let mut route = fixture.register("shared-target-http");
     let old = fixture.connect(&route);
     fixture.call(&old, &route, "before-replacement");
@@ -653,7 +653,7 @@ fn peer_end_and_recovery(path: PathKind) {
     let fixture = if path == PathKind::Direct {
         Fixture::new(path)
     } else {
-        Fixture::with_c3_path(path)
+        Fixture::with_c4_path(path)
     };
     let id = fixture::unique("peer-end");
     let mut peer = fixture::ResourceProcess::start(&fixture, &id);
@@ -904,19 +904,19 @@ fn direct_late_old_result_and_terminal_preserve_restarted_target() {
 }
 
 #[test]
-fn relay_aware_proxy_switches_local_http_local_through_real_c3_mesh() {
-    c3_mesh_follow(false);
+fn relay_aware_proxy_switches_local_http_local_through_real_c4_mesh() {
+    c4_mesh_follow(false);
 }
 
 #[test]
-fn explicit_http_proxy_follows_between_real_c3_relays_after_one_refusal() {
-    c3_mesh_follow(true);
+fn explicit_http_proxy_follows_between_real_c4_relays_after_one_refusal() {
+    c4_mesh_follow(true);
 }
 
-fn c3_mesh_follow(explicit: bool) {
-    let mut fixture = Fixture::with_c3_path(PathKind::Local);
+fn c4_mesh_follow(explicit: bool) {
+    let mut fixture = Fixture::with_c4_path(PathKind::Local);
     let relay_a = fixture.relay_url().unwrap();
-    let relay_b = fixture.add_c3_peer();
+    let relay_b = fixture.add_c4_peer();
     let mut owner_a = fixture::ResourceProcess::start(&fixture, &fixture::unique("mesh-a"));
     let client = if explicit {
         fixture

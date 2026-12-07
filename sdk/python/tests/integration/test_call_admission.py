@@ -87,17 +87,17 @@ def runtimes():
             assert runtime.shutdown()['completed']
 
 
-def connect(host, caller, start_c3_relay, transport, *, hook):
+def connect(host, caller, start_c4_relay, transport, *, hook):
     address = None
     if transport in ('relay', 'mesh'):
-        origin = start_c3_relay()
+        origin = start_c4_relay()
         host.set_relay_anchor(origin.url)
         address = origin.url
     host.set_server(admission_hook=hook)
     resource = Resource()
     registration = host.register(Calls, resource, name='calls', initial_topics={'state': 41})
     if transport == 'mesh':
-        peer = start_c3_relay(seeds=[origin.url])
+        peer = start_c4_relay(seeds=[origin.url])
         contract = crm_contract(Calls)
         params = dict(zip(
             ('crm_ns', 'crm_name', 'crm_ver', 'abi_hash', 'signature_hash'),
@@ -124,7 +124,7 @@ def connect(host, caller, start_c3_relay, transport, *, hook):
 
 
 @pytest.mark.parametrize('transport', ['thread_local', 'ipc', 'relay', 'mesh'])
-def test_admission_and_metadata_on_every_call_surface(runtimes, start_c3_relay, transport):
+def test_admission_and_metadata_on_every_call_surface(runtimes, start_c4_relay, transport):
     seen = []
 
     def hook(context):
@@ -135,7 +135,7 @@ def test_admission_and_metadata_on_every_call_surface(runtimes, start_c3_relay, 
             })
         return cc.AdmissionDecision.allow(extension='scope')
 
-    proxy, resource, registration = connect(*runtimes, start_c3_relay, transport, hook=hook)
+    proxy, resource, registration = connect(*runtimes, start_c4_relay, transport, hook=hook)
     view = cc.with_call_options(proxy, metadata={'trace': 'allowed'})
     regular = ('calls', 'read_context', 'unary', None, {'trace': 'allowed'}, 'scope')
     assert view.read_context('plain') == regular
@@ -213,7 +213,7 @@ def test_admission_and_metadata_on_every_call_surface(runtimes, start_c3_relay, 
 
 
 @pytest.mark.parametrize('transport', ['thread_local', 'ipc'])
-def test_invalid_hook_results_fail_closed(runtimes, start_c3_relay, transport):
+def test_invalid_hook_results_fail_closed(runtimes, start_c4_relay, transport):
     _, downstream = runtimes
     downstream.set_server(admission_hook=lambda ctx: cc.AdmissionDecision.deny('inner refusal'))
     downstream.register(Calls, Resource(), name='downstream')
@@ -235,7 +235,7 @@ def test_invalid_hook_results_fail_closed(runtimes, start_c3_relay, transport):
         'key': lambda: cc.AdmissionDecision.deny(details={1: 'text'}),
     }
     proxy, resource, _ = connect(
-        *runtimes, start_c3_relay, transport, hook=lambda ctx: cases[ctx.metadata['case']](),
+        *runtimes, start_c4_relay, transport, hook=lambda ctx: cases[ctx.metadata['case']](),
     )
     for label in cases:
         view = cc.with_call_options(proxy, metadata={'case': label})
@@ -424,7 +424,7 @@ def test_replaced_callable_can_reenter_server_configuration_from_its_destructor(
 
 
 @pytest.mark.parametrize('transport', ['thread_local', 'ipc'])
-def test_unused_extensions_are_released_without_locking_out_python(runtimes, start_c3_relay, transport):
+def test_unused_extensions_are_released_without_locking_out_python(runtimes, start_c4_relay, transport):
     from queue import Queue
 
     host, _ = runtimes
@@ -450,7 +450,7 @@ def test_unused_extensions_are_released_without_locking_out_python(runtimes, sta
             return cc.AdmissionDecision.allow(extension=Extension('duplicate'))
         admitted_keys.add(context.call_id)
 
-    proxy, _, _ = connect(*runtimes, start_c3_relay, transport, hook=hook)
+    proxy, _, _ = connect(*runtimes, start_c4_relay, transport, hook=hook)
     first = cc.with_call_id(proxy.read_context, 'key')('call')
     assert first[-1] is None
     assert cc.with_call_id(proxy.read_context, 'key')('call') == first

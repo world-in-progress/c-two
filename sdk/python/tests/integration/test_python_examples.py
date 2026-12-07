@@ -126,11 +126,11 @@ def test_ipc_example():
             _stop_process(crm_proc)
 
 
-def test_relay_example(start_c3_relay):
+def test_relay_example(start_c4_relay):
     pytest.importorskip("pandas", reason="Python grid examples require examples dependencies")
 
     root = _repo_root()
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     relay_url = relay.url
 
     crm_proc: subprocess.Popen[str] | None = None

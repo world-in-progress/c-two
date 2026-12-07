@@ -296,7 +296,7 @@ def test_generated_node_persistent_dynamic_acquire_and_identity_fences(
 
 
 def test_generated_node_relay_local_late_route_reuses_physical_connection(
-    persistent_node_project, start_c3_relay, monkeypatch, tmp_path,
+    persistent_node_project, start_c4_relay, monkeypatch, tmp_path,
 ) -> None:
     """Gates 1/6: late builder acquisition keeps one relay-local IPC carrier.
 
@@ -317,7 +317,7 @@ def test_generated_node_relay_local_late_route_reuses_physical_connection(
         else:
             monkeypatch.delenv("C2_IPC_ROOT", raising=False)
         monkeypatch.setenv("C2_RELAY_ANCHOR_ADDRESS", "")
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         server = cc.Runtime()
         server.set_local_endpoint(root=local_root)
         server.set_relay_anchor(relay.url)
@@ -355,7 +355,7 @@ def test_generated_node_relay_local_late_route_reuses_physical_connection(
 
 
 def test_generated_node_relay_local_rebuilds_after_endpoint_deactivation(
-    persistent_node_project, start_c3_relay, monkeypatch, tmp_path,
+    persistent_node_project, start_c4_relay, monkeypatch, tmp_path,
 ) -> None:
     """A typed pre-dispatch route refusal retires the endpoint after the failed call."""
     import tempfile
@@ -371,7 +371,7 @@ def test_generated_node_relay_local_rebuilds_after_endpoint_deactivation(
         else:
             monkeypatch.delenv("C2_IPC_ROOT", raising=False)
         monkeypatch.setenv("C2_RELAY_ANCHOR_ADDRESS", "")
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         server = cc.Runtime()
         server.set_local_endpoint(root=local_root)
         server.set_relay_anchor(relay.url)
@@ -473,7 +473,7 @@ def _gate_identity(result, identity, path):
 
 @pytest.mark.parametrize("mode", ["direct", "relay-local", "http"])
 def test_generated_node_closed_route_keeps_dispatched_sibling_and_first_cause(
-    idle_node_project, node_gate_root, start_c3_relay, tmp_path, mode,
+    idle_node_project, node_gate_root, start_c4_relay, tmp_path, mode,
 ):
     """Gates 2/4/6: closed lookup is current, A drains, and IPC cause survives.
 
@@ -485,7 +485,7 @@ def test_generated_node_closed_route_keeps_dispatched_sibling_and_first_cause(
     from tests.fixtures.typescript_idle_gates import GateResource, IdleGate, node_gate_client
     from concurrent.futures import ThreadPoolExecutor
 
-    relay = start_c3_relay() if mode != "direct" else None
+    relay = start_c4_relay() if mode != "direct" else None
     server = cc.Runtime()
     server.set_local_endpoint(root=node_gate_root)
     if relay:
@@ -641,12 +641,12 @@ def _gate_host(root, work, relay=None, *, late_builder=False, manager_concurrenc
 
 
 def test_generated_node_http_late_route_reuses_upstream_connection(
-    idle_node_project, node_gate_root, start_c3_relay, tmp_path,
+    idle_node_project, node_gate_root, start_c4_relay, tmp_path,
 ):
     """Gate 1 HTTP: persistent manager sees late builder on the same upstream."""
     from tests.fixtures.typescript_idle_gates import node_gate_client
 
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     try:
         with _gate_host(node_gate_root, tmp_path, relay, late_builder=True) as (server, manager, builder, identity, connections):
             with node_gate_client(idle_node_project, tmp_path, relay.url, node_gate_root, mode="http", portable=True) as node:
@@ -676,7 +676,7 @@ def test_generated_node_http_late_route_reuses_upstream_connection(
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("mode", ["direct", "relay-local"])
 def test_generated_node_background_idle_eviction_and_concurrent_reconnect(
-    idle_node_project, node_gate_root, start_c3_relay, tmp_path, monkeypatch, mode,
+    idle_node_project, node_gate_root, start_c4_relay, tmp_path, monkeypatch, mode,
 ):
     """Gate 3: an unreferenced cached carrier is evicted without another acquire.
 
@@ -686,7 +686,7 @@ def test_generated_node_background_idle_eviction_and_concurrent_reconnect(
     """
     from tests.fixtures.typescript_idle_gates import node_gate_client
 
-    relay = start_c3_relay() if mode != "direct" else None
+    relay = start_c4_relay() if mode != "direct" else None
     try:
         with _gate_host(node_gate_root, tmp_path, relay) as (server, manager, builder, identity, connections):
             scheduler = server._runtime_session.ensure_server_bridge().get_local_slot_info("manager")[1]
@@ -734,12 +734,12 @@ def test_generated_node_background_idle_eviction_and_concurrent_reconnect(
 
 @pytest.mark.timeout(180)
 def test_generated_node_http_relay_idle_eviction_preserves_route(
-    idle_node_project, node_gate_root, start_c3_relay, tmp_path,
+    idle_node_project, node_gate_root, start_c4_relay, tmp_path,
 ):
     """Gate 3 HTTP: relay idle eviction preserves registration and route UID."""
     from tests.fixtures.typescript_idle_gates import node_gate_client
 
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     try:
         with _gate_host(node_gate_root, tmp_path, relay) as (server, manager, builder, identity, connections):
             with node_gate_client(idle_node_project, tmp_path, relay.url, node_gate_root, mode="http", portable=True) as node:
@@ -838,12 +838,12 @@ def test_generated_node_terminal_contract_refusal_does_not_follow(
 
 @pytest.mark.parametrize("mode", ["direct", "relay-local", "http", "explicit-http"])
 def test_generated_node_deadline_keeps_current_target(
-    idle_node_project, node_gate_root, start_c3_relay, tmp_path, mode,
+    idle_node_project, node_gate_root, start_c4_relay, tmp_path, mode,
 ):
     """A caller's expired wait leaves its already selected target usable."""
     from tests.fixtures.typescript_idle_gates import node_gate_client
 
-    relay = start_c3_relay() if mode != "direct" else None
+    relay = start_c4_relay() if mode != "direct" else None
     try:
         with _gate_host(node_gate_root, tmp_path, relay) as (server, manager, _builder, identity, _connections):
             address = server.server_address() if relay is None else relay.url
@@ -878,12 +878,12 @@ def test_generated_node_deadline_keeps_current_target(
 
 @pytest.mark.parametrize("mode", ["direct", "relay-local", "http", "explicit-http"])
 def test_generated_node_capacity_refusal_keeps_current_target(
-    idle_node_project, node_gate_root, start_c3_relay, tmp_path, mode,
+    idle_node_project, node_gate_root, start_c4_relay, tmp_path, mode,
 ):
     """A full route admission slot refuses only that call; the target stays selected."""
     from tests.fixtures.typescript_idle_gates import node_gate_client
 
-    relay = start_c3_relay() if mode != "direct" else None
+    relay = start_c4_relay() if mode != "direct" else None
     try:
         with _gate_host(node_gate_root, tmp_path, relay,
                         manager_concurrency=cc.ConcurrencyConfig(mode="parallel", max_pending=1)) as (
@@ -925,12 +925,12 @@ def test_generated_node_capacity_refusal_keeps_current_target(
 
 @pytest.mark.parametrize("mode", ["http", "explicit-http"])
 def test_generated_node_deadline_during_reacquisition_never_dispatches(
-    idle_node_project, node_gate_root, start_c3_relay, tmp_path, mode,
+    idle_node_project, node_gate_root, start_c4_relay, tmp_path, mode,
 ):
     """A waiter that expires at real relay resolution never sends its input."""
     from tests.fixtures.typescript_idle_gates import GateResource, IdleGate, node_gate_client
 
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     replacement = GateResource()
     try:
         with _gate_host(node_gate_root, tmp_path, relay) as (server, manager, _builder, identity, _connections):
@@ -967,7 +967,7 @@ def test_generated_node_deadline_during_reacquisition_never_dispatches(
 @pytest.mark.parametrize("mode", ["direct", "relay-local", "http"])
 @pytest.mark.parametrize("transition", ["removed", "reregistered"])
 def test_generated_node_call_time_route_change_does_not_end_sibling(
-    idle_node_project, node_gate_root, start_c3_relay, tmp_path, mode, transition,
+    idle_node_project, node_gate_root, start_c4_relay, tmp_path, mode, transition,
 ):
     """Gates 2/4/6: change B after acquire; A and its carrier still finish.
 
@@ -977,7 +977,7 @@ def test_generated_node_call_time_route_change_does_not_end_sibling(
     """
     from tests.fixtures.typescript_idle_gates import GateResource, IdleGate, node_gate_client
 
-    relay = start_c3_relay() if mode != "direct" else None
+    relay = start_c4_relay() if mode != "direct" else None
     replacement = GateResource()
     try:
         with _gate_host(node_gate_root, tmp_path, relay) as (server, manager, builder, identity, connections):
@@ -1046,7 +1046,7 @@ def test_generated_node_call_time_route_change_does_not_end_sibling(
 
 @pytest.mark.parametrize("mode", ["direct", "relay-local", "http"])
 def test_generated_node_real_peer_end_is_uncertain_without_replay(
-    idle_node_project, node_gate_root, start_c3_relay, tmp_path, mode,
+    idle_node_project, node_gate_root, start_c4_relay, tmp_path, mode,
 ):
     """Gates 3/4/6: real peer end closes the carrier without replaying a call.
 
@@ -1058,7 +1058,7 @@ def test_generated_node_real_peer_end_is_uncertain_without_replay(
     import uuid
     from tests.fixtures.typescript_idle_gates import GateProcess, node_gate_client
 
-    relay = start_c3_relay() if mode != "direct" else None
+    relay = start_c4_relay() if mode != "direct" else None
     server_id = f"node-cut-{uuid.uuid4().hex}"
     try:
         with GateProcess(tmp_path, node_gate_root, server_id, relay.url if relay else None, "old") as old:
@@ -1230,13 +1230,13 @@ def test_generated_node_direct_late_old_response_observes_its_actual_target(
 
 @pytest.mark.parametrize("mode", ["direct", "relay-local"])
 def test_generated_node_new_stream_follows_restarted_host_without_replaying_old_stream(
-    idle_node_project, node_gate_root, start_c3_relay, tmp_path, mode,
+    idle_node_project, node_gate_root, start_c4_relay, tmp_path, mode,
 ):
     """Gate 5: the next stream acquires the new instance; an open stream keeps its old result."""
     import uuid
     from tests.fixtures.typescript_idle_gates import GateProcess, node_gate_client
 
-    relay = start_c3_relay() if mode == "relay-local" else None
+    relay = start_c4_relay() if mode == "relay-local" else None
     server_id = f"node-stream-restart-{uuid.uuid4().hex}"
     try:
         with GateProcess(tmp_path, node_gate_root, server_id, relay.url if relay else None, "old") as old:
@@ -1272,7 +1272,7 @@ def test_generated_node_new_stream_follows_restarted_host_without_replaying_old_
 
 @pytest.mark.parametrize("mode", ["http", "explicit-http", "relay-local"])
 def test_generated_node_reacquires_route_on_another_relay(
-    idle_node_project, node_gate_root, start_c3_relay, monkeypatch, tmp_path, mode,
+    idle_node_project, node_gate_root, start_c4_relay, monkeypatch, tmp_path, mode,
 ):
     """Gate 2: one old-target refusal precedes the next call's move to relay B."""
     import urllib.error
@@ -1294,9 +1294,9 @@ def test_generated_node_reacquires_route_on_another_relay(
             monkeypatch.setenv("C2_IPC_ROOT", root)
 
     set_ipc_root(host_a_root)
-    relay_a = start_c3_relay(relay_id=f"node-a-{uuid.uuid4().hex}")
+    relay_a = start_c4_relay(relay_id=f"node-a-{uuid.uuid4().hex}")
     set_ipc_root(host_b_root)
-    relay_b = start_c3_relay(
+    relay_b = start_c4_relay(
         relay_id=f"node-b-{uuid.uuid4().hex}", seeds=[relay_a.url],
     )
     contract = crm_contract(IdleGate)
@@ -1380,7 +1380,7 @@ def test_generated_node_reacquires_route_on_another_relay(
 
 @pytest.mark.parametrize("mode", ["http", "explicit-http"])
 def test_generated_node_http_reregistration_uses_current_payload_limit(
-    idle_node_project, node_gate_root, start_c3_relay, monkeypatch, tmp_path, mode,
+    idle_node_project, node_gate_root, start_c4_relay, monkeypatch, tmp_path, mode,
 ):
     """A current HTTP target lets the relay apply the new registration's payload limit."""
     import uuid
@@ -1397,7 +1397,7 @@ def test_generated_node_http_reregistration_uses_current_payload_limit(
     input_path.write_bytes(payload.binary_bytes())
     input_builder.close()
     assert input_path.stat().st_size > old_limit
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     try:
         with GateProcess(tmp_path, str(host_root) if os.name != "nt" else None,
                          f"node-payload-old-{uuid.uuid4().hex}", relay.url, "old",
@@ -1429,7 +1429,7 @@ def test_generated_node_http_reregistration_uses_current_payload_limit(
 
 @pytest.mark.parametrize("mode", ["relay-local", "http"])
 def test_generated_node_old_candidate_cannot_discard_restarted_relay_owner(
-    idle_node_project, node_gate_root, start_c3_relay, tmp_path, mode,
+    idle_node_project, node_gate_root, start_c4_relay, tmp_path, mode,
 ):
     """Gate 5: interrupt real upstream control, restart the Host, then finish an
     old candidate. Current authority and the new carrier survive.
@@ -1440,7 +1440,7 @@ def test_generated_node_old_candidate_cannot_discard_restarted_relay_owner(
     import uuid
     from tests.fixtures.typescript_idle_gates import GateProcess, node_gate_client
 
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     server_id = f"node-owner-{uuid.uuid4().hex}"
     try:
         with GateProcess(tmp_path, node_gate_root, server_id, relay.url, "old") as old:

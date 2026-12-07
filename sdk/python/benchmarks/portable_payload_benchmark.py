@@ -16,14 +16,14 @@ Suites:
               KB-to-GB sizes (256 KiB, 1, 4, 16, 32, 256, 512 MiB, 1 GiB on
               direct IPC FastDB unary & stream; 4 MiB–1 GiB paired with cc.hold,
               pickle-arrays, Ray named actor, and Ray Compiled Graphs; 4 & 32
-              MiB paired with explicit 1-hop c3 relay stream; separates
+              MiB paired with explicit 1-hop c4 relay stream; separates
               published-frame vs fresh-frame workloads).
   - migration: 4 GiB bounded-memory streamed migration (128 x 32 MiB chunks
                over @cc.stream inside a strict 1 GiB role RAM budget, paired
                with Ray actor streaming generator).
   - fanout:   Multi-subscriber amplification baseline (R = 1, 2, 4 concurrent
               client processes subscribing via @cc.stream at 4 MiB and 32 MiB
-              over direct IPC and 1-hop c3 relay).
+              over direct IPC and 1-hop c4 relay).
   - pubsub_fanout: Matching payload sizes and reader counts via @cc.topic over
                    direct IPC, one relay, and two relays in separate IPC roots.
   - kostya:   Structured coordinate replacement baseline (1K, 100K, 1M rows with
@@ -491,16 +491,16 @@ def _git_short_head() -> str | None:
         return None
 
 
-def _c3_version(c3_bin: str | None) -> str | None:
-    if not c3_bin:
+def _c4_version(c4_bin: str | None) -> str | None:
+    if not c4_bin:
         return None
     try:
-        return subprocess.check_output([c3_bin, '--version'], text=True, timeout=5).strip()
+        return subprocess.check_output([c4_bin, '--version'], text=True, timeout=5).strip()
     except Exception:
         return None
 
 
-def collect_environment(*, c3_bin: str | None, include_ray: bool) -> dict[str, Any]:
+def collect_environment(*, c4_bin: str | None, include_ray: bool) -> dict[str, Any]:
     gil_enabled = getattr(sys, '_is_gil_enabled', lambda: True)()
     env: dict[str, Any] = {
         'os': platform.system(),
@@ -512,7 +512,7 @@ def collect_environment(*, c3_bin: str | None, include_ray: bool) -> dict[str, A
         'c_two_version': _pkg_version('c-two'),
         'fastdb4py_version': _pkg_version('fastdb4py'),
         'numpy_version': _pkg_version('numpy'),
-        'c3_version': _c3_version(c3_bin),
+        'c4_version': _c4_version(c4_bin),
         'git_commit': _git_short_head(),
         'headless': True,
         'ctwo_role_memory_budget_bytes': DEFAULT_ROLE_BUDGET_BYTES,
@@ -864,14 +864,14 @@ def _free_tcp_port() -> int:
 class SpawnedRelay:
     def __init__(
         self,
-        c3_bin: str,
+        c4_bin: str,
         ipc_root: str | None,
         *,
         seeds: list[str] | None = None,
         relay_id: str | None = None,
         memory_budget_bytes: int = DEFAULT_ROLE_BUDGET_BYTES,
     ) -> None:
-        self._c3_bin = c3_bin
+        self._c4_bin = c4_bin
         self._ipc_root = ipc_root
         self._seeds = seeds
         self._relay_id = relay_id
@@ -885,7 +885,7 @@ class SpawnedRelay:
         bind = f'127.0.0.1:{port}'
         self.url = f'http://{bind}'
         args = [
-            self._c3_bin, 'relay', '--bind', bind, '--advertise-url', self.url,
+            self._c4_bin, 'relay', '--bind', bind, '--advertise-url', self.url,
             '--memory-budget-bytes', str(self._memory_budget_bytes),
         ]
         if self._ipc_root is not None and os.name != 'nt':
@@ -912,7 +912,7 @@ class SpawnedRelay:
             if self._proc.poll() is not None:
                 stderr = self._proc.stderr.read() if self._proc.stderr else ''
                 self.__exit__(None, None, None)
-                raise RuntimeError(f'c3 relay exited prematurely: {stderr}')
+                raise RuntimeError(f'c4 relay exited prematurely: {stderr}')
             try:
                 with _NO_PROXY_OPENER.open(f'{self.url}/health', timeout=1.0) as resp:
                     if resp.status == 200:
@@ -920,7 +920,7 @@ class SpawnedRelay:
             except Exception:
                 time.sleep(0.05)
         self.__exit__(None, None, None)
-        raise TimeoutError(f'c3 relay did not become healthy at {self.url}')
+        raise TimeoutError(f'c4 relay did not become healthy at {self.url}')
 
     def _reap_with_rss(self, proc: subprocess.Popen[str]) -> None:
         # Observe exit without reaping so wait4 can collect this child's usage.
@@ -1190,7 +1190,7 @@ def _run_ctwo_field_arm(
     mode: str,  # 'published' or 'fresh'
     warmup: int,
     iters: int,
-    c3_bin: str | None = None,
+    c4_bin: str | None = None,
 ) -> dict[str, Any]:
     is_pickle = arm == 'ctwo-pickle-arrays'
     is_relay = arm == 'ctwo-fastdb-relay-stream'
@@ -1203,9 +1203,9 @@ def _run_ctwo_field_arm(
     preload_published = mode == 'published'
 
     try:
-        relay_ctx = SpawnedRelay(c3_bin, endpoint_root, memory_budget_bytes=role_budget) if is_relay else None
+        relay_ctx = SpawnedRelay(c4_bin, endpoint_root, memory_budget_bytes=role_budget) if is_relay else None
         if relay_ctx is not None:
-            assert c3_bin is not None
+            assert c4_bin is not None
             relay_ctx.__enter__()
         try:
             relay_url = relay_ctx.url if relay_ctx is not None else None
@@ -1367,7 +1367,7 @@ def _run_ctwo_field_arm(
             shutil.rmtree(endpoint_root, ignore_errors=True)
 
 
-def run_field_suite(*, smoke: bool, include_ray: bool, c3_bin: str | None) -> dict[str, Any]:
+def run_field_suite(*, smoke: bool, include_ray: bool, c4_bin: str | None) -> dict[str, Any]:
     sizes = (
         [256 * KIB, 1 * MIB]
         if smoke
@@ -1396,8 +1396,8 @@ def run_field_suite(*, smoke: bool, include_ray: bool, c3_bin: str | None) -> di
             if n_bytes in compare_sizes:
                 rows.append(_run_ctwo_field_arm(arm='ctwo-fastdb-hold', n_bytes=n_bytes, mode=mode, warmup=warmup, iters=iters))
                 rows.append(_run_ctwo_field_arm(arm='ctwo-pickle-arrays', n_bytes=n_bytes, mode=mode, warmup=warmup, iters=iters))
-                if c3_bin is not None and n_bytes in relay_sizes:
-                    rows.append(_run_ctwo_field_arm(arm='ctwo-fastdb-relay-stream', n_bytes=n_bytes, mode=mode, warmup=warmup, iters=iters, c3_bin=c3_bin))
+                if c4_bin is not None and n_bytes in relay_sizes:
+                    rows.append(_run_ctwo_field_arm(arm='ctwo-fastdb-relay-stream', n_bytes=n_bytes, mode=mode, warmup=warmup, iters=iters, c4_bin=c4_bin))
                 if include_ray:
                     rows.extend(_run_ray_field_arms(n_bytes=n_bytes, mode=mode, warmup=warmup, iters=iters))
 
@@ -1477,14 +1477,14 @@ def _run_fanout_case(
     n_bytes: int,
     readers: int,
     frames: int,
-    c3_bin: str | None,
+    c4_bin: str | None,
 ) -> dict[str, Any]:
     endpoint_root = tempfile.mkdtemp(prefix='c2-bench-fanout-') if os.name != 'nt' else None
     ctx = mp.get_context('spawn')
     try:
-        relay_ctx = SpawnedRelay(c3_bin, endpoint_root) if transport == 'explicit_relay' else None
+        relay_ctx = SpawnedRelay(c4_bin, endpoint_root) if transport == 'explicit_relay' else None
         if relay_ctx is not None:
-            assert c3_bin is not None
+            assert c4_bin is not None
             relay_ctx.__enter__()
         try:
             relay_url = relay_ctx.url if relay_ctx is not None else None
@@ -1552,10 +1552,10 @@ def _run_fanout_case(
             shutil.rmtree(endpoint_root, ignore_errors=True)
 
 
-def run_fanout_suite(*, smoke: bool, c3_bin: str | None) -> dict[str, Any]:
+def run_fanout_suite(*, smoke: bool, c4_bin: str | None) -> dict[str, Any]:
     sizes = [256 * KIB] if smoke else [4 * MIB, 32 * MIB]
     reader_counts = [1, 2] if smoke else [1, 2, 4]
-    transports = ['direct_ipc'] + (['explicit_relay'] if c3_bin is not None else [])
+    transports = ['direct_ipc'] + (['explicit_relay'] if c4_bin is not None else [])
     rows: list[dict[str, Any]] = []
 
     for transport in transports:
@@ -1568,7 +1568,7 @@ def run_fanout_suite(*, smoke: bool, c3_bin: str | None) -> dict[str, Any]:
                         n_bytes=n_bytes,
                         readers=readers,
                         frames=frames,
-                        c3_bin=c3_bin,
+                        c4_bin=c4_bin,
                     )
                 )
 
@@ -1666,7 +1666,7 @@ def _wait_for_pubsub_route(address: str, endpoint_root: str | None) -> None:
 
 
 def _run_pubsub_fanout_case(
-    *, transport: str, n_bytes: int, readers: int, frames: int, c3_bin: str | None,
+    *, transport: str, n_bytes: int, readers: int, frames: int, c4_bin: str | None,
 ) -> dict[str, Any]:
     ctx = mp.get_context('spawn')
     # Keep the full burst within the history ring's N - 1 slots.
@@ -1675,9 +1675,9 @@ def _run_pubsub_fanout_case(
     with ExitStack() as stack:
         root_a = stack.enter_context(tempfile.TemporaryDirectory(prefix='c2-bench-pub-a-')) if os.name != 'nt' else None
         if transport in ('explicit_relay', 'dual_relay'):
-            assert c3_bin is not None
+            assert c4_bin is not None
             relay_a = stack.enter_context(SpawnedRelay(
-                c3_bin, root_a, relay_id='relay-a' if transport == 'dual_relay' else None,
+                c4_bin, root_a, relay_id='relay-a' if transport == 'dual_relay' else None,
             ))
         srv = stack.enter_context(SpawnedCtwoServer(
             'fastdb_pubsub', n_bytes, endpoint_root=root_a,
@@ -1687,10 +1687,10 @@ def _run_pubsub_fanout_case(
         reader_root = root_a
         target = relay_a.url if relay_a is not None else srv.address
         if transport == 'dual_relay':
-            assert c3_bin is not None and relay_a is not None
+            assert c4_bin is not None and relay_a is not None
             if os.name != 'nt':
                 reader_root = stack.enter_context(tempfile.TemporaryDirectory(prefix='c2-bench-pub-b-'))
-            relay_b = stack.enter_context(SpawnedRelay(c3_bin, reader_root, seeds=[relay_a.url], relay_id='relay-b'))
+            relay_b = stack.enter_context(SpawnedRelay(c4_bin, reader_root, seeds=[relay_a.url], relay_id='relay-b'))
             target = relay_b.url
             _wait_for_pubsub_route(target, reader_root)
 
@@ -1771,17 +1771,17 @@ def _run_pubsub_fanout_case(
     }
 
 
-def run_pubsub_fanout_suite(*, smoke: bool, c3_bin: str | None) -> dict[str, Any]:
+def run_pubsub_fanout_suite(*, smoke: bool, c4_bin: str | None) -> dict[str, Any]:
     sizes = [256 * KIB] if smoke else [4 * MIB, 32 * MIB]
     reader_counts = [1, 2] if smoke else [1, 2, 4]
-    transports = ['direct_ipc'] + (['explicit_relay', 'dual_relay'] if c3_bin is not None else [])
+    transports = ['direct_ipc'] + (['explicit_relay', 'dual_relay'] if c4_bin is not None else [])
     rows: list[dict[str, Any]] = []
     for transport in transports:
         for n_bytes in sizes:
             frames = 3 if smoke else (16 if n_bytes <= 4 * MIB else 8)
             for readers in reader_counts:
                 rows.append(_run_pubsub_fanout_case(
-                    transport=transport, n_bytes=n_bytes, readers=readers, frames=frames, c3_bin=c3_bin,
+                    transport=transport, n_bytes=n_bytes, readers=readers, frames=frames, c4_bin=c4_bin,
                 ))
     return {'suite': 'pubsub_fanout', 'rows': rows}
 
@@ -2354,11 +2354,11 @@ def run_benchmark(
     suite: str,
     smoke: bool = False,
     include_ray: bool = False,
-    c3_bin: str | None = None,
+    c4_bin: str | None = None,
 ) -> dict[str, Any]:
     os.environ['C2_ENV_FILE'] = ''
     os.environ['C2_RELAY_ANCHOR_ADDRESS'] = ''
-    resolved_c3 = c3_bin or shutil.which('c3')
+    resolved_c4 = c4_bin or os.environ.get('CTWO_TEST_C4_BIN') or shutil.which('c4')
     selected = (
         ['stages', 'coupling', 'field', 'migration', 'fanout', 'pubsub_fanout', 'kostya']
         if suite == 'all'
@@ -2372,13 +2372,13 @@ def run_benchmark(
             elif name == 'coupling':
                 results['coupling'] = run_coupling_suite(smoke=smoke, include_ray=include_ray)
             elif name == 'field':
-                results['field'] = run_field_suite(smoke=smoke, include_ray=include_ray, c3_bin=resolved_c3)
+                results['field'] = run_field_suite(smoke=smoke, include_ray=include_ray, c4_bin=resolved_c4)
             elif name == 'migration':
                 results['migration'] = run_migration_suite(smoke=smoke, include_ray=include_ray)
             elif name == 'fanout':
-                results['fanout'] = run_fanout_suite(smoke=smoke, c3_bin=resolved_c3)
+                results['fanout'] = run_fanout_suite(smoke=smoke, c4_bin=resolved_c4)
             elif name == 'pubsub_fanout':
-                results['pubsub_fanout'] = run_pubsub_fanout_suite(smoke=smoke, c3_bin=resolved_c3)
+                results['pubsub_fanout'] = run_pubsub_fanout_suite(smoke=smoke, c4_bin=resolved_c4)
             elif name == 'kostya':
                 results['kostya'] = run_kostya_suite(smoke=smoke, include_ray=include_ray)
             else:
@@ -2391,7 +2391,7 @@ def run_benchmark(
         'timestamp_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         'smoke': smoke,
         'include_ray': include_ray,
-        'environment': collect_environment(c3_bin=resolved_c3, include_ray=include_ray),
+        'environment': collect_environment(c4_bin=resolved_c4, include_ray=include_ray),
         'suites': results,
     }
 
@@ -2405,7 +2405,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument('--smoke', action='store_true', help='Run small fast sizes for verification.')
     parser.add_argument('--include-ray', action='store_true', help='Include Ray detached actor and Compiled Graphs arms.')
-    parser.add_argument('--c3-bin', default=None, help='Path to c3 binary for relay arms (defaults to PATH lookup).')
+    parser.add_argument('--c4-bin', default=None, help='Path to c4 for relay arms (defaults to CTWO_TEST_C4_BIN, then PATH).')
     parser.add_argument('--output', type=Path, default=None, help='Write JSON receipt to this file.')
     args = parser.parse_args(argv)
 
@@ -2413,7 +2413,7 @@ def main(argv: list[str] | None = None) -> int:
         suite=args.suite,
         smoke=args.smoke,
         include_ray=args.include_ray,
-        c3_bin=args.c3_bin,
+        c4_bin=args.c4_bin,
     )
     rendered = json.dumps(receipt, indent=2, sort_keys=False)
     if args.output is not None:

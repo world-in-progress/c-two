@@ -14,12 +14,13 @@ mod topic;
 
 pub use call_control::HttpCallControl;
 
+pub use crate::HttpError;
 pub use control::validate_local_endpoint_namespace;
 pub use control::{
     LOCAL_ENDPOINT_NAMESPACE_HEADER, RelayControlClient, RelayRegistration, RelayRegistrationScope,
     RelayResolvedRoutes, RelayRouteInfo,
 };
-pub use http_client::{HttpClient, HttpError, HttpInputOwner};
+pub use http_client::{HttpClient, HttpInputOwner};
 pub use pool::HttpClientPool;
 pub use relay_aware::{
     HttpCallError, HttpCallPhase, RelayAwareClientConfig, RelayAwareHttpClient,

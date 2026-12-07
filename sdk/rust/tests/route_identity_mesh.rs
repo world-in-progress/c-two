@@ -1,4 +1,4 @@
-//! Gate 7: independent real c3 relays keep existing proxy owners through a mesh conflict.
+//! Gate 7: independent real c4 relays keep existing proxy owners through a mesh conflict.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -87,24 +87,24 @@ impl Relay {
         }
         #[cfg(not(unix))]
         std::fs::create_dir(&root).unwrap();
-        let stdout_path = root.join("c3.stdout.log");
+        let stdout_path = root.join("c4.stdout.log");
         let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()
             .unwrap();
         let target = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| repository.join("core/target"));
-        let binary = std::env::var_os("CTWO_TEST_C3_BIN")
+            .unwrap_or_else(|| repository.join("conduit/target"));
+        let binary = std::env::var_os("CTWO_TEST_C4_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 target
                     .join("debug")
-                    .join(if cfg!(windows) { "c3.exe" } else { "c3" })
+                    .join(if cfg!(windows) { "c4.exe" } else { "c4" })
             });
         assert!(
             binary.is_file(),
-            "build c3 before this gate: {}",
+            "build c4 before this gate: {}",
             binary.display()
         );
         let mut command = Command::new(binary);
@@ -116,7 +116,7 @@ impl Relay {
             .env_remove("C2_RELAY_ANCHOR_ADDRESS")
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&stdout_path).unwrap())
-            .stderr(std::fs::File::create(root.join("c3.stderr.log")).unwrap())
+            .stderr(std::fs::File::create(root.join("c4.stderr.log")).unwrap())
             .spawn()
             .unwrap();
         let mut relay = Self {
@@ -128,7 +128,7 @@ impl Relay {
         wait_until(|| {
             assert!(
                 relay.child.try_wait().unwrap().is_none(),
-                "c3 exited: {}",
+                "c4 exited: {}",
                 relay.root.display()
             );
             if relay.url.is_empty() {
@@ -376,7 +376,7 @@ fn held_registration(error: Error, name: &str, owner: &Relay, owner_url: &str, s
 }
 
 fn assert_conflict_log(relay: &Relay, name: &str, action: &str, other: &Relay) {
-    let log = std::fs::read_to_string(relay.root.join("c3.stderr.log")).unwrap();
+    let log = std::fs::read_to_string(relay.root.join("c4.stderr.log")).unwrap();
     let matching: Vec<_> = log
         .lines()
         .filter(|line| line.contains(&format!("route conflict {action}: route={name} ")))
@@ -393,7 +393,7 @@ fn assert_host_shutdown(
     relay: &Relay,
 ) {
     if outcome.runtime_barrier_error.is_some() {
-        let stderr = std::fs::read_to_string(relay.root.join("c3.stderr.log")).unwrap_or_default();
+        let stderr = std::fs::read_to_string(relay.root.join("c4.stderr.log")).unwrap_or_default();
         panic!(
             "{label} shutdown did not finish: outcome={outcome:?} lifecycle={:?} relay_stderr={stderr}",
             host.lifecycle_snapshot()
@@ -511,7 +511,7 @@ fn conflict(error: Error, name: &str, a: &Relay, b: &Relay) {
 // ADR 0004: "已有代理继续用它当前那次注册" while new acquisitions report
 // every live registration; after one owner withdraws, its proxy follows.
 #[test]
-fn real_c3_join_conflict_preserves_old_proxies_and_clears_after_withdrawal() {
+fn real_c4_join_conflict_preserves_old_proxies_and_clears_after_withdrawal() {
     for explicit in [false, true] {
         run_case(explicit);
     }
@@ -740,7 +740,7 @@ fn unreachable_peer_listener() -> (String, TcpListener) {
 }
 
 fn join_without_reachable_peer_urls(a: &Relay, b: &Relay, name: &str) -> Vec<TcpListener> {
-    // Only the peer contact URLs are partitioned. Both c3 processes and the
+    // Only the peer contact URLs are partitioned. Both c4 processes and the
     // resource's real IPC Host remain live while failure detection runs.
     let mut unreachable_listeners = Vec::new();
     for (source, target) in [(a, b), (b, a)] {
@@ -795,22 +795,22 @@ fn restore_peer_urls(a: &Relay, b: &Relay) {
 // ADR 0004: "联系不上不等于已经没了". Contracts and routing says a Suspect or
 // Dead relay "keeps its registrations" until withdrawal or force-leave.
 #[test]
-fn real_c3_local_suspect_and_dead_names_recover_after_owner_withdrawal() {
+fn real_c4_local_suspect_and_dead_names_recover_after_owner_withdrawal() {
     run_unavailable_case(false, false);
 }
 
 #[test]
-fn real_c3_local_suspect_and_dead_names_recover_after_force_leave() {
+fn real_c4_local_suspect_and_dead_names_recover_after_force_leave() {
     run_unavailable_case(false, true);
 }
 
 #[test]
-fn real_c3_http_suspect_and_dead_names_recover_after_owner_withdrawal() {
+fn real_c4_http_suspect_and_dead_names_recover_after_owner_withdrawal() {
     run_unavailable_case(true, false);
 }
 
 #[test]
-fn real_c3_http_suspect_and_dead_names_recover_after_force_leave() {
+fn real_c4_http_suspect_and_dead_names_recover_after_force_leave() {
     run_unavailable_case(true, true);
 }
 

@@ -243,7 +243,7 @@ def test_subscription_is_lazy_and_timeout_does_not_close_it():
         events.recv(1.0)
 
 
-def test_non_ipc_and_unconnected_values_are_explicitly_rejected(start_c3_relay):
+def test_non_ipc_and_unconnected_values_are_explicitly_rejected(start_c4_relay):
     from c_two.transport.client.proxy import CRMProxy
     from c_two.error import UnsupportedCallMode
     with pytest.raises(TypeError, match='connected CRM'):
@@ -253,7 +253,7 @@ def test_non_ipc_and_unconnected_values_are_explicitly_rejected(start_c3_relay):
     with pytest.raises(UnsupportedCallMode, match='physical IPC'):
         cc.observe.connection_observation(local)
 
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     cc.set_relay_anchor(relay.url)
     cc.register(ObservationPeer, PeerResource(), name='peer')
     remote = cc.connect(ObservationPeer, name='peer', address=relay.url)

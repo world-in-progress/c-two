@@ -1,5 +1,8 @@
 //! C-Two HTTP client and wire codecs.
 
+mod error;
+pub use error::HttpError;
+
 pub mod client;
 pub mod http_wire;
 pub use http_wire::{
@@ -9,6 +12,11 @@ pub use http_wire::{
 
 pub mod outcome_wire;
 pub mod payload;
+pub mod peer_wire;
+pub use peer_wire::{
+    IrohPeerAddr, PeerAddress, PeerConnectionDiagnostics, PeerConnectionLane, PeerConnectionSide,
+    PeerPathDiagnostics, PeerPathKind,
+};
 pub mod send_budget;
 pub mod stream_wire;
 pub mod topic_wire;

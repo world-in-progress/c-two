@@ -80,7 +80,7 @@ impl RouteTable {
     fn valid_route_entry(&self, entry: &RouteEntry) -> bool {
         if !valid_route_name(&entry.name)
             || !valid_relay_id(&entry.relay_id)
-            || !entry.address.is_valid()
+            || !valid_mesh_peer_address(&entry.address)
             || !valid_crm_tag(&entry.crm_ns, &entry.crm_name, &entry.crm_ver)
             || c2_contract::validate_contract_hash("abi_hash", &entry.abi_hash).is_err()
             || c2_contract::validate_contract_hash("signature_hash", &entry.signature_hash).is_err()
@@ -622,7 +622,7 @@ impl RouteTable {
     pub fn record_peer_join(&mut self, relay_id: String, address: PeerAddress) -> bool {
         if !valid_relay_id(&relay_id)
             || relay_id == self.relay_id
-            || !address.is_valid()
+            || !valid_mesh_peer_address(&address)
             || self
                 .get_peer(&relay_id)
                 .is_some_and(|peer| peer.address.endpoint_id_str() != address.endpoint_id_str())
@@ -1886,6 +1886,24 @@ mod tests {
         ] {
             assert!(!valid_relay_url(url), "{url}");
         }
+    }
+
+    #[test]
+    fn record_peer_join_rejects_endpoint_ids_that_are_not_curve_points() {
+        // Compressed Edwards y = 2 has no corresponding x coordinate.
+        let address = PeerAddress {
+            http_url: Some("http://peer:8080".into()),
+            iroh: Some(IrohPeerAddr {
+                endpoint_id: format!("02{}", "00".repeat(31)),
+                bridge_url: None,
+                direct_addrs: Vec::new(),
+            }),
+        };
+        assert!(address.is_valid());
+
+        let mut table = RouteTable::new("local".into());
+        assert!(!table.record_peer_join("peer".into(), address));
+        assert!(table.get_peer("peer").is_none());
     }
 
     #[test]

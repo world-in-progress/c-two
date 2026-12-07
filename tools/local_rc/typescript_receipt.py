@@ -20,7 +20,7 @@ EXPECTED_ROW_IDS = tuple(
 )
 DIGEST_ROW_ID = "record-v1__direct-ipc"
 OPAQUE_ROW_ID = "object-graph-v1__relay-aware-http"
-RECEIPT_SCHEMA = "c-two.typescript-real-call-receipt.v3"
+RECEIPT_SCHEMA = "c-two.typescript-real-call-receipt.v4"
 FROZEN_FASTDB_DIGEST_MISMATCH_CAUSE = {
     "cause_owner": "fastdb",
     "fastdb_code": "3006",
@@ -50,7 +50,7 @@ _RUNTIME_FIELDS = frozenset(
     ("node_version", "platform", "arch", "browser_runtime")
 )
 _PACKAGE_FIELDS = frozenset(
-    ("fastdb4ts_sha256", "c2_mem_ffi_sha256", "c3_sha256")
+    ("fastdb4ts_sha256", "c2_mem_ffi_sha256", "c3_sha256", "c4_sha256")
 )
 _ROW_FIELDS = frozenset(
     (

@@ -72,13 +72,13 @@ Rebuild the native extension after changing Rust code:
 FASTDB_PAYLOAD_LINK_MODE=source uv sync --reinstall-package c-two
 ```
 
-Relay-dependent tests and examples require the standalone `c3` binary. From a source checkout, build and link it before running relay flows:
+Relay-dependent tests and examples require the standalone `c4` binary. From a source checkout, build and link it before running relay flows:
 
 ```bash
-FASTDB_PAYLOAD_LINK_MODE=source python tools/dev/c3_tool.py --build --link
+python tools/dev/c4_tool.py --build --link
 ```
 
-The Python SDK does not embed or start a relay server. Start the standalone Rust relay with `c3 relay`, Docker Compose, or orchestration such as Kubernetes, then point Python code at its relay anchor with `C2_RELAY_ANCHOR_ADDRESS` or `cc.set_relay_anchor()`. The anchor is used for registration and name resolution. Remote HTTP calls still use the resolved route's `relay_url` directly, and local direct IPC is selected only for a loopback/local anchor. Relay-aware clients resolve the route name on connect and, when their current target is known to be gone, re-acquire the route by name before the next call within that call's deadline. Ambiguous data-plane failures are not replayed.
+The Python SDK does not embed or start a relay server. Start the standalone Rust relay with `c4 relay`, Docker Compose, or orchestration such as Kubernetes, then point Python code at its relay anchor with `C2_RELAY_ANCHOR_ADDRESS` or `cc.set_relay_anchor()`. The anchor is used for registration and name resolution. Remote HTTP calls still use the resolved route's `relay_url` directly, and local direct IPC is selected only for a loopback/local anchor. Relay-aware clients resolve the route name on connect and, when their current target is known to be gone, re-acquire the route by name before the next call within that call's deadline. Ambiguous data-plane failures are not replayed.
 
 After the source-mode build, configure the absolute Core SDK library directory for Rust consumers spawned by interoperability tests. The full Python suite requires `hey` v0.1.4 on PATH (`go install github.com/rakyll/hey@v0.1.4`). Follow the development setup in the repository README and [Windows guide](https://github.com/world-in-progress/c-two/blob/main/docs/reference/windows-native-usage.md) for platform-specific loader paths and test prerequisites. Keep the existing extension build while running the Python tests:
 
@@ -109,8 +109,8 @@ uv run python examples/python/local.py
 Relay examples also need a running standalone relay, for example:
 
 ```bash
-FASTDB_PAYLOAD_LINK_MODE=source python tools/dev/c3_tool.py --build --link
-c3 relay --bind 127.0.0.1:8080
+python tools/dev/c4_tool.py --build --link
+c4 relay --bind 127.0.0.1:8080
 ```
 
 ## Benchmarks

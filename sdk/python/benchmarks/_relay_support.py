@@ -20,9 +20,9 @@ def session(relay_url: str) -> Iterator[cc.Runtime]:
     except Exception as exc:
         bind = relay_url.removeprefix('http://').removeprefix('https://')
         raise SystemExit(
-            f'External c3 relay is not reachable at {relay_url}. '
-            f'Start it first with `c3 relay --bind {bind}` after running '
-            '`python tools/dev/c3_tool.py --build --link` from the source checkout.'
+            f'External c4 relay is not reachable at {relay_url}. '
+            f'Start it first with `c4 relay --bind {bind}` after running '
+            '`python tools/dev/c4_tool.py --build --link` from the source checkout.'
         ) from exc
 
     runtime = cc.Runtime()

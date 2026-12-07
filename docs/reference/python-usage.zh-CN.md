@@ -74,7 +74,7 @@ finally:
 
 ## 远程连接与截止时间
 
-直接 IPC 使用资源进程的 `cc.server_address()` 值。直接 IPC 无需 relay。若要按路由名发现，在注册或连接前设置 `cc.set_relay_anchor(...)`，并单独运行 `c3 relay`。注册所在进程的调用在未指定地址时优先使用同进程分派。
+直接 IPC 使用资源进程的 `cc.server_address()` 值。直接 IPC 无需 relay。若要按路由名发现，在注册或连接前设置 `cc.set_relay_anchor(...)`，并单独运行 `c4 relay`。注册所在进程的调用在未指定地址时优先使用同进程分派。
 
 ```python
 source = build_value(7)
@@ -118,7 +118,7 @@ finally:
 
 ## 调用元数据、准入钩子与调用上下文
 
-C-Two 在 `thread_local`、直连 IPC 与 `c3 relay` HTTP 三条路径上统一传递有界字符串 `metadata`，覆盖普通一元、hold、带键一元、恢复、结局查询、服务端流与主题订阅（[ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)）。`CallMetadata` 是单值有序映射，最多 64 条且全部键与值字节总和不超过 16,384：键为 1–64 字节小写 ASCII `[a-z0-9_.-]`，值为 0–4,096 字节可打印 ASCII（`0x20..=0x7E`）且禁止首尾空格。
+C-Two 在 `thread_local`、直连 IPC 与 `c4 relay` HTTP 三条路径上统一传递有界字符串 `metadata`，覆盖普通一元、hold、带键一元、恢复、结局查询、服务端流与主题订阅（[ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)）。`CallMetadata` 是单值有序映射，最多 64 条且全部键与值字节总和不超过 16,384：键为 1–64 字节小写 ASCII `[a-z0-9_.-]`，值为 0–4,096 字节可打印 ASCII（`0x20..=0x7E`）且禁止首尾空格。
 
 在服务端角色冻结前，通过 `cc.set_server(admission_hook=hook)` 或 `runtime.set_server(admission_hook=hook)` 配置单一 Host 级准入钩子（冻结前传 `None` 可清除；冻结后传入完全相同的可调用对象 `is` 会幂等通过，其他修改报 `CoreError` 且 `lifecycle_kind='config_frozen'`）。钩子接收只读 `cc.AdmissionContext`（`route_name`、`crm_ns`、`crm_name`、`crm_ver`、`target`、`access`、`operation`、`transport`、`call_id`、`metadata`），返回 `None` 或 `cc.AdmissionDecision.allow(extension=...)` 放行，或返回 `cc.AdmissionDecision.deny(message, details=...)` 在派发前以 `cc.error.AdmissionDenied`（724，`transport_phase='pre_dispatch'`）拒收。任何未捕获异常（包括调用下游资源抛出的 `AdmissionDenied`）或无法识别的返回值一律 fail-closed 为 `AdmissionDenied`（`message='admission hook failed'`，`details={'reason': 'hook_error'}`）。不要在准入钩子内同步调用或查询同一个 Host。由于 `KeyedUnary` 去重摘要排除了 `metadata` 以支持重发时刷新令牌，若需要跨主体隔离，请在钩子内对 `KeyedUnary`、`Recover` 与 `QueryOutcome` 校验 `call_id` 归属。
 
@@ -269,7 +269,7 @@ CRM 方法默认按 `@cc.write` 处理。在 `ConcurrencyConfig(mode='read_paral
 
 ### 面向 Web 前端时的部署分层
 
-`c3 relay` 是面向 C-Two 对端的内网路由设施，而不是直接暴露给浏览器的公网接口；浏览器运行在沙盒内，既无法使用本地 IPC，也无法自行拉起 relay。需要用 Web 界面查看、操控或订阅常驻资源时，应在应用层放置一个 Python 后端网关（BFF），由该网关按常规 `cc.connect(...)` 经直连 IPC 或内网 `c3 relay` 接入资源，再由网关向浏览器提供 HTTP 或 WebSocket 接口。
+`c4 relay` 是面向 C-Two 对端的内网路由设施，而不是直接暴露给浏览器的公网接口；浏览器运行在沙盒内，既无法使用本地 IPC，也无法自行拉起 relay。需要用 Web 界面查看、操控或订阅常驻资源时，应在应用层放置一个 Python 后端网关（BFF），由该网关按常规 `cc.connect(...)` 经直连 IPC 或内网 `c4 relay` 接入资源，再由网关向浏览器提供 HTTP 或 WebSocket 接口。
 
 ## 入口
 

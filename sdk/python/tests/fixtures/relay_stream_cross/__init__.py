@@ -1,4 +1,4 @@
-"""Portable streams between Python and Rust through one real c3 relay."""
+"""Portable streams between Python and Rust through one real c4 relay."""
 
 from __future__ import annotations
 
@@ -401,14 +401,14 @@ fastdb-sys = {{ git = "https://github.com/world-in-progress/fastdb", rev = "af27
 
 
 @pytest.fixture(params=["python-to-rust", "rust-to-python"])
-def relay_cross(request, relay_cross_rust, start_c3_relay, monkeypatch):
+def relay_cross(request, relay_cross_rust, start_c4_relay, monkeypatch):
     monkeypatch.delenv("C2_RELAY_ANCHOR_ADDRESS", raising=False)
     # All processes inherit one private root. Windows proves the same behavior
     # through native named pipes; it has no Unix path or signal dependency.
     with tempfile.TemporaryDirectory(prefix="r") as directory:
         if os.name != "nt":
             monkeypatch.setenv("C2_IPC_ROOT", directory)
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         session = Session(request.param, relay, relay_cross_rust)
         try:
             yield session

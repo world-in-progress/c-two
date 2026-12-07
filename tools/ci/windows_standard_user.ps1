@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Helper,
     [Parameter(Mandatory)][string]$FastdbWheel,
     [Parameter(Mandatory)][string]$CTwoWheel,
-    [Parameter(Mandatory)][string]$C3,
+    [Parameter(Mandatory)][string]$C4,
     [Parameter(Mandatory)][string]$Receipt,
     [ValidatePattern('^[0-9a-f]{40}$')][string]$SourceSha,
     [ValidateRange(30, 900)][int]$TimeoutSeconds = 900
@@ -82,7 +82,7 @@ try {
     $helperPath = Get-InputFile $Helper
     $fastdbPath = Get-InputFile $FastdbWheel -Wheel
     $ctwoPath = Get-InputFile $CTwoWheel -Wheel
-    $cliPath = Get-InputFile $C3
+    $conduitPath = Get-InputFile $C4
     New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($Receipt)) | Out-Null
 
     $accountName = 'c2w' + [Guid]::NewGuid().ToString('N').Substring(0, 13)
@@ -120,7 +120,7 @@ try {
             @('uv', $uvPath, 'tools/uv.exe'),
             @('fastdb', $fastdbPath, ('artifacts/' + [IO.Path]::GetFileName($fastdbPath))),
             @('ctwo', $ctwoPath, ('artifacts/' + [IO.Path]::GetFileName($ctwoPath))),
-            @('cli', $cliPath, ('artifacts/' + [IO.Path]::GetFileName($cliPath))))) {
+            @('conduit', $conduitPath, ('artifacts/' + [IO.Path]::GetFileName($conduitPath))))) {
         $destination = Join-Path $workspace $entry[2]
         Copy-Item -LiteralPath $entry[1] -Destination $destination
         if ((Get-FileHash -LiteralPath $entry[1]).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) {
@@ -153,7 +153,7 @@ os.environ.clear()
 os.environ.update(environment)
 staged = config["staged"]
 sys.argv = [staged["helper"], "--fastdb-wheel", staged["fastdb"],
-            "--c-two-wheel", staged["ctwo"], "--c3", staged["cli"],
+            "--c-two-wheel", staged["ctwo"], "--c4", staged["conduit"],
             "--receipt", config["receipt"], "--require-standard-user"]
 if config.get("source_sha"):
     sys.argv.extend(["--source-sha", config["source_sha"]])

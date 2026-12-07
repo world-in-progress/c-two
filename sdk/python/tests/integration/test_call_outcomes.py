@@ -53,10 +53,10 @@ def runtimes(tmp_path):
         host.shutdown()
 
 
-def connect(runtimes, transport, start_c3_relay, tmp_path, resource):
+def connect(runtimes, transport, start_c4_relay, tmp_path, resource):
     host, caller = runtimes
     if transport == 'relay':
-        relay_url = start_c3_relay(ipc_root=tmp_path).url
+        relay_url = start_c4_relay(ipc_root=tmp_path).url
         host.set_relay_anchor(relay_url)
     host.register(Contract, resource, name='outcomes')
     if transport == 'local':
@@ -70,9 +70,9 @@ def connect(runtimes, transport, start_c3_relay, tmp_path, resource):
 
 
 @pytest.mark.parametrize('transport', ['local', 'ipc', 'relay'])
-def test_submit_recover_query_and_conflicts(runtimes, transport, start_c3_relay, tmp_path):
+def test_submit_recover_query_and_conflicts(runtimes, transport, start_c4_relay, tmp_path):
     resource = Resource()
-    with connect(runtimes, transport, start_c3_relay, tmp_path, resource) as proxy:
+    with connect(runtimes, transport, start_c4_relay, tmp_path, resource) as proxy:
         with cc.hold(cc.with_call_id(proxy.step, 'key'))(value=4, copies=2) as held:
             assert held.value == [4, 4]
             assert held.value is not resource.last_result
@@ -113,7 +113,7 @@ def test_submit_recover_query_and_conflicts(runtimes, transport, start_c3_relay,
 
 @pytest.mark.parametrize('transport', ['local', 'ipc', 'relay'])
 def test_query_while_business_slots_are_full(
-    runtimes, transport, start_c3_relay, tmp_path, monkeypatch,
+    runtimes, transport, start_c4_relay, tmp_path, monkeypatch,
 ):
     monkeypatch.setenv('C2_CALL_MAX_OUTSTANDING', '1')
     host, caller = runtimes
@@ -122,7 +122,7 @@ def test_query_while_business_slots_are_full(
         runtime.set_client(max_outstanding_calls=1)
     entered = Event()
     release = Event()
-    with connect(runtimes, transport, start_c3_relay, tmp_path, Resource(entered, release)) as proxy:
+    with connect(runtimes, transport, start_c4_relay, tmp_path, Resource(entered, release)) as proxy:
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(cc.with_call_id(proxy.step, 'busy'), 8)
             try:
@@ -140,10 +140,10 @@ def test_query_while_business_slots_are_full(
         assert cc.query_call(proxy, 'busy').status == 'succeeded'
 
 
-def test_keyed_deadline_retains_read_only_call_id(runtimes, start_c3_relay, tmp_path):
+def test_keyed_deadline_retains_read_only_call_id(runtimes, start_c4_relay, tmp_path):
     entered = Event()
     release = Event()
-    with connect(runtimes, 'local', start_c3_relay, tmp_path, Resource(entered, release)) as proxy:
+    with connect(runtimes, 'local', start_c4_relay, tmp_path, Resource(entered, release)) as proxy:
         with cc.with_call_options(proxy, timeout=1) as timed:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(cc.with_call_id(timed.step, 'uncertain'), 9)
@@ -162,9 +162,9 @@ def test_keyed_deadline_retains_read_only_call_id(runtimes, start_c3_relay, tmp_
         assert cc.recover_call(proxy.step, 'uncertain')() == [9]
 
 
-def test_native_owned_submit_and_recover(runtimes, start_c3_relay, tmp_path):
+def test_native_owned_submit_and_recover(runtimes, start_c4_relay, tmp_path):
     resource = Resource()
-    with connect(runtimes, 'ipc', start_c3_relay, tmp_path, resource) as proxy:
+    with connect(runtimes, 'ipc', start_c4_relay, tmp_path, resource) as proxy:
         client = proxy.client._client
         prepared = client.begin_call('step', call_id='owned')
         assert pickle.loads(prepared.call_owned(pickle.dumps((3, 2)))) == [3, 3]
@@ -178,12 +178,12 @@ def test_native_owned_submit_and_recover(runtimes, start_c3_relay, tmp_path):
     ('relay', 0, 'not_retained'),
 ])
 def test_result_retention_and_metadata_limits(
-    runtimes, start_c3_relay, tmp_path, transport, budget, reason,
+    runtimes, start_c4_relay, tmp_path, transport, budget, reason,
 ):
     host, _ = runtimes
     host.set_server(outcome_max_entries=2, outcome_max_retained_bytes=budget)
     resource = Resource()
-    with connect(runtimes, transport, start_c3_relay, tmp_path, resource) as proxy:
+    with connect(runtimes, transport, start_c4_relay, tmp_path, resource) as proxy:
         host.set_server(outcome_max_entries=2, outcome_max_retained_bytes=budget)
         for changes in ({'outcome_max_entries': 3}, {'outcome_max_retained_bytes': budget + 1}):
             with pytest.raises(CoreError) as frozen:

@@ -15,7 +15,7 @@ impl Drop for RelayProcess {
 #[test]
 fn relay_ephemeral_bind_reports_a_reachable_actual_address() {
     let root = tempfile::tempdir().unwrap();
-    let mut command = Command::new(assert_cmd::cargo::cargo_bin("c3"));
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin("c4"));
     for (key, _) in std::env::vars() {
         if key.starts_with("C2_") {
             command.env_remove(key);
@@ -26,7 +26,7 @@ fn relay_ephemeral_bind_reports_a_reachable_actual_address() {
         .args(["relay", "--bind", "127.0.0.1:0"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(std::fs::File::create(root.path().join("c3.stderr.log")).unwrap());
+        .stderr(std::fs::File::create(root.path().join("c4.stderr.log")).unwrap());
     #[cfg(unix)]
     command.arg("--ipc-root").arg(root.path());
     let mut relay = RelayProcess(command.spawn().unwrap());

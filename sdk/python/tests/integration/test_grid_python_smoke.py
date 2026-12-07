@@ -94,9 +94,9 @@ def test_grid_python_payloads_work_direct_ipc_with_bad_relay(monkeypatch):
         client.shutdown()
 
 
-def test_grid_python_payloads_work_explicit_http_relay(monkeypatch, start_c3_relay):
+def test_grid_python_payloads_work_explicit_http_relay(monkeypatch, start_c4_relay):
     GridPython, NestedGrid = _load_grid(monkeypatch)
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     cc.set_relay_anchor(relay.url)
     cc.register(
         GridPython,

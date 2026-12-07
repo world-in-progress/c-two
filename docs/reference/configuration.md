@@ -14,7 +14,7 @@ The capacity variables apply independently to each active role domain. `M` is th
 | --- | --- | --- |
 | `C2_ENV_FILE` | Current directory's `.env` | Process environment or Rust `ConfigSources` |
 | `C2_RELAY_ANCHOR_ADDRESS` | Unset, direct IPC | `cc.set_relay_anchor(address)` / `Runtime.set_relay_anchor` (`None` clears the code override; blank strings raise `ValueError`), Rust `RuntimeOptions` / `HostOptions` |
-| `C2_IPC_ROOT` | Unix `/tmp/c2-v3-<uidhex>` | `cc.endpoint.set_local_endpoint(root=...)`, Rust `LocalEndpointOptions`, c3 `--ipc-root`. Windows uses named pipes. |
+| `C2_IPC_ROOT` | Unix `/tmp/c2-v3-<uidhex>` | `cc.endpoint.set_local_endpoint(root=...)`, Rust `LocalEndpointOptions`, c4 relay `--ipc-root`. Windows uses named pipes. |
 | `C2_MEMORY_BUDGET_BYTES` | 16 GiB per active domain | `memory_budget_bytes`, `--memory-budget-bytes` |
 | `C2_FILE_SPILL_BUDGET_BYTES` | 16 GiB per active domain | `file_spill_budget_bytes`, `--file-spill-budget-bytes`. Zero disables file spill; used by chunked unary reassembly and relay topic hubs (not client stream/topic receivers or Host topic history). |
 | `C2_CALL_MAX_OUTSTANDING` | 0 if `M == 0`, otherwise `max(64, floor(M / 65536))` | `max_outstanding_calls`, `--call-max-outstanding` |
@@ -22,28 +22,28 @@ The capacity variables apply independently to each active role domain. `M` is th
 | `C2_MAX_EXECUTION_WORKERS` | Host parallelism clamped to 4–64, with fallback parallelism 4 | Host's `max_execution_workers`. An explicit value must be at least 1 and may exceed 64. |
 | `C2_OUTCOME_MAX_ENTRIES` | 4096 | Host's `outcome_max_entries`, at least 1. Caps settled call outcomes across all registrations. |
 | `C2_OUTCOME_MAX_RETAINED_BYTES` | `min(64 MiB, server.M / 4)` | Host's `outcome_max_retained_bytes`, from 0 through `server.M`. Zero selects metadata-only retention. |
-| `C2_RELAY_BIND` | `127.0.0.1:8080` | `c3 relay --bind` / `-b` |
-| `C2_RELAY_EDGE_BIND` | Unset | `c3 relay --edge-bind` |
-| `C2_RELAY_EDGE_MAX_CONNECTIONS` | 512 | `c3 relay --edge-max-connections` |
-| `C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS` | 128 | `c3 relay --edge-max-concurrent-streams` |
-| `C2_RELAY_EDGE_IDLE_TIMEOUT_SECS` | 60 | `c3 relay --edge-idle-timeout-secs` |
-| `C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS` | 30 | `c3 relay --request-body-idle-timeout-secs` |
+| `C2_RELAY_BIND` | `127.0.0.1:8080` | `c4 relay --bind` / `-b` |
+| `C2_RELAY_EDGE_BIND` | Unset | `c4 relay --edge-bind` |
+| `C2_RELAY_EDGE_MAX_CONNECTIONS` | 512 | `c4 relay --edge-max-connections` |
+| `C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS` | 128 | `c4 relay --edge-max-concurrent-streams` |
+| `C2_RELAY_EDGE_IDLE_TIMEOUT_SECS` | 60 | `c4 relay --edge-idle-timeout-secs` |
+| `C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS` | 30 | `c4 relay --request-body-idle-timeout-secs` |
 | `C2_RELAY_TLS_CERT`, `C2_RELAY_TLS_KEY` | Unset | `--tls-cert`, `--tls-key` |
 | `C2_RELAY_TLS_AUTO` | `false` | `--tls-auto` |
 | `C2_RELAY_TLS_SAN` | Empty | `--tls-san` |
-| `C2_RELAY_STATE_DIR` | `~/.c3-relay` | `--state-dir` |
+| `C2_RELAY_STATE_DIR` | `~/.c4-relay` | `--state-dir` |
 | `C2_RELAY_INSECURE_PLAINTEXT` | `false` | `--insecure-plaintext` |
-| `C2_RELAY_ID` | Generated | `c3 relay --relay-id` |
-| `C2_RELAY_ADVERTISE_URL` | Derived from the active listener and transport | `c3 relay --advertise-url` |
-| `C2_RELAY_SEEDS` | Empty | `c3 relay --seeds` / `-s`, comma-separated loopback HTTP URLs or iroh seed addresses |
-| `C2_RELAY_BRIDGE` | Unset | `c3 relay --bridge`, private HTTPS bridge URL |
-| `C2_RELAY_BRIDGE_TOKEN` | Unset | `c3 relay --bridge-token`, required with a bridge |
-| `C2_RELAY_CLUSTER_SECRET` | Unset | `c3 relay --cluster-secret`, required with iroh |
-| `C2_BRIDGE_BIND` | `0.0.0.0:8443` | `c3 bridge --bind`, HTTPS listen address |
-| `C2_BRIDGE_QUIC_BIND` | `0.0.0.0:7842` | `c3 bridge --quic-bind`, set to `off` to disable QUIC address discovery |
-| `C2_BRIDGE_TLS_CERT`, `C2_BRIDGE_TLS_KEY` | Generated self-signed identity | `c3 bridge --tls-cert`, `--tls-key`. Supply both for an explicit certificate and key. |
-| `C2_BRIDGE_STATE_DIR` | `~/.c3-bridge` | `c3 bridge --state-dir` |
-| `C2_BRIDGE_TOKEN` | Generated and persisted | `c3 bridge --token`, printable ASCII without whitespace |
+| `C2_RELAY_ID` | Generated | `c4 relay --relay-id` |
+| `C2_RELAY_ADVERTISE_URL` | Derived from the active listener and transport | `c4 relay --advertise-url` |
+| `C2_RELAY_SEEDS` | Empty | `c4 relay --seeds` / `-s`, comma-separated loopback HTTP URLs or iroh seed addresses |
+| `C2_RELAY_BRIDGE` | Unset | `c4 relay --bridge`, private HTTPS bridge URL |
+| `C2_RELAY_BRIDGE_TOKEN` | Unset | `c4 relay --bridge-token`, required with a bridge |
+| `C2_RELAY_CLUSTER_SECRET` | Unset | `c4 relay --cluster-secret`, required with iroh |
+| `C2_BRIDGE_BIND` | `0.0.0.0:8443` | `c4 bridge --bind`, HTTPS listen address |
+| `C2_BRIDGE_QUIC_BIND` | `0.0.0.0:7842` | `c4 bridge --quic-bind`, set to `off` to disable QUIC address discovery |
+| `C2_BRIDGE_TLS_CERT`, `C2_BRIDGE_TLS_KEY` | Generated self-signed identity | `c4 bridge --tls-cert`, `--tls-key`. Supply both for an explicit certificate and key. |
+| `C2_BRIDGE_STATE_DIR` | `~/.c4-bridge` | `c4 bridge --state-dir` |
+| `C2_BRIDGE_TOKEN` | Generated and persisted | `c4 bridge --token`, printable ASCII without whitespace |
 | `C2_RELAY_USE_PROXY` | `false` | Opt in to process HTTP proxy settings for relay traffic. Rust `HostOptions::with_relay_use_proxy` can override it. |
 
 When `M == 0`, the role refuses positive memory reservations and all new business calls, including empty calls and streams. An explicit positive `N` with zero `M` is a configuration error. With positive `M`, an explicit `N`, including 0, takes precedence over the derived default. Refusals, releases and shutdown drain can still proceed with admission closed. [Memory policy](memory-policy.md)
@@ -66,19 +66,19 @@ An explicit `ipc://` address uses direct IPC independently of the relay anchor. 
 
 Set the native startup wait with `cc.set_server(startup_timeout=...)` in seconds or Rust `HostOptions::with_startup_timeout`. The default is five seconds. Use finite non-negative seconds in Python. Zero expires immediately. Readiness and its direct IPC ping share that budget. Configuration and contract validation precede the wait, and cleanup after expiry has its own shutdown budget. Startup expiry projects as `CoreError.lifecycle_kind == 'startup_timeout'` with `startup_stage` (`readiness` or `responsiveness`) and `timeout_seconds`. [Runtime lifecycle](runtime-lifecycle.md#startup-and-readiness)
 
-## Relay and c3
+## Relay and bridge
 
-A standalone relay resolves one `relay` domain at startup. Its memory, file spill and call slots cover business forwarding and its upstream IPC storage across physical connections and reconnects. `c3 relay --dry-run` validates and prints the effective `M`, `F`, `N` and request body idle timeout without listening. It also prints the edge limits when an edge is configured. `--upstream` (`-u`) accepts a route and its upstream identity on the CLI only. [c3 relay](../../cli/README.md#relay)
+A standalone relay resolves one `relay` domain at startup. Its memory, file spill and call slots cover business forwarding and its upstream IPC storage across physical connections and reconnects. `c4 relay --dry-run` validates and prints the effective `M`, `F`, `N` and request body idle timeout without listening. It also prints the edge limits when an edge is configured. `--upstream` (`-u`) accepts a route and its upstream identity on the CLI only. [c4 relay](../../conduit/README.md#relay)
 
 The control listener accepts loopback addresses only. The optional edge listener serves discovery and RPC. The edge defaults to persistent self-signed TLS on non-loopback addresses and plaintext on loopback. The explicit certificate and key must be supplied together. Explicit credentials, `--tls-auto` and `--insecure-plaintext` are mutually exclusive. The SAN setting applies to automatic TLS. The state directory holds the generated TLS identity and iroh endpoint key.
 
 The `--edge-bind` listener supports transport TLS, contract checks, capacity limits and flow control. It has no built-in caller authentication. For internet-facing deployments, use an authenticating reverse proxy, restrict direct access to the edge, and configure a Host `admission_hook` where needed. When the proxy passes trusted identity metadata to that hook in `x-c2-meta-*` headers, it must strip or overwrite any caller-supplied `x-c2-meta-*` headers first. The loopback control listener (`--bind`) trusts the whole local network namespace. On shared multi-user hosts, use an OS network namespace, container or dedicated host to isolate it. [ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)
 
-`c3 bridge` provides rendezvous and encrypted packet forwarding over HTTPS, with QUIC address discovery on UDP port 7842 by default. It stores its generated certificate `bridge-cert.pem`, key `bridge-key.pem` and `bridge-token` in a private state directory. Startup prints the bridge URL, certificate fingerprint and the private `bridge-token` path, or reports that it is using a configured token. Dry-run reports whether credentials were configured and creates no files or sockets. [c3 bridge](../../cli/README.md#bridge)
+`c4 bridge` provides rendezvous and encrypted packet forwarding over HTTPS, with QUIC address discovery on UDP port 7842 by default. It stores its generated certificate `bridge-cert.pem`, key `bridge-key.pem` and `bridge-token` in a private state directory. Startup prints the bridge URL, certificate fingerprint and the private `bridge-token` path, or reports that it is using a configured token. Dry-run reports whether credentials were configured and creates no files or sockets. [c4 bridge](../../conduit/README.md#bridge)
 
 `bridge_token` is a private bridge admission credential. To rotate it, stop the bridge and remove the generated token file, or update the explicit token setting. Restart the bridge, then update and restart the relays that use it. `cluster_secret` stays on the relays for mutual authentication. Generate it with a cryptographic random generator using at least 32 printable ASCII characters without whitespace, distinct from the bridge token. To evict a compromised relay, rotate `cluster_secret` and restart participating relays with the new secret, excluding the compromised node. `force-leave` clears unreachable membership and disconnects the peer. Possession of the current secret still allows rejoining.
 
-A bridge URL looks like `https://host:8443?pin=<64-lower-hex>&quic=off`. Pin generated certificates by their SHA-256 leaf DER fingerprint. Omitting the pin uses WebPKI trust. Omitting `quic` selects 7842. Set another port or `off` as needed. A bridge, cluster secret or `iroh://` seed enables iroh. A seed without a bridge needs an `@<ip:port>` hint. The relay stores `mesh-key.ed25519` under `~/.c3-relay` or the configured state directory and derives an ID from the endpoint key unless a relay ID was explicitly configured. iroh control and data requests use independent QUIC connections. The relay enables HTTPS reachability probes and disables the plaintext HTTP captive portal check. Relays use Mesh 11 to join and exchange routes over iroh across machines. Use the printed `iroh://<endpoint-id>` seed with the same bridge, or `iroh://<endpoint-id>@<ip:port>` with a reachable address for direct dialing. HTTP seeds serve loopback meshes. Configure SDKs with an HTTP(S) relay anchor. When discovery returns `proxy_via_anchor: true`, SDKs retain that URL and its TLS trust while the anchor forwards to the route owner. [ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)
+A bridge URL looks like `https://host:8443?pin=<64-lower-hex>&quic=off`. Pin generated certificates by their SHA-256 leaf DER fingerprint. Omitting the pin uses WebPKI trust. Omitting `quic` selects 7842. Set another port or `off` as needed. A bridge, cluster secret or `iroh://` seed enables iroh. A seed without a bridge needs an `@<ip:port>` hint. The relay stores `mesh-key.ed25519` under `~/.c4-relay` or the configured state directory and derives an ID from the endpoint key unless a relay ID was explicitly configured. iroh control and data requests use independent QUIC connections. The relay enables HTTPS reachability probes and disables the plaintext HTTP captive portal check. Relays use Mesh 11 to join and exchange routes over iroh across machines. Use the printed `iroh://<endpoint-id>` seed with the same bridge, or `iroh://<endpoint-id>@<ip:port>` with a reachable address for direct dialing. HTTP seeds serve loopback meshes. Configure SDKs with an HTTP(S) relay anchor. When discovery returns `proxy_via_anchor: true`, SDKs retain that URL and its TLS trust while the anchor forwards to the route owner. [ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)
 
 Iroh mesh data uses bounded zstd streams when the role memory budget has room for codec workspaces; no separate compression setting is needed. Unary bodies below 4 KiB use identity coding. Local client and loopback mesh traffic remains uncompressed. [Contracts and routing](contracts-and-routing.md#registration-mesh-resolution-and-peer-state)
 
@@ -113,7 +113,7 @@ Let `P` be host parallelism (fallback 4), `W` the configured `max_execution_work
 
 | Platform | Endpoint | Location configuration |
 | --- | --- | --- |
-| Unix | UDS in the final owner-controlled directory | `cc.endpoint.set_local_endpoint(root=...)`, `C2_IPC_ROOT`, c3 `--ipc-root`; default `/tmp/c2-v3-<uidhex>` |
+| Unix | UDS in the final owner-controlled directory | `cc.endpoint.set_local_endpoint(root=...)`, `C2_IPC_ROOT`, c4 relay `--ipc-root`; default `/tmp/c2-v3-<uidhex>` |
 | Windows | Named Pipe scoped to the current TokenUser SID | Automatic; Unix root overrides are rejected |
 
 On Unix, the socket is `<root>/<32-character id>`. Applications provision custom directories. Mode `0755` is accepted when the current user owns the directory and has read, write and traversal access, with no group or other write permission. C-Two creates its default directory with mode `0700` and sets and verifies each socket as `0600` before listening. Spaces and Unicode are preserved. Bind, connect and liveness probes address the short name through an open directory descriptor, so filesystem directory-opening limits govern the configured path. C-Two manages its endpoint, lease and coordinator files, preserves unrelated files and directories, and does not change existing permissions or recursively create parents.

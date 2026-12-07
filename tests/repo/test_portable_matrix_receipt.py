@@ -84,7 +84,7 @@ def _valid_receipt() -> dict[str, Any]:
                     "client_sha256": _digest("d"),
                     "host_sha256": _digest("e"),
                 },
-                "c3_sha256": None if transport == "direct" else _digest("f"),
+                "c4_sha256": None if transport == "direct" else _digest("f"),
                 "path_counters": {
                     "requests": 1,
                     "responses": 1,
@@ -93,7 +93,7 @@ def _valid_receipt() -> dict[str, Any]:
             }
         )
     return {
-        "schema": "c-two.portable-matrix-receipt.v3",
+        "schema": "c-two.portable-matrix-receipt.v4",
         "evidence_stage": "development",
         "rows": rows,
     }
@@ -112,7 +112,7 @@ def test_dimensions_and_exact_order_are_frozen() -> None:
 
 def test_valid_receipt_round_trips_as_canonical_json(tmp_path: Path) -> None:
     receipt = _valid_receipt()
-    destination = tmp_path / "portable-matrix-receipt.v3.json"
+    destination = tmp_path / "portable-matrix-receipt.v4.json"
 
     write_receipt(destination, receipt, expected_stage="development")
     first = destination.read_bytes()
@@ -126,12 +126,12 @@ def test_valid_receipt_round_trips_as_canonical_json(tmp_path: Path) -> None:
     ) == receipt
 
 
-@pytest.mark.parametrize("old_version", ("v1", "v2"))
+@pytest.mark.parametrize("old_version", ("v1", "v2", "v3"))
 def test_old_schema_is_rejected(old_version: str) -> None:
     receipt = _valid_receipt()
     receipt["schema"] = f"c-two.portable-matrix-receipt.{old_version}"
 
-    with pytest.raises(ReceiptValidationError, match=r"\$\.schema.*v3"):
+    with pytest.raises(ReceiptValidationError, match=r"\$\.schema.*v4"):
         validate_receipt(receipt, expected_stage="development")
 
 
@@ -266,8 +266,8 @@ def test_absolute_paths_are_rejected() -> None:
 def test_duplicate_json_keys_are_rejected(tmp_path: Path) -> None:
     destination = tmp_path / "duplicate.json"
     destination.write_text(
-        '{"schema":"c-two.portable-matrix-receipt.v3",'
-        '"schema":"c-two.portable-matrix-receipt.v3",'
+        '{"schema":"c-two.portable-matrix-receipt.v4",'
+        '"schema":"c-two.portable-matrix-receipt.v4",'
         '"evidence_stage":"development","rows":[]}',
         encoding="utf-8",
     )
@@ -306,7 +306,7 @@ def test_release_reference_must_match_descriptor_digest() -> None:
 
 def test_direct_rows_reject_relay_hash_and_wrong_observed_path() -> None:
     receipt = _valid_receipt()
-    receipt["rows"][0]["c3_sha256"] = _digest("f")
+    receipt["rows"][0]["c4_sha256"] = _digest("f")
 
     with pytest.raises(ReceiptValidationError, match="direct row"):
         validate_receipt(receipt, expected_stage="development")

@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow, bail};
 use c2_config::{
     ConfigResolver, ConfigSources, EnvCatalog, LocalEndpointContext, LocalEndpointOptions,
 };
-use c2_core::{
+use c2_local::{
     ENDPOINT_CREDENTIAL_MAX_BYTES, EndpointCredential, EndpointInspection, EndpointReapResult,
     EndpointSweep, EndpointUnverifiedReason, LocalEndpoint, SweepBatch, SweepBudget,
     inspect_endpoint, reap_endpoint,

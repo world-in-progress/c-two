@@ -1,4 +1,5 @@
 use crate::bridge::BridgeConfig;
+use crate::relay::types::{MeshPeerAddress, peer_address_from_iroh};
 use axum::{
     Extension, Router,
     body::{Body, Bytes},
@@ -669,7 +670,7 @@ async fn compressed_iroh_responses_reject_length_bombs_and_truncated_frames() {
         DomainBudget::from_limits(&cfg.domain_limits),
         c2_config::IDLE_CONNECTION_TIMEOUT,
     ));
-    let address = PeerAddress::iroh(target.relay_hint(), None);
+    let address = peer_address_from_iroh(target.relay_hint(), None);
     let route = RouteEntry {
         name: "grid".into(),
         relay_id: "origin".into(),
@@ -1103,7 +1104,7 @@ async fn peer_leave_and_force_leave_revoke_mesh_grants_and_close_connections() {
             relay_id,
             PeerMessage::RelayJoin {
                 relay_id: relay_id.into(),
-                address: PeerAddress::iroh(address, None),
+                address: peer_address_from_iroh(address, None),
             },
         )
     };
@@ -1239,7 +1240,7 @@ async fn detached_join_is_refused_and_delayed_close_preserves_a_fresh_join() {
         relay_id,
         PeerMessage::RelayJoin {
             relay_id: relay_id.into(),
-            address: PeerAddress::iroh(peer.relay_hint(), None),
+            address: peer_address_from_iroh(peer.relay_hint(), None),
         },
     );
 
@@ -1545,7 +1546,7 @@ async fn surface_c_isolated_and_refusals_finish_before_stopping_upload() {
         PeerMessage::RouteAnnounce {
             name: "peer-grid".into(),
             relay_id: sender.into(),
-            address: PeerAddress::iroh(a.relay_hint(), None),
+            address: peer_address_from_iroh(a.relay_hint(), None),
             crm_ns: "test.echo".into(),
             crm_name: "Echo".into(),
             crm_ver: "0.1.0".into(),
@@ -1586,7 +1587,7 @@ async fn surface_c_isolated_and_refusals_finish_before_stopping_upload() {
             sender,
             PeerMessage::RelayJoin {
                 relay_id: label.into(),
-                address: PeerAddress::iroh(advertised, None),
+                address: peer_address_from_iroh(advertised, None),
             },
         );
         let (status, body) = mesh_peer_request(source, &addr, "/_peer/join", &message).await;
@@ -1768,7 +1769,7 @@ async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_pe
         "relay-peer",
         PeerMessage::RelayJoin {
             relay_id: "relay-peer".into(),
-            address: PeerAddress::iroh(peer_addr.clone(), None),
+            address: peer_address_from_iroh(peer_addr.clone(), None),
         },
     );
     assert_eq!(

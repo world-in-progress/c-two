@@ -107,6 +107,14 @@ jobs:
             2>&1 | tee artifacts/local-endpoint-validation/core-workspace-tests.log
           exit "${PIPESTATUS[0]}"
 
+      - name: Test and build the standalone Conduit (c4)
+        working-directory: c-two
+        run: |
+          set -euxo pipefail
+          cargo test --locked --manifest-path conduit/Cargo.toml \
+            2>&1 | tee artifacts/local-endpoint-validation/conduit-tests.log
+          cargo build --locked --manifest-path conduit/Cargo.toml --bin c4
+
       - name: Test the Rust SDK with all features
         working-directory: c-two
         run: |
@@ -397,11 +405,12 @@ jobs:
           # Keep setup-node's Node 22 as the application runtime; only the
           # compiler paths cross the step boundary. The runner also probes
           # `cargo`, `node`, and `npm` on PATH and refuses to start without
-          # them, so the c3 build output directory is exposed as well.
+          # them, so the c3 and c4 build output directories are exposed as well.
           {
             echo "$GITHUB_WORKSPACE/emsdk"
             echo "$GITHUB_WORKSPACE/emsdk/upstream/emscripten"
             echo "$GITHUB_WORKSPACE/c-two/cli/target/debug"
+            echo "$GITHUB_WORKSPACE/c-two/conduit/target/debug"
           } >> "$GITHUB_PATH"
           emcc --version
           npm --version
@@ -420,6 +429,8 @@ jobs:
           uv python install 3.10
           uv sync --locked
           cargo build --locked --manifest-path cli/Cargo.toml
+          cargo build --locked --manifest-path conduit/Cargo.toml
+          python tools/dev/build_route_scope_attestor.py
           # The extension and every test dependency live in the uv venv this
           # step just built. Resolve it once, after the sync, as the absolute
           # interpreter path the runner hands to its own child processes.
@@ -441,6 +452,7 @@ jobs:
           uv run --no-sync python tools/dev/test_python.py \
             --python "$(cat .runner-python)" \
             --c3 cli/target/debug/c3 \
+            --c4 conduit/target/debug/c4 \
             --workers 2 \
             --stage-timeout 2400 \
             --output artifacts/local-endpoint-validation/python-suite \

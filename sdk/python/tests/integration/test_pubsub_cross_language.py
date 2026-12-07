@@ -7,7 +7,7 @@ Python, and the generated code drives the real cross-process paths:
 
 - Rust host -> Python subscribers over direct IPC 17 (natural ``@cc.topic``
   members with ``cc.hold``, plus the generated ``ContractClient`` subscribe
-  methods) and through one real ``c3 relay`` with single-upstream fan-out.
+  methods) and through one real ``c4 relay`` with single-upstream fan-out.
 - Python host -> Rust client over direct IPC 17, including the topic-only
   contract with no unary method.
 """
@@ -591,36 +591,36 @@ class TestRustHostDirectIpc:
 
 
 # ------------------------------------------------------------------
-# Direction 1: Rust host -> two Python subscribers through one c3 relay
+# Direction 1: Rust host -> two Python subscribers through one c4 relay
 # ------------------------------------------------------------------
 
 
-def _select_c3_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Let the shared relay fixture see a c3 that is only on PATH."""
-    if os.environ.get("CTWO_TEST_C3_BIN"):
+def _select_c4_binary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the shared relay fixture see a c4 that is only on PATH."""
+    if os.environ.get("CTWO_TEST_C4_BIN"):
         return
-    found = shutil.which("c3")
+    found = shutil.which("c4")
     if found:
-        monkeypatch.setenv("CTWO_TEST_C3_BIN", found)
+        monkeypatch.setenv("CTWO_TEST_C4_BIN", found)
 
 
 class TestRustHostRelay:
 
-    def test_two_python_subscribers_share_one_upstream_through_c3_relay(
+    def test_two_python_subscribers_share_one_upstream_through_c4_relay(
         self,
         pubsub_harness: PubsubHarness,
-        start_c3_relay: Any,
+        start_c4_relay: Any,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
     ) -> None:
-        _select_c3_binary(monkeypatch)
+        _select_c4_binary(monkeypatch)
         monkeypatch.delenv("C2_RELAY_ANCHOR_ADDRESS", raising=False)
         if os.name != "nt":
             # One private endpoint root shared by the relay and the Rust host.
             ipc_root = tmp_path / "ipc-root"
             ipc_root.mkdir(mode=0o700)
             monkeypatch.setenv("C2_IPC_ROOT", str(ipc_root))
-        relay = start_c3_relay()
+        relay = start_c4_relay()
 
         route = _unique("pubsub-xlang-relay")
         address = f"ipc://pubsub_xlang_relay_{os.getpid()}_{uuid.uuid4().hex[:8]}"

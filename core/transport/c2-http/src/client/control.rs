@@ -3,7 +3,8 @@ use std::time::Duration;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
-use super::http_client::{HttpError, runtime};
+use super::http_client::runtime;
+use crate::HttpError;
 use c2_config::{
     ConfigResolver, ConfigSources, EnvCatalog, LocalEndpointContext, ResolvedRelayClientConfig,
 };

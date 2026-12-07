@@ -67,7 +67,7 @@ pub fn run(args: BridgeArgs) -> Result<()> {
         if let Some(dir) = &config.state_dir {
             println!("state_dir={}", dir.display());
         } else {
-            println!("state_dir=~/.c3-bridge");
+            println!("state_dir=~/.c4-bridge");
         }
         println!(
             "token={}",

@@ -154,7 +154,7 @@ pub(super) async fn handle_peer_join(
     let PeerMessage::RelayJoin { relay_id, address } = envelope.message else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if !valid_peer_relay_id(&relay_id) || !address.is_valid() {
+    if !valid_peer_relay_id(&relay_id) || !valid_mesh_peer_address(&address) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     if relay_id != envelope.sender_relay_id

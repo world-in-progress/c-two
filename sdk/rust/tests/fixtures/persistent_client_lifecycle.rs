@@ -226,25 +226,25 @@ enum FixtureRelay {
 }
 
 impl FixtureRelay {
-    fn c3(root: &Path, seeds: &[String]) -> (Self, String) {
+    fn c4(root: &Path, seeds: &[String]) -> (Self, String) {
         use std::process::{Command, Stdio};
         let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let target = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| repository.join("core/target"));
-        let binary = std::env::var_os("CTWO_TEST_C3_BIN")
+            .unwrap_or_else(|| repository.join("conduit/target"));
+        let binary = std::env::var_os("CTWO_TEST_C4_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 target
                     .join("debug")
-                    .join(if cfg!(windows) { "c3.exe" } else { "c3" })
+                    .join(if cfg!(windows) { "c4.exe" } else { "c4" })
             });
         assert!(
             binary.is_file(),
-            "build c3 first or set CTWO_TEST_C3_BIN: {}",
+            "build c4 first or set CTWO_TEST_C4_BIN: {}",
             binary.display()
         );
-        let stdout_path = root.join(format!("{}.stdout.log", unique("c3")));
+        let stdout_path = root.join(format!("{}.stdout.log", unique("c4")));
         let mut command = Command::new(binary);
         command.args(["relay", "--bind", "127.0.0.1:0"]);
         if !seeds.is_empty() {
@@ -258,7 +258,7 @@ impl FixtureRelay {
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&stdout_path).unwrap())
             .stderr(
-                std::fs::File::create(root.join(format!("{}.stderr.log", unique("c3")))).unwrap(),
+                std::fs::File::create(root.join(format!("{}.stderr.log", unique("c4")))).unwrap(),
             )
             .spawn()
             .unwrap();
@@ -270,7 +270,7 @@ impl FixtureRelay {
             };
             assert!(
                 child.try_wait().unwrap().is_none(),
-                "c3 exited; inspect {}",
+                "c4 exited; inspect {}",
                 root.display()
             );
             let stdout = std::fs::read_to_string(&stdout_path).unwrap();
@@ -301,7 +301,7 @@ impl FixtureRelay {
             }
             assert!(
                 Instant::now() < deadline,
-                "c3 readiness: {}",
+                "c4 readiness: {}",
                 root.display()
             );
             // Each readiness probe opens a new loopback TCP connection; pause
@@ -380,11 +380,11 @@ impl Fixture {
         Self::new_inner(PathKind::Http, Some(timeout), false)
     }
 
-    pub fn with_c3() -> Self {
+    pub fn with_c4() -> Self {
         Self::new_inner(PathKind::Http, None, true)
     }
 
-    pub fn with_c3_path(path: PathKind) -> Self {
+    pub fn with_c4_path(path: PathKind) -> Self {
         assert_ne!(path, PathKind::Direct);
         Self::new_inner(path, None, true)
     }
@@ -396,7 +396,7 @@ impl Fixture {
         fixture
     }
 
-    fn new_inner(path: PathKind, relay_idle: Option<Duration>, c3: bool) -> Self {
+    fn new_inner(path: PathKind, relay_idle: Option<Duration>, c4: bool) -> Self {
         #[cfg(unix)]
         let root = Path::new("/tmp").join(unique("c2-persist"));
         #[cfg(windows)]
@@ -415,8 +415,8 @@ impl Fixture {
         let context = LocalEndpointContext::with_unix_root(&root).unwrap();
         #[cfg(windows)]
         let context = LocalEndpointContext::default_for_platform().unwrap();
-        let (relay, relay_url) = if c3 {
-            let (relay, url) = FixtureRelay::c3(&root, &[]);
+        let (relay, relay_url) = if c4 {
+            let (relay, url) = FixtureRelay::c4(&root, &[]);
             (Some(relay), Some(url))
         } else if path != PathKind::Direct {
             let config = RelayConfig {
@@ -590,10 +590,10 @@ impl Fixture {
         self.server.relay_anchor_address_override()
     }
 
-    pub fn add_c3_peer(&mut self) -> String {
+    pub fn add_c4_peer(&mut self) -> String {
         assert!(self.secondary_relay.is_none());
-        let anchor = self.relay_url().expect("primary c3 relay");
-        let (relay, url) = FixtureRelay::c3(&self.root, &[anchor]);
+        let anchor = self.relay_url().expect("primary c4 relay");
+        let (relay, url) = FixtureRelay::c4(&self.root, &[anchor]);
         self.secondary_relay = Some(relay);
         url
     }

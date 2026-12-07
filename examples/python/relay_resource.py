@@ -1,6 +1,6 @@
 """Relay-backed Grid resource process.
 
-Run after starting ``c3 relay``:
+Run after starting ``c4 relay``:
     uv run python examples/python/relay_resource.py --relay-url http://127.0.0.1:8300
 """
 from __future__ import annotations

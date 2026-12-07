@@ -24,7 +24,7 @@ def test_windows_architecture_checks_actual_pe_bytes(tmp_path, platform, machine
     header[60:64] = (64).to_bytes(4, "little")
     header[64:68] = b"PE\0\0"
     header[68:70] = machine.to_bytes(2, "little")
-    cli = tmp_path / "c3.exe"
+    cli = tmp_path / "c4.exe"
     cli.write_bytes(header)
     package = tmp_path / "misleading_name.whl"
     with zipfile.ZipFile(package, "w") as archive:
@@ -210,7 +210,7 @@ def test_standard_user_driver_forwards_source_identity(tmp_path):
     helper = tmp_path / "helper.py"
     receipt = tmp_path / "receipt.json"
     helper.write_text("import json, os, pathlib, sys\nassert 'PYTHONUTF8' not in os.environ\npathlib.Path(sys.argv[sys.argv.index('--receipt')+1]).write_text(json.dumps(sys.argv))\n")
-    config = {"workspace": str(tmp_path), "staged": {"helper": str(helper), "fastdb": "fastdb.whl", "ctwo": "ctwo.whl", "cli": "c3-platform.exe"},
+    config = {"workspace": str(tmp_path), "staged": {"helper": str(helper), "fastdb": "fastdb.whl", "ctwo": "ctwo.whl", "conduit": "c4-platform.exe"},
               "receipt": str(receipt), "source_sha": "a" * 40}
     config_path = tmp_path / "inputs.json"
     config_path.write_text(json.dumps(config))
@@ -220,7 +220,7 @@ def test_standard_user_driver_forwards_source_identity(tmp_path):
     subprocess.run([sys.executable, "-I", str(driver), str(config_path)], check=True, env=environment)
     args = json.loads(receipt.read_text())
     assert args[args.index("--source-sha") + 1] == "a" * 40
-    assert args[args.index("--c3") + 1] == "c3-platform.exe"
+    assert args[args.index("--c4") + 1] == "c4-platform.exe"
 
 
 @pytest.mark.parametrize("status,expected", [("passed", 0), ("failed", 1)])

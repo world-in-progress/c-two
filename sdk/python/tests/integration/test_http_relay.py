@@ -1,6 +1,6 @@
 """Integration tests for the HTTP relay chain.
 
-Tests the full pipeline: Core route-bound client -> standalone c3 relay
+Tests the full pipeline: Core route-bound client -> standalone c4 relay
 -> Core host -> Python CRM.
 
 Also tests ``cc.connect(address='http://...')`` end-to-end through the native
@@ -89,8 +89,8 @@ def _clean_registry():
 
 
 @pytest.fixture
-def relay_stack(start_c3_relay):
-    """Start Server + standalone c3 relay and return (relay_url, ipc_address).
+def relay_stack(start_c4_relay):
+    """Start Server + standalone c4 relay and return (relay_url, ipc_address).
 
     Registers a Hello CRM as 'hello' and a Counter CRM as 'counter'. The relay
     starts empty; upstreams are added through the HTTP control plane.
@@ -102,7 +102,7 @@ def relay_stack(start_c3_relay):
     server_id = cc.endpoint.server_id()
     server_instance_id = _server_instance_id_for(_get_default_runtime(), ipc_addr)
 
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     relay_url = relay.url
 
     with httpx.Client(
@@ -287,8 +287,8 @@ class TestCcConnectHttp:
         finally:
             cc.close(crm)
 
-    def test_relay_call_rejects_invalid_expected_crm_header(self, start_c3_relay):
-        relay = start_c3_relay()
+    def test_relay_call_rejects_invalid_expected_crm_header(self, start_c4_relay):
+        relay = start_c4_relay()
         with httpx.Client(trust_env=False, timeout=5.0) as http:
             resp = http.post(
                 f"{relay.url}/_c2/calls/call",
@@ -316,7 +316,7 @@ class TestCcConnectHttp:
         with pytest.raises(Exception, match='closed'):
             native_client.call('greeting', b'')
 
-    def test_connect_http_with_slash_in_name(self, start_c3_relay):
+    def test_connect_http_with_slash_in_name(self, start_c4_relay):
         """CRM names containing '/' (toodle-style resource paths) work over HTTP relay.
 
         Regression: axum's single-segment ``Path<String>`` extractor would
@@ -333,7 +333,7 @@ class TestCcConnectHttp:
             route_name=slashed_name,
         )
 
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
         with httpx.Client(
             trust_env=False, timeout=5.0,
@@ -358,9 +358,9 @@ class TestCcConnectHttp:
         finally:
             cc.close(crm)
 
-    def test_no_address_connect_uses_env_relay_projection(self, start_c3_relay, monkeypatch):
+    def test_no_address_connect_uses_env_relay_projection(self, start_c4_relay, monkeypatch):
         name = 'runtime/session/env-relay-connect'
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
         registrar = Runtime()
         resolver = Runtime()
@@ -379,9 +379,9 @@ class TestCcConnectHttp:
             resolver.shutdown()
             registrar.shutdown()
 
-    def test_no_address_connect_uses_runtime_session_relay_projection(self, start_c3_relay):
+    def test_no_address_connect_uses_runtime_session_relay_projection(self, start_c4_relay):
         name = 'runtime/session/relay-connect'
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
         registrar = Runtime()
         resolver = Runtime()
@@ -401,9 +401,9 @@ class TestCcConnectHttp:
             resolver.shutdown()
             registrar.shutdown()
 
-    def test_name_only_connect_uses_verified_ipc_for_local_anchor(self, start_c3_relay):
+    def test_name_only_connect_uses_verified_ipc_for_local_anchor(self, start_c4_relay):
         name = 'identity/verified/local-ipc'
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
         registrar = Runtime()
         resolver = Runtime()
@@ -423,9 +423,9 @@ class TestCcConnectHttp:
             resolver.shutdown()
             registrar.shutdown()
 
-    def test_relay_local_ipc_contract_mismatch_does_not_fallback_to_http(self, start_c3_relay):
+    def test_relay_local_ipc_contract_mismatch_does_not_fallback_to_http(self, start_c4_relay):
         name = 'identity/local-ipc-contract-mismatch'
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
         registrar = Runtime()
         resolver = Runtime()
@@ -467,8 +467,8 @@ class TestCcConnectHttp:
             resolver.shutdown()
             registrar.shutdown()
 
-    def test_no_address_relay_connect_maps_missing_route_to_resource_not_found(self, start_c3_relay):
-        relay = start_c3_relay()
+    def test_no_address_relay_connect_maps_missing_route_to_resource_not_found(self, start_c4_relay):
+        relay = start_c4_relay()
         registry = Runtime()
         try:
             registry.set_relay_anchor(relay.url)
@@ -477,7 +477,7 @@ class TestCcConnectHttp:
         finally:
             registry.shutdown()
 
-    def test_relay_traffic_bypasses_system_proxy(self, monkeypatch, start_c3_relay):
+    def test_relay_traffic_bypasses_system_proxy(self, monkeypatch, start_c4_relay):
         """All relay HTTP traffic must ignore HTTP_PROXY by default.
 
         Regression: when a user sets HTTP_PROXY/HTTPS_PROXY (e.g. a corporate
@@ -497,7 +497,7 @@ class TestCcConnectHttp:
             monkeypatch.delenv(var, raising=False)
 
         name = 'proxy/bypass/test'
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
         registrar = Runtime()
         resolver = Runtime()
@@ -526,20 +526,20 @@ class TestCcConnectHttp:
 class TestRelayControlPlane:
     """Test the relay control-plane endpoints (/_register, /_unregister, /_routes)."""
 
-    def test_native_control_client_does_not_expose_name_only_resolve(self, start_c3_relay):
+    def test_native_control_client_does_not_expose_name_only_resolve(self, start_c4_relay):
         from c_two import _native
 
-        start_c3_relay()
+        start_c4_relay()
         assert not hasattr(_native, 'RustRelayControlClient')
 
-    def test_register_via_http_control(self, start_c3_relay):
+    def test_register_via_http_control(self, start_c4_relay):
         """POST /_register adds an upstream and allows calls."""
         cc.register(Hello, HelloImpl(), name='hello')
         ipc_addr = cc.server_address()
         server_id = cc.endpoint.server_id()
         server_instance_id = _server_instance_id_for(_get_default_runtime(), ipc_addr)
 
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
 
         with httpx.Client(
@@ -579,14 +579,14 @@ class TestRelayControlPlane:
         finally:
             cc.close(crm)
 
-    def test_register_duplicate_upsert(self, start_c3_relay):
+    def test_register_duplicate_upsert(self, start_c4_relay):
         """POST /_register with same name upserts (returns 201)."""
         cc.register(Hello, HelloImpl(), name='hello')
         ipc_addr = cc.server_address()
         server_id = cc.endpoint.server_id()
         server_instance_id = _server_instance_id_for(_get_default_runtime(), ipc_addr)
 
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
 
         with httpx.Client(
@@ -618,14 +618,14 @@ class TestRelayControlPlane:
             )
             assert resp.status_code == 200
 
-    def test_unregister_removes_route(self, start_c3_relay, route_scope_attestor_binary):
+    def test_unregister_removes_route(self, start_c4_relay, route_scope_attestor_binary):
         """POST /_unregister removes the route; calls return 404."""
         cc.register(Hello, HelloImpl(), name='hello')
         ipc_addr = cc.server_address()
         server_id = cc.endpoint.server_id()
         server_instance_id = _server_instance_id_for(_get_default_runtime(), ipc_addr)
 
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
 
         with httpx.Client(
@@ -684,9 +684,9 @@ class TestRelayControlPlane:
             assert resp.status_code == 404
             assert resp.json()['code'] == 701
 
-    def test_unregister_missing_404(self, start_c3_relay):
+    def test_unregister_missing_404(self, start_c4_relay):
         """POST /_unregister for unknown name returns 404."""
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
 
         with httpx.Client(trust_env=False, timeout=5.0) as http:
@@ -700,7 +700,7 @@ class TestRelayControlPlane:
             )
             assert resp.status_code == 404
 
-    def test_health_shows_registered_routes(self, start_c3_relay):
+    def test_health_shows_registered_routes(self, start_c4_relay):
         """GET /health lists all registered route names."""
         cc.register(Hello, HelloImpl(), name='hello')
         cc.register(Counter, CounterImpl(), name='counter')
@@ -708,7 +708,7 @@ class TestRelayControlPlane:
         server_id = cc.endpoint.server_id()
         server_instance_id = _server_instance_id_for(_get_default_runtime(), ipc_addr)
 
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
 
         with httpx.Client(
@@ -733,9 +733,9 @@ class TestRelayControlPlane:
             assert health['status'] == 'ok'
             assert set(health['routes']) == {'hello', 'counter'}
 
-    def test_call_unknown_route_404(self, start_c3_relay):
+    def test_call_unknown_route_404(self, start_c4_relay):
         """The call endpoint returns canonical 701 for an unregistered route."""
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         relay_url = relay.url
 
         with httpx.Client(trust_env=False, timeout=5.0) as http:

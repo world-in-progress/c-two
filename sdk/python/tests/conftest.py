@@ -146,27 +146,31 @@ def free_tcp_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def c3_binary() -> Path:
-    selected = os.environ.get('CTWO_TEST_C3_BIN')
+def _tool_binary(name: str, crate: str) -> Path:
+    selected = os.environ.get(f'CTWO_TEST_{name.upper()}_BIN')
     if selected:
         candidate = Path(selected)
         if not candidate.is_file():
-            raise AssertionError(f'选定预建c3不存在：{candidate}')
+            raise AssertionError(f'预建 {name} 不存在：{candidate}')
         return candidate
-    root = repo_root()
-    name = 'c3.exe' if os.name == 'nt' else 'c3'
-    target = root / os.environ.get('CARGO_TARGET_DIR', 'cli/target')
-    candidates = [
-        target / 'debug' / name,
-        target / 'release' / name,
-    ]
-    for candidate in candidates:
-        if candidate.exists():
+    executable = f'{name}.exe' if os.name == 'nt' else name
+    target = repo_root() / os.environ.get('CARGO_TARGET_DIR', f'{crate}/target')
+    for profile in ('debug', 'release'):
+        candidate = target / profile / executable
+        if candidate.is_file():
             return candidate
     pytest.skip(
-        'c3 binary is required for relay tests. '
-        'Run `python tools/dev/c3_tool.py --build --link` from the repository root.'
+        f'{name} binary is required. '
+        f'Run `python tools/dev/{name}_tool.py --build` from the repository root.'
     )
+
+
+def c3_binary() -> Path:
+    return _tool_binary('c3', 'cli')
+
+
+def c4_binary() -> Path:
+    return _tool_binary('c4', 'conduit')
 
 
 def wait_for_relay(
@@ -247,7 +251,7 @@ def _open_process_log(channel: str = 'process') -> TextIO:
 
 
 @pytest.fixture
-def start_c3_relay() -> Iterator[Callable[..., RelayProcess]]:
+def start_c4_relay() -> Iterator[Callable[..., RelayProcess]]:
     processes: list[RelayProcess] = []
 
     def _launch(
@@ -259,7 +263,7 @@ def start_c3_relay() -> Iterator[Callable[..., RelayProcess]]:
     ) -> RelayProcess:
         bind = f'127.0.0.1:{actual_port}'
         url = f'http://127.0.0.1:{actual_port}'
-        args = [str(c3_binary()), 'relay', '--bind', bind, '--advertise-url', url]
+        args = [str(c4_binary()), 'relay', '--bind', bind, '--advertise-url', url]
         if relay_id is not None:
             args.extend(['--relay-id', relay_id])
         if seeds:
@@ -302,7 +306,7 @@ def start_c3_relay() -> Iterator[Callable[..., RelayProcess]]:
             stdout_log.close()
             stderr_log.close()
             raise AssertionError(
-                f'c3 relay failed to start\nstdout:\n{stdout}\nstderr:\n{stderr}'
+                f'c4 relay failed to start\nstdout:\n{stdout}\nstderr:\n{stderr}'
             )
         processes.append(relay)
         return relay
@@ -356,4 +360,4 @@ def start_c3_relay() -> Iterator[Callable[..., RelayProcess]]:
         except Exception as exc:
             cleanup_errors.append(exc)
     if cleanup_errors:
-        raise AssertionError(f'failed to stop {len(cleanup_errors)} c3 relay process(es)')
+        raise AssertionError(f'failed to stop {len(cleanup_errors)} c4 relay process(es)')

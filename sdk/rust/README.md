@@ -106,6 +106,7 @@ A contract topic (`"topics"` in `c-two.contract.v2`, [ADR 0005](../../docs/decis
 From the C-Two checkout:
 
 ```bash
+cargo build --locked --manifest-path conduit/Cargo.toml --bin c4
 cargo test --manifest-path sdk/rust/Cargo.toml --all-features
 cargo run --manifest-path sdk/rust/Cargo.toml --example client
 cargo run --manifest-path sdk/rust/Cargo.toml --example host

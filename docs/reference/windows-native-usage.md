@@ -46,7 +46,7 @@ c3.exe --version
 
 The installer supports PowerShell 5.1 and needs no administrator privileges. Automatic architecture detection uses [`IsWow64Process2`](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process2) (Windows 10 version 1709 / Windows Server 2016 version 1709 or later), so an emulated PowerShell still selects the native executable. It copies the verified executable to `c3.exe` in `$env:LOCALAPPDATA\Programs\c3`, or a directory selected by `-BinDir`. It does not persistently register PATH; the example updates this session only. The installer selects the native OS architecture. ARM64 wheels support Python 3.11–3.14 and 3.14t; x64 also supports 3.10. See [CLI installation](../../cli/README.md#windows-x64--arm64) for the same options.
 
-For same-host resource calls, use the resource process's `cc.server_address()` with `cc.connect(..., address=...)`. A direct IPC call does not require a relay. For relay routing, configure `cc.set_relay_anchor('http://127.0.0.1:8300')` in resource/client processes. The SDK does not start or own `c3 relay`.
+For same-host resource calls, use the resource process's `cc.server_address()` with `cc.connect(..., address=...)`. A direct IPC call does not require a relay. For relay routing, configure `cc.set_relay_anchor('http://127.0.0.1:8300')` in resource/client processes. The SDK does not start or own `c4 relay`.
 
 Python resource servers using `cc.serve()` accept Ctrl+C; automated subprocess supervisors can create a new process group and send `CTRL_BREAK_EVENT`. A normal application can instead call `cc.shutdown()` in its owning process and wait for completion. An IPC admin shutdown acknowledgement only starts draining and is not the completion barrier.
 
@@ -66,6 +66,8 @@ $env:CMAKE_GENERATOR = 'Ninja'
 uv sync --python 3.12
 cargo build --locked --manifest-path cli/Cargo.toml --bin c3
 .\cli\target\debug\c3.exe --version
+cargo build --locked --manifest-path conduit/Cargo.toml --bin c4
+.\conduit\target\debug\c4.exe --version
 # Use system mode for subsequent Core/Rust SDK tests.
 $env:FASTDB_PAYLOAD_LINK_MODE = 'system'
 ```

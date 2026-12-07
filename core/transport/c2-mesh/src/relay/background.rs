@@ -318,7 +318,7 @@ fn seed_address(seed: &str, bridge_url: Option<&str>) -> Option<PeerAddress> {
     } else {
         PeerAddress::http(seed)
     };
-    address.is_valid().then_some(address)
+    valid_mesh_peer_address(&address).then_some(address)
 }
 
 async fn join_seed(state: &RelayState, address: &PeerAddress) -> bool {

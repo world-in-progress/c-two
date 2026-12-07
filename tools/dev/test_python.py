@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """窄的本机 Python 验证入口：普通文件 loadfile，完整矩阵串行。
 
-不安装/重建 native、c3 或注册证明程序，不接受 pytest 过滤参数。动态 harness 的编译
+不安装/重建 native、c3、c4 或注册证明程序，不接受 pytest 过滤参数。动态 harness 的编译
 仍由既有矩阵 fixture 串行完成；运行期间不能另开 Cargo/npm/uv 写任务。
 loadfile/worker 命名空间依据：https://pytest-xdist.readthedocs.io/en/stable/
 distribution.html 和 how-to.html。平台后端限定清理本次启动的进程树。
@@ -231,6 +231,8 @@ def preflight(options: argparse.Namespace, environment: dict[str, str]) -> dict:
         raise RunnerError("需要固定fastdb4py==0.4.0")
     if not options.c3.is_file():
         raise RunnerError(f"预建c3不存在：{options.c3}")
+    if not options.c4.is_file():
+        raise RunnerError(f"预建c4不存在：{options.c4}")
     if not options.route_scope_attestor.is_file():
         raise RunnerError(f"预建注册证明程序不存在：{options.route_scope_attestor}；先运行 python tools/dev/build_route_scope_attestor.py")
     info["route_scope_attestor"] = {"path": str(options.route_scope_attestor), "sha256": sha256(options.route_scope_attestor)}
@@ -238,6 +240,8 @@ def preflight(options: argparse.Namespace, environment: dict[str, str]) -> dict:
         raise RunnerError("选定解释器的c_two Python源码不属于本checkout；需要外部预先安装本树editable包")
     info["c3_version"] = capture([str(options.c3), "--version"], environment)
     info["c3_sha256"] = sha256(options.c3)
+    info["c4_version"] = capture([str(options.c4), "--version"], environment)
+    info["c4_sha256"] = sha256(options.c4)
     info["source_sha"] = capture(["git", "rev-parse", "HEAD"], environment)
     info["tracked_diff_sha256"] = hashlib.sha256(capture(["git", "diff", "--binary", "HEAD"], environment).encode()).hexdigest()
     info["runner_inputs"] = {str(path.relative_to(ROOT)): sha256(path) for path in (
@@ -298,15 +302,16 @@ def preflight(options: argparse.Namespace, environment: dict[str, str]) -> dict:
     return info
 
 
-def validate_receipts(output: Path, c3_hash: str) -> None:
+def validate_receipts(output: Path, c3_hash: str, c4_hash: str) -> None:
     from tools.local_rc.portable_matrix_receipt import load_and_validate_receipt as portable
     from tools.local_rc.typescript_receipt import load_and_validate_receipt as typescript
 
-    p = portable(output / "portable-matrix-receipt.v3.json", expected_stage="development")
-    t = typescript(output / "typescript-real-call-receipt.v3.json", expected_stage="development")
-    # 结构验证包含精确行集/顺序/负例；还绑定本次c3字节。
-    if any(row["c3_sha256"] != c3_hash for row in p["rows"] if row["transport"] == "relay") or t["packages"]["c3_sha256"] != c3_hash:
-        raise RunnerError("收据c3哈希与本次输入不一致")
+    p = portable(output / "portable-matrix-receipt.v4.json", expected_stage="development")
+    t = typescript(output / "typescript-real-call-receipt.v4.json", expected_stage="development")
+    if any(row["c4_sha256"] != c4_hash for row in p["rows"] if row["transport"] == "relay"):
+        raise RunnerError("便携矩阵收据的 c4 哈希与本次输入不一致")
+    if t["packages"]["c3_sha256"] != c3_hash or t["packages"]["c4_sha256"] != c4_hash:
+        raise RunnerError("TypeScript 收据的 c3 或 c4 哈希与本次输入不一致")
 
 
 def execute(options: argparse.Namespace, output: Path, base: dict[str, str], info: dict, evidence: dict) -> int:
@@ -346,9 +351,14 @@ def execute(options: argparse.Namespace, output: Path, base: dict[str, str], inf
         if not record["cleanup_confirmed"]:
             raise RunnerError(f"{name}取消/超时或有残留风险，停止后续组")
     if not options.ordinary_only:
-        validate_receipts(output, info["c3_sha256"])
-    if sha256(options.c3) != info["c3_sha256"] or sha256(Path(info["native"])) != info["native_sha256"]:
-        raise RunnerError("运行期间native/c3被另一任务替换")
+        validate_receipts(output, info["c3_sha256"], info["c4_sha256"])
+    for file, digest in (
+        (options.c3, info["c3_sha256"]),
+        (options.c4, info["c4_sha256"]),
+        (Path(info["native"]), info["native_sha256"]),
+    ):
+        if sha256(file) != digest:
+            raise RunnerError(f"运行期间输入被另一任务替换：{file}")
     attestor = info.get("route_scope_attestor")
     if attestor and sha256(Path(attestor["path"])) != attestor["sha256"]:
         raise RunnerError("运行期间注册证明程序被另一任务替换")
@@ -367,7 +377,8 @@ def execute(options: argparse.Namespace, output: Path, base: dict[str, str], inf
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--python", default=sys.executable, help="已建native与全部测试依赖的解释器；不运行uv sync")
-    result.add_argument("--c3", type=Path, required=True, help="预建c3的文件路径")
+    result.add_argument("--c3", type=Path, required=True, help="预建 c3 的文件路径")
+    result.add_argument("--c4", type=Path, required=True, help="预建 c4 的文件路径")
     result.add_argument("--route-scope-attestor", type=Path, help="预建注册证明程序；默认共用 Cargo debug 目录，先运行 tools/dev/build_route_scope_attestor.py")
     result.add_argument("--output", type=Path, required=True, help="必须不存在的新证据目录")
     result.add_argument("--workers", type=int, choices=(1, 2, 4), default=2, help="普通组：1为-n0串行；2/4为loadfile，矩阵始终-n0")
@@ -386,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     # 保留venv的python symlink路径；resolve会把它变成全局解释器。
     args.python = os.path.abspath(os.path.expanduser(args.python))
     args.c3 = args.c3.expanduser().resolve()
+    args.c4 = args.c4.expanduser().resolve()
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "core/target")).expanduser().resolve()
     attestor_name = "c2-route-scope-attestor.exe" if os.name == "nt" else "c2-route-scope-attestor"
     args.route_scope_attestor = (args.route_scope_attestor or target / "debug" / attestor_name).expanduser().resolve()
@@ -407,8 +419,9 @@ def main(argv: list[str] | None = None) -> int:
     base.update({"C2_ENV_FILE": "", "C2_RELAY_ANCHOR_ADDRESS": "", "PYTHONDONTWRITEBYTECODE": "1", "CTWO_TEST_RUN_NAMESPACE": namespace,
         "CTWO_RELAY_START_LOCK": str(args.output / "relay-start.lock"), "CTWO_TEST_C3_BIN": str(args.c3),
         "CTWO_TEST_ROUTE_SCOPE_ATTESTOR_BIN": str(args.route_scope_attestor),
-        "C2_PORTABLE_MATRIX_C3_BIN": str(args.c3), "C2_PORTABLE_MATRIX_RECEIPT": str(args.output / "portable-matrix-receipt.v3.json"),
-        "C2_TYPESCRIPT_RECEIPT": str(args.output / "typescript-real-call-receipt.v3.json"), "C2_PORTABLE_MATRIX_EVIDENCE_STAGE": "development",
+        "CTWO_TEST_C4_BIN": str(args.c4), "C2_PORTABLE_MATRIX_C4_BIN": str(args.c4),
+        "C2_PORTABLE_MATRIX_C3_BIN": str(args.c3), "C2_PORTABLE_MATRIX_RECEIPT": str(args.output / "portable-matrix-receipt.v4.json"),
+        "C2_TYPESCRIPT_RECEIPT": str(args.output / "typescript-real-call-receipt.v4.json"), "C2_PORTABLE_MATRIX_EVIDENCE_STAGE": "development",
         "C2_TYPESCRIPT_EVIDENCE_STAGE": "development", "C2_TYPESCRIPT_FASTDB_SOURCE_SHA": FASTDB_SHA,
         "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost", "PYTHONUTF8": "1",
         "PYTHONWARNDEFAULTENCODING": "1",

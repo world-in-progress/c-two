@@ -10,7 +10,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
     iroh_transport::{AuthenticatedIrohPeer, IrohMeshTransport, MeshLane, PreparedIrohRequest},
-    types::PeerAddress,
+    types::{MeshPeerAddress, PeerAddress, peer_address_from_iroh},
     url::peer_endpoint_url,
 };
 
@@ -149,7 +149,9 @@ impl PeerHttpClient {
 
     pub(super) fn local_address(&self, config: &RelayConfig) -> PeerAddress {
         match &self.iroh {
-            Some(mesh) => PeerAddress::iroh(mesh.endpoint_addr(), self.configured_bridge.clone()),
+            Some(mesh) => {
+                peer_address_from_iroh(mesh.endpoint_addr(), self.configured_bridge.clone())
+            }
             None => PeerAddress::http(config.mesh_url()),
         }
     }

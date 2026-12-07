@@ -2,15 +2,16 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 
 #[test]
-fn c3_help_lists_runtime_commands() {
+fn c3_help_lists_development_commands() {
     let mut cmd = Command::cargo_bin("c3").unwrap();
     cmd.arg("--help")
         .assert()
         .success()
-        .stdout(predicate::str::contains("relay"))
-        .stdout(predicate::str::contains("bridge"))
-        .stdout(predicate::str::contains("contract"))
-        .stdout(predicate::str::contains("registry"));
+        .stdout(predicate::str::contains("  relay ").not())
+        .stdout(predicate::str::contains("  bridge ").not())
+        .stdout(predicate::str::contains("  contract "))
+        .stdout(predicate::str::contains("  endpoint "))
+        .stdout(predicate::str::contains("  registry "));
 }
 
 #[test]
@@ -52,23 +53,6 @@ fn c3_help_respects_no_color_for_banner() {
         .assert()
         .success()
         .stdout(predicate::str::contains("\x1b[38;2;102;237;173m").not());
-}
-
-#[test]
-fn bridge_help_lists_supported_options() {
-    let mut command = assert_cmd::cargo::cargo_bin_cmd!("c3");
-    let mut result = command.args(["bridge", "--help"]).assert().success();
-    for flag in [
-        "--bind",
-        "--quic-bind",
-        "--tls-cert",
-        "--tls-key",
-        "--state-dir",
-        "--token",
-        "--dry-run",
-    ] {
-        result = result.stdout(predicate::str::contains(flag));
-    }
 }
 
 #[test]

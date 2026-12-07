@@ -19,7 +19,7 @@ def local():
 
 def test_complete_suite_order_and_source_link_modes():
     runner = local()
-    assert runner.selected_suites('all') == ['core', 'cli', 'rust-sdk', 'native', 'node', 'repo', 'python']
+    assert runner.selected_suites('all') == ['core', 'cli', 'conduit', 'rust-sdk', 'native', 'node', 'repo', 'python']
     options = runner.parser().parse_args(['run', '--suite', 'all', '--output', 'new'])
     steps = runner.suite_steps(options, ROOT)
     assert [s.name for s in steps] == runner.selected_suites('all')
@@ -28,6 +28,8 @@ def test_complete_suite_order_and_source_link_modes():
     assert '--confcutdir=tests/repo' in next(s.command for s in steps if s.name == 'repo')
     python = next(s for s in steps if s.name == 'python')
     assert 'tools/dev/test_python.py' in python.command
+    assert Path(python.command[python.command.index('--c3') + 1]).parent.parent.parent.name == 'cli'
+    assert Path(python.command[python.command.index('--c4') + 1]).parent.parent.parent.name == 'conduit'
     assert '--workers' in python.command and python.command[python.command.index('--workers') + 1] == '1'
 
 
@@ -243,3 +245,12 @@ def test_prepare_fetches_node_fixture_lock_for_every_consumer(tmp_path, monkeypa
     if suite == 'node':
         assert 'coresdk' in names
     assert names.index(fetches[0].name) < names.index('c2-mem-npm') < names.index('c2-mem-build')
+
+
+def test_conduit_prepare_builds_only_the_daemon(tmp_path):
+    runner = local()
+    options = runner.parser().parse_args(['prepare', '--suite', 'conduit', '--output', str(tmp_path / 'logs')])
+    steps = runner.preparation_steps(options, tmp_path / 'inputs')
+    assert [step.name for step in steps] == ['c4-build']
+    assert steps[0].command == ['cargo', 'build', '--locked', '--manifest-path', 'conduit/Cargo.toml', '--bins']
+    assert steps[0].link_mode != 'source'

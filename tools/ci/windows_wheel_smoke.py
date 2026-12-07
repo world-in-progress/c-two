@@ -510,7 +510,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fastdb-wheel", type=Path, required=True)
     parser.add_argument("--c-two-wheel", type=Path, required=True)
-    parser.add_argument("--c3", type=Path, required=True)
+    parser.add_argument("--c4", type=Path, required=True)
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--require-standard-user", action="store_true")
     parser.add_argument("--source-sha", default=None,
@@ -532,10 +532,10 @@ def main() -> int:
             raise RuntimeError("This gate requires a Windows token without administrator membership")
         fastdb, fastdb_info = wheel(options.fastdb_wheel, "fastdb4py")
         ctwo, ctwo_info = wheel(options.c_two_wheel, "c-two", fastdb_version=str(fastdb_info["version"]))
-        c3 = options.c3.resolve(strict=True)
-        receipt["artifacts"] = [fastdb_info, ctwo_info, artifact(c3)]
+        c4 = options.c4.resolve(strict=True)
+        receipt["artifacts"] = [fastdb_info, ctwo_info, artifact(c4)]
         if os.name == "nt":
-            receipt["native_architecture"] = windows_architecture((fastdb, ctwo, c3), sysconfig.get_platform())
+            receipt["native_architecture"] = windows_architecture((fastdb, ctwo, c4), sysconfig.get_platform())
         with tempfile.TemporaryDirectory(prefix="c-two wheel 安装 ") as directory:
             work = Path(directory)
             environment = clean_environment()
@@ -555,15 +555,15 @@ def main() -> int:
                                           ((fastdb, fastdb_info), (ctwo, ctwo_info))]), encoding="utf-8")
             script = work / "consumer.py"
             script.write_text(CONSUMER, encoding="utf-8")
-            executable = work / c3.name
-            shutil.copy2(c3, executable)
+            executable = work / c4.name
+            shutil.copy2(c4, executable)
             if os.name != "nt":
                 # A downloaded artifact may arrive without the executable bit;
                 # restoring it never changes the bytes the sidecar digest binds.
                 executable.chmod(executable.stat().st_mode | 0o111)
-            receipt["cli_version"] = run([str(executable), "--version"], work, environment).strip()
-            if not receipt["cli_version"].startswith("c3 "):
-                raise RuntimeError(f"Invalid c3 version response: {receipt['cli_version']!r}")
+            receipt["conduit_version"] = run([str(executable), "--version"], work, environment).strip()
+            if not receipt["conduit_version"].startswith("c4 "):
+                raise RuntimeError(f"Invalid c4 version response: {receipt['conduit_version']!r}")
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
                 port = reservation.getsockname()[1]
@@ -577,13 +577,13 @@ def main() -> int:
                     deadline = time.monotonic() + 30
                     while True:
                         if relay.poll() is not None:
-                            raise RuntimeError("Isolated c3 exited before readiness")
+                            raise RuntimeError("Isolated c4 exited before readiness")
                         try:
                             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                                 break
                         except OSError:
                             if time.monotonic() >= deadline:
-                                raise TimeoutError("Isolated c3 did not listen")
+                                raise TimeoutError("Isolated c4 did not listen")
                             time.sleep(0.05)
                     host = subprocess.Popen([str(python), "-u", str(script), "host", url, str(inputs)],
                                             cwd=work, env=environment, stdin=subprocess.PIPE,

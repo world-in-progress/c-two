@@ -197,7 +197,7 @@ def build_rust_peer(work, output, env, timeout):
     return [str(binary)], env
 
 
-def verify_channel(host, client, transport, peers, c3, work, output, env, timeout):
+def verify_channel(host, client, transport, peers, c4, work, output, env, timeout):
     name = f"{host}_host-{client}_client-{transport}"
     row = {"id": name, "host": host, "client": client, "transport": transport, "status": "failed"}
     start = time.monotonic()
@@ -214,7 +214,7 @@ def verify_channel(host, client, transport, peers, c3, work, output, env, timeou
             endpoint = wait_for_line(host_process, host_log, "READY ", deadline)
             require(endpoint.startswith("ipc://"), f"{host} did not bind an IPC endpoint: {endpoint}")
             if transport == "relay":
-                relay_args = [c3, "relay", "--bind", "127.0.0.1:0", "--relay-id", server_id,
+                relay_args = [c4, "relay", "--bind", "127.0.0.1:0", "--relay-id", server_id,
                               "--upstream", f"{ROUTE}={server_id}@{endpoint}"]
                 log = output / f"{name}-relay.log"
                 relay = processes.enter_context(launch(relay_args, log, env))
@@ -247,7 +247,8 @@ def validate(args, output, work, env, receipt):
     timeout = args.timeout
     c3 = os.path.abspath(args.c3)
     python = os.path.abspath(args.python)
-    for path in (c3, python):
+    c4 = os.path.abspath(args.c4)
+    for path in (c3, c4, python):
         require(Path(path).is_file(), f"Prebuilt executable is missing: {path}")
     mvn = args.mvn or shutil.which("mvn.cmd" if os.name == "nt" else "mvn") or shutil.which("mvn")
     require(mvn, "Maven is missing from PATH. Supply --mvn or install Maven.")
@@ -308,7 +309,7 @@ def validate(args, output, work, env, receipt):
     for host, client in DIRECTIONS:
         for transport in ("direct", "relay"):
             receipt["channels"].append(
-                verify_channel(host, client, transport, peers, c3, work, output, env, timeout)
+                verify_channel(host, client, transport, peers, c4, work, output, env, timeout)
             )
     passed = sum(row["status"] == "passed" for row in receipt["channels"])
     print(f"{passed}/8 cross-language channels passed", flush=True)
@@ -319,6 +320,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", required=True, help="Python with editable C-Two and FastDB 0.4.0")
     parser.add_argument("--c3", required=True, help="Prebuilt c3 executable")
+    parser.add_argument("--c4", required=True, help="Prebuilt c4 executable")
     parser.add_argument("--output", required=True, type=Path, help="New or empty evidence directory")
     parser.add_argument("--mvn", help="Maven executable")
     parser.add_argument("--maven-offline", action="store_true")

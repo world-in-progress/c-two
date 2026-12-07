@@ -64,11 +64,13 @@ def synthetic_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fail: bo
     c3 = root / 'prebuilt c3'
     native = root / 'native bytes'
     c3.write_bytes(b'c3')
+    c4 = root / 'prebuilt c4'
+    c4.write_bytes(b'c4')
     native.write_bytes(b'native')
     environment = {k: v for k, v in os.environ.items() if not k.startswith(('PYTEST_', 'CTWO_'))}
     environment.update(PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1')
-    options = SimpleNamespace(python=sys.executable, workers=2, stage_timeout=20, c3=c3, ordinary_only=False)
-    info = {'c3_sha256': runner.sha256(c3), 'native': str(native), 'native_sha256': runner.sha256(native)}
+    options = SimpleNamespace(python=sys.executable, workers=2, stage_timeout=20, c3=c3, c4=c4, ordinary_only=False)
+    info = {'c3_sha256': runner.sha256(c3), 'c4_sha256': runner.sha256(c4), 'native': str(native), 'native_sha256': runner.sha256(native)}
     monkeypatch.setattr(runner, 'validate_receipts', lambda *args: None)
     return root, options, environment, info
 
@@ -121,7 +123,7 @@ def test_collection_skip_stops_before_execution(tmp_path: Path, monkeypatch: pyt
 @pytest.mark.parametrize('fail', [False, True])
 def test_ordinary_only_keeps_collection_proof_and_runs_no_matrices(tmp_path, monkeypatch, fail):
     root, options, environment, info = synthetic_suite(tmp_path, monkeypatch, fail=fail)
-    options.ordinary_only = runner.parser().parse_args(['--c3', str(options.c3), '--output', str(root / 'unused'), '--ordinary-only']).ordinary_only
+    options.ordinary_only = runner.parser().parse_args(['--c3', str(options.c3), '--c4', str(options.c4), '--output', str(root / 'unused'), '--ordinary-only']).ordinary_only
     def unexpected_receipts(*args):
         raise AssertionError('ordinary-only must not require matrix receipts')
     monkeypatch.setattr(runner, 'validate_receipts', unexpected_receipts)
@@ -262,9 +264,9 @@ def test_selected_interpreter_and_path_arguments_are_not_shell_parsed(tmp_path: 
     assert '--max-worker-restart=0' in command
     assert f'--junitxml={tmp_path / "out with spaces/junit.xml"}' in command
     with pytest.raises(SystemExit):
-        runner.parser().parse_args(['--c3', 'c3', '--output', 'out', '--workers', 'auto'])
+        runner.parser().parse_args(['--c3', 'c3', '--c4', 'c4', '--output', 'out', '--workers', 'auto'])
     with pytest.raises(SystemExit):
-        runner.parser().parse_args(['--c3', 'c3', '--output', 'out', '-k', 'omit'])
+        runner.parser().parse_args(['--c3', 'c3', '--c4', 'c4', '--output', 'out', '-k', 'omit'])
 
 
 def test_resource_lease_rejects_another_user_and_releases(tmp_path: Path) -> None:
@@ -382,12 +384,12 @@ def test_main_preflight_failure_preserves_failure_receipt(tmp_path: Path, monkey
     for key in ('PYTEST_ADDOPTS', 'PYTEST_PLUGINS', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD'):
         monkeypatch.delenv(key, raising=False)
     output = tmp_path / 'evidence'
-    assert runner.main(['--c3', str(tmp_path / 'missing c3'), '--output', str(output)]) == 1
+    assert runner.main(['--c3', str(tmp_path / 'missing c3'), '--c4', str(tmp_path / 'missing c4'), '--output', str(output)]) == 1
     evidence = json.loads((output / 'run.json').read_text(encoding="utf-8"))
     assert evidence['status'] == 'failed' and evidence['exit_code'] == 1
     assert evidence['steps'] == [] and 'missing prebuilt input' in evidence['error']
     with pytest.raises(SystemExit, match='拒绝复用'):
-        runner.main(['--c3', 'missing', '--output', str(output)])
+        runner.main(['--c3', 'missing', '--c4', 'missing', '--output', str(output)])
 
 
 def test_actual_missing_c3_is_rejected_before_test_collection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -396,21 +398,23 @@ def test_actual_missing_c3_is_rejected_before_test_collection(tmp_path: Path, mo
         runner.preflight(SimpleNamespace(python=sys.executable, c3=tmp_path / 'missing'), {})
 
 
-def test_fresh_receipts_validate_and_bind_selected_c3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fresh_receipts_validate_and_bind_selected_binaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from tools.local_rc import portable_matrix_receipt, typescript_receipt
     calls = []
     def portable(path: Path, *, expected_stage: str) -> dict:
         calls.append((path, expected_stage))
-        return {'rows': [{'transport': 'relay', 'c3_sha256': 'actual'}]}
+        return {'rows': [{'transport': 'relay', 'c4_sha256': 'daemon'}]}
     def typescript(path: Path, *, expected_stage: str) -> dict:
         calls.append((path, expected_stage))
-        return {'packages': {'c3_sha256': 'actual'}}
+        return {'packages': {'c3_sha256': 'actual', 'c4_sha256': 'daemon'}}
     monkeypatch.setattr(portable_matrix_receipt, 'load_and_validate_receipt', portable)
     monkeypatch.setattr(typescript_receipt, 'load_and_validate_receipt', typescript)
-    runner.validate_receipts(tmp_path, 'actual')
-    assert calls == [(tmp_path / 'portable-matrix-receipt.v3.json', 'development'), (tmp_path / 'typescript-real-call-receipt.v3.json', 'development')]
+    runner.validate_receipts(tmp_path, 'actual', 'daemon')
+    assert calls == [(tmp_path / 'portable-matrix-receipt.v4.json', 'development'), (tmp_path / 'typescript-real-call-receipt.v4.json', 'development')]
     with pytest.raises(runner.RunnerError, match='哈希'):
-        runner.validate_receipts(tmp_path, 'another build')
+        runner.validate_receipts(tmp_path, 'another build', 'daemon')
+    with pytest.raises(runner.RunnerError, match='c4 哈希'):
+        runner.validate_receipts(tmp_path, 'actual', 'another build')
 
 
 def test_run_step_cancellation_retains_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -476,10 +480,11 @@ def test_main_normalizes_fixture_path_and_preserves_venv_python_link(tmp_path: P
         assert options.python == str(selected)
         assert environment['C2_PORTABLE_MATRIX_FIXTURE_ROOT'] == str(tmp_path / 'fixtures')
         assert environment['CTWO_TEST_C3_BIN'] == str(tmp_path / 'prebuilt c3')
+        assert environment['CTWO_TEST_C4_BIN'] == str(tmp_path / 'prebuilt c4')
         assert environment['PYTHONWARNDEFAULTENCODING'] == '1'
         raise runner.RunnerError('probe only')
     monkeypatch.setattr(runner, 'preflight', probe)
-    assert runner.main(['--python', str(selected), '--c3', 'prebuilt c3', '--output', 'evidence']) == 1
+    assert runner.main(['--python', str(selected), '--c3', 'prebuilt c3', '--c4', 'prebuilt c4', '--output', 'evidence']) == 1
 
 
 def test_main_cancellation_has_130_exit_and_cancelled_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -489,7 +494,7 @@ def test_main_cancellation_has_130_exit_and_cancelled_receipt(tmp_path: Path, mo
         raise KeyboardInterrupt
     monkeypatch.setattr(runner, 'preflight', probe)
     output = tmp_path / 'cancelled'
-    assert runner.main(['--c3', 'c3', '--output', str(output)]) == 130
+    assert runner.main(['--c3', 'c3', '--c4', 'c4', '--output', str(output)]) == 130
     assert json.loads((output / 'run.json').read_text(encoding="utf-8"))['status'] == 'cancelled'
 
 
@@ -504,6 +509,6 @@ def test_main_disables_msbuild_node_reuse_only_for_windows_children(tmp_path, mo
         captured.append(environment.get('MSBUILDDISABLENODEREUSE'))
         raise runner.RunnerError('environment probe only')
     monkeypatch.setattr(runner, 'preflight', probe)
-    assert runner.main(['--c3', 'c3', '--output', str(tmp_path / 'evidence')]) == 1
+    assert runner.main(['--c3', 'c3', '--c4', 'c4', '--output', str(tmp_path / 'evidence')]) == 1
     assert captured == [expected]
     assert 'MSBUILDDISABLENODEREUSE' not in os.environ

@@ -74,7 +74,7 @@ Over IPC or relay HTTP, `cc.hold(echo.echo)(source)` retains the decoded respons
 
 ## Remote connections and deadlines
 
-Use the resource process's `cc.server_address()` value for direct IPC. Direct IPC works without a relay. For discovery by route name, set `cc.set_relay_anchor(...)` before registration or connection and run `c3 relay` separately. Calls in the registering process prefer same-process dispatch when no explicit address is supplied.
+Use the resource process's `cc.server_address()` value for direct IPC. Direct IPC works without a relay. For discovery by route name, set `cc.set_relay_anchor(...)` before registration or connection and run `c4 relay` separately. Calls in the registering process prefer same-process dispatch when no explicit address is supplied.
 
 ```python
 source = build_value(7)
@@ -118,7 +118,7 @@ When a keyed call raises a `cc.error.CCBaseError` with `transport_phase == 'disp
 
 ## Call metadata, admission hooks, and call context
 
-C-Two propagates bounded string `metadata` across `thread_local`, direct IPC and `c3 relay` HTTP for unary calls, holds, keyed calls, recoveries, outcome queries, server streams and topic subscriptions ([ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)). `CallMetadata` is a single-value mapping bounded to at most 64 entries and 16,384 cumulative `key + value` bytes: keys are 1–64 lowercase ASCII bytes from `[a-z0-9_.-]`, and values are 0–4,096 printable ASCII bytes (`0x20..=0x7E`) with no leading or trailing spaces.
+C-Two propagates bounded string `metadata` across `thread_local`, direct IPC and `c4 relay` HTTP for unary calls, holds, keyed calls, recoveries, outcome queries, server streams and topic subscriptions ([ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)). `CallMetadata` is a single-value mapping bounded to at most 64 entries and 16,384 cumulative `key + value` bytes: keys are 1–64 lowercase ASCII bytes from `[a-z0-9_.-]`, and values are 0–4,096 printable ASCII bytes (`0x20..=0x7E`) with no leading or trailing spaces.
 
 Configure one Host-level admission hook before the server role freezes via `cc.set_server(admission_hook=hook)` or `runtime.set_server(admission_hook=hook)` (pass `None` before freeze to clear it; after freeze, passing the exact same callable object `is` succeeds idempotently while any other change raises `CoreError` with `lifecycle_kind='config_frozen'`). The hook receives a read-only `cc.AdmissionContext` (`route_name`, `crm_ns`, `crm_name`, `crm_ver`, `target`, `access`, `operation`, `transport`, `call_id`, `metadata`) and returns `None` or `cc.AdmissionDecision.allow(extension=...)` to admit, or `cc.AdmissionDecision.deny(message, details=...)` to refuse before dispatch with `cc.error.AdmissionDenied` (724, `transport_phase='pre_dispatch'`). Any uncaught exception (including a downstream `AdmissionDenied`) or unrecognized return value fails closed to `AdmissionDenied` (`message='admission hook failed'`, `details={'reason': 'hook_error'}`). Do not synchronously call or query the same Host from inside its admission hook. Because `KeyedUnary` deduplication digests exclude `metadata` so callers can refresh tokens across retries, check `call_id` ownership inside the hook for `KeyedUnary`, `Recover` and `QueryOutcome` when cross-principal isolation is required.
 
@@ -269,7 +269,7 @@ See [resident_simulation.py](../../examples/python/resident_simulation.py) for a
 
 ### Deployment layering for web frontends
 
-`c3 relay` is an internal routing fabric for C-Two peers, not a public browser-facing API; web browsers run inside a sandbox that cannot use local IPC or host a relay. When a web UI needs to inspect, steer or subscribe to a resident resource, place a Python backend gateway (BFF) on the application tier that connects to resources with standard `cc.connect(...)` over direct IPC or `c3 relay`, and expose HTTP or WebSocket endpoints from that gateway to browsers.
+`c4 relay` is an internal routing fabric for C-Two peers, not a public browser-facing API; web browsers run inside a sandbox that cannot use local IPC or host a relay. When a web UI needs to inspect, steer or subscribe to a resident resource, place a Python backend gateway (BFF) on the application tier that connects to resources with standard `cc.connect(...)` over direct IPC or `c4 relay`, and expose HTTP or WebSocket endpoints from that gateway to browsers.
 
 ## Entry points
 

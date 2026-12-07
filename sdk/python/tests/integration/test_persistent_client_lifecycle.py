@@ -36,8 +36,8 @@ def private_root(monkeypatch):
 
 
 @pytest.fixture(params=["direct_ipc", "relay_aware_local_ipc", "relay_aware_relay"])
-def lab(request, private_root, start_c3_relay, record_property):
-    scenario = Lab(request.param, private_root, start_c3_relay)
+def lab(request, private_root, start_c4_relay, record_property):
+    scenario = Lab(request.param, private_root, start_c4_relay)
     try:
         yield scenario
     finally:
@@ -210,7 +210,7 @@ def test_http_old_proxy_uses_current_registration_after_reacquisition(lab, priva
 
 
 @pytest.mark.parametrize("lab", ["relay_aware_relay"], indirect=True)
-def test_explicit_http_proxy_follows_across_real_c3_relays_after_one_refusal(lab, private_root, tmp_path):
+def test_explicit_http_proxy_follows_across_real_c4_relays_after_one_refusal(lab, private_root, tmp_path):
     """The old A data target refuses once; the next call resolves B through A."""
     name = lab.name("migration")
     old = Peer(name, f"persistent-a-{uuid.uuid4().hex}", lab.owner.url,
@@ -258,11 +258,11 @@ def test_explicit_http_proxy_follows_across_real_c3_relays_after_one_refusal(lab
 
 
 @pytest.mark.parametrize("lab", ["relay_aware_local_ipc"], indirect=True)
-def test_relay_aware_proxy_switches_local_http_local_in_real_c3_mesh(
-    lab, private_root, tmp_path, start_c3_relay,
+def test_relay_aware_proxy_switches_local_http_local_in_real_c4_mesh(
+    lab, private_root, tmp_path, start_c4_relay,
 ):
     """One proxy selects A locally, B over HTTP, then A locally again."""
-    relay_b = start_c3_relay(seeds=[lab.owner.url])
+    relay_b = start_c4_relay(seeds=[lab.owner.url])
     name = lab.name("path-switch")
     owner_a = Peer(name, f"persistent-a-{uuid.uuid4().hex}", lab.owner.url,
                    tmp_path / "switch-a.calls", private_root)

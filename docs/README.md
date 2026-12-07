@@ -20,7 +20,8 @@ This page routes each subject to the document that owns it. It states no behavio
 | `core/` | The language-neutral Rust workspace: foundation crates (contract, codegen, config, error, local OS-object security, memory and the C ABI), the wire protocol, transports (local endpoints, IPC client and server, HTTP and relay) and the `c2-core` runtime |
 | `sdk/python/` | The Python SDK, `c_two`, with its PyO3 extension in `native/` |
 | `sdk/rust/` | The user-facing Rust SDK, the `c-two` crate imported as `c_two` |
-| `cli/` | The `c3` command, including `c3 relay` |
+| `cli/` | The `c3` development and operations CLI (`contract`, `endpoint`, `registry`) |
+| `conduit/` | The `c4` Compact Conduit daemon (`relay` and `bridge`) |
 | `examples/` | Runnable Python examples |
 | `tests/repo/` | Repository checks: release tooling, CI scope and documentation hygiene |
 | `tools/` | Development, CI, benchmark and release tools that run from a source checkout |
@@ -31,7 +32,8 @@ This page routes each subject to the document that owns it. It states no behavio
 | --- | --- |
 | [Python usage](reference/python-usage.md) ([中文](reference/python-usage.zh-CN.md)) | CRM contracts, resources, clients, server streams, Runtime, hold, FastDB payloads and observation from Python |
 | [Rust SDK](../sdk/rust/README.md) | User-facing `c_two` Rust facade, `RuntimeOptions`/`HostOptions`, server streams, `Held` and lifecycle diagnostics |
-| [c3 CLI](../cli/README.md) | Standalone `c3 relay`, `c3 registry`, `c3 endpoint` maintenance and `c3 contract` codegen commands |
+| [c3 CLI](../cli/README.md) | `c3 contract` codegen, `c3 endpoint` maintenance and `c3 registry` queries |
+| [c4 Conduit](../conduit/README.md) | Standalone `c4 relay` and `c4 bridge` production network daemon |
 | [Node / TypeScript binding](../core/foundation/c2-mem-ffi/bindings/typescript/README.md) | `@c-two/c2-mem-ffi` connector, ABI 10 endpoint, call, outcome and subscription APIs, `NativeBuffer` and Node build checks |
 | [Configuration](reference/configuration.md) ([中文](reference/configuration.zh-CN.md)) | Every setting, its environment variable and default, precedence, call deadlines and endpoint directories |
 | [Windows usage](reference/windows-native-usage.md) ([中文](reference/windows-native-usage.zh-CN.md)) | Installing and building on Windows x64 and ARM64 |
