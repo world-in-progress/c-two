@@ -76,7 +76,7 @@ Python `transport/protocol.py` 在 SDK 生产代码中没有导入者；`transpo
 
 取消、部分发送和发送成功后的所有权不能用一个无条件 Drop 统一：是否允许释放取决于发送阶段及消费证明。验收应覆盖现有两条 reply 写失败、prepared SHM、超限释放、buddy 禁用后的 dedicated/chunk 回退，以及 relay 晚结果处理。
 
-依据：[旧准备 helper](../../core/transport/c2-server/src/response.rs)、[生产发送路径](../../core/transport/c2-server/src/server.rs)、[relay prepared-response 覆盖](../../core/transport/c2-http/src/relay/forwarding_tests.rs)。
+依据：[旧准备 helper](../../core/transport/c2-server/src/response.rs)、[生产发送路径](../../core/transport/c2-server/src/server.rs)、[relay prepared-response 覆盖](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/forwarding_tests.rs)。
 
 ### 6. 合并纯组帧逻辑，保留传输调度和生命周期差异
 
@@ -94,7 +94,7 @@ Python `transport/protocol.py` 在 SDK 生产代码中没有导入者；`transpo
 
 Relay 的 route UID/revision、server instance、owner generation/lease epoch、tombstone、两类 catalog revision、最终 owner 探测及连接状态分别承担不同责任。本报告没有找到可直接删除这些一致性机制的依据；其约束与反例已列入[复核报告](2026-10-09-slimming-regression-review.md)。
 
-依据：[解析与包装](../../core/transport/c2-http/src/client/control.rs)、[客户端选择](../../core/transport/c2-http/src/client/relay_aware.rs)、[relay 注册与发现](../../core/transport/c2-http/src/relay/router.rs)。
+依据：[解析与包装](../../core/transport/c2-http/src/client/control.rs)、[客户端选择](../../core/transport/c2-http/src/client/relay_aware.rs)、[relay 注册与发现](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/router.rs)。
 
 ## 依赖、运行和发布成本
 

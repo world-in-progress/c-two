@@ -3,12 +3,12 @@
 use c2_wire::rpc::{WireCallOutcome, WireCallOutcomeStatus, WireResultUnavailableReason};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MAX_OUTCOME_JSON_BYTES: usize = 1024;
-pub(crate) const CALL_ID_HEADER: &str = "x-c2-call-id";
+pub const MAX_OUTCOME_JSON_BYTES: usize = 1024;
+pub const CALL_ID_HEADER: &str = "x-c2-call-id";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct OutcomeJson<'a> {
+pub struct OutcomeJson<'a> {
     status: &'a str,
     method_name: Option<String>,
     result_available: bool,
@@ -17,7 +17,6 @@ pub(crate) struct OutcomeJson<'a> {
     error_details_available: bool,
 }
 
-#[cfg(feature = "relay")]
 impl From<WireCallOutcome> for OutcomeJson<'static> {
     fn from(outcome: WireCallOutcome) -> Self {
         Self {

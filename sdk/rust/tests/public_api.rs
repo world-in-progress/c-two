@@ -14,7 +14,7 @@ use c_two::{
     C2Error, Connect, ContractRelease, Error, ErrorCode, ErrorSide, ErrorStage, HostOptions,
     Runtime, RuntimeOptions, ServiceConcurrencyMode,
 };
-use c2_http::relay::{RelayConfig, RelayServer};
+use c2_mesh::relay::{RelayConfig, RelayServer};
 use fastdb::{BuildPolicy, Builder, CompiledSpec};
 
 const DESCRIPTOR: &str = r#"{

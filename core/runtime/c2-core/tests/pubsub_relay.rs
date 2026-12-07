@@ -6,7 +6,7 @@ use c2_core::{
     RuntimeOptions, ServiceDefinition, SubscribeOptions,
 };
 use c2_error::C2Error;
-use c2_http::relay::{RelayConfig, RelayServer};
+use c2_mesh::relay::{RelayConfig, RelayServer};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,

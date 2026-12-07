@@ -31,7 +31,7 @@
 
 ### SHM 与分发不能只看代码相似
 
-[公共 CrmCallback](../../core/transport/c2-server/src/dispatcher.rs) 接收 response pool，[relay forwarding 测试](../../core/transport/c2-http/src/relay/forwarding_tests.rs) 通过 helper 真正构造 prepared buddy/dedicated 响应。即使目前 Python/Core callback 主要返回 Inline，直接填充能力仍存在。可以替换其实现，不能只删入口和证明它的测试。
+[公共 CrmCallback](../../core/transport/c2-server/src/dispatcher.rs) 接收 response pool，[relay forwarding 测试](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/forwarding_tests.rs) 通过 helper 真正构造 prepared buddy/dedicated 响应。即使目前 Python/Core callback 主要返回 Inline，直接填充能力仍存在。可以替换其实现，不能只删入口和证明它的测试。
 
 dedicated 的 owner free 只记录 `freed_at`，peer free 写入 `read_done`，GC 再依据消费证明或 crash timeout 退休。未发送、部分发送、发送成功、调用方已超时属于不同阶段。将这些路径统一成“退出函数就 Drop 释放”会破坏现有所有权。
 
@@ -55,7 +55,7 @@ Python view 输入解码后即可释放；borrowed 输入须存活到资源执�
 | 域、loopback、server instance 与 route token | 本地域相同只是 IPC 候选条件，不能替代 server/instance 与合同验证。peer 路由的 IPC 私有信息不能投影为本机地址。 | `default_relay_namespace_keeps_legacy_loopback_resolution`、`custom_relay_suppresses_ipc_for_legacy_and_other_namespace_clients`、`two_roots_same_owner_keep_attestation_pool_watch_and_http_in_frozen_namespace` |
 | HTTP waiter 与 upstream 工作的独立生命周期 | HTTP 断开后原生工作仍可能使用请求；晚响应必须完成对应 carrier 释放，不能直接 abort 让输入或 dedicated/file 生命周期丢失。 | `h1_disconnect_reclaims_late_dedicated_response`、`h1_disconnect_reclaims_late_file_reassembly_response` |
 
-主要实现位置：[route table](../../core/transport/c2-http/src/relay/route_table.rs) `381、549、884、941`，[peer digest](../../core/transport/c2-http/src/relay/peer_handlers.rs) `261`，[最终替换确认](../../core/transport/c2-http/src/relay/authority.rs) `568`，[slot fence](../../core/transport/c2-http/src/relay/conn_pool.rs) `737`，[语义撤路由分类](../../core/transport/c2-http/src/relay/router.rs) `2123`，[late-result ownership](../../core/transport/c2-http/src/relay/forwarding.rs) `92`。
+主要实现位置：[route table](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/route_table.rs) `381、549、884、941`，[peer digest](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/peer_handlers.rs) `261`，[最终替换确认](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/authority.rs) `568`，[slot fence](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/conn_pool.rs) `737`，[语义撤路由分类](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/router.rs) `2123`，[late-result ownership](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/forwarding.rs) `92`。
 
 上表验证的是已有路由状态传播/收敛与本机事务约束。gossip、digest 和 full sync 处理不同恢复路径，不能为了统一为一个“同步函数”删除其中的协议验证、sender 约束、私有字段剥离或 tombstone 应用顺序。
 
@@ -65,7 +65,7 @@ tombstone 有有限保留期，GC 后的陈旧状态还依赖 owner 的 authorit
 
 生成 TS 的 [resolve 路径](../../core/foundation/c2-codegen/assets/typescript_transport.ts) `712、3690` 使用用户提供的 headers，没有自动投影 native endpoint namespace；`normalizeRelayRouteInfo()` 也不读取该 namespace。[实际矩阵夹具](../../sdk/python/tests/fixtures/typescript_real_call.mjs) 的 `relay-aware-local-ipc` 模式只注入 `nodeRuntime.connect` 等 IPC 能力，没有附加域 header。
 
-Relay [router](../../core/transport/c2-http/src/relay/router.rs) `1410–1415` 的缺省域分支因此仍维持当前本地 IPC 快路。直接改成“缺 header 一律 HTTP”会损失该路径；这不是只退役未知旧客户端。后续若统一类型，只能先保持现有 JSON 数组、header/JSON 冲突处理、默认/自定义域及纯 HTTP 行为，等当前 TS、Rust、Python 和 CLI 都明确投影域并通过原路径断言后再考虑删分支。Windows 使用登录 SID 域，不套 Unix 路径规则。
+Relay [router](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/router.rs) `1410–1415` 的缺省域分支因此仍维持当前本地 IPC 快路。直接改成“缺 header 一律 HTTP”会损失该路径；这不是只退役未知旧客户端。后续若统一类型，只能先保持现有 JSON 数组、header/JSON 冲突处理、默认/自定义域及纯 HTTP 行为，等当前 TS、Rust、Python 和 CLI 都明确投影域并通过原路径断言后再考虑删分支。Windows 使用登录 SID 域，不套 Unix 路径规则。
 
 ## 本轮实际验证
 

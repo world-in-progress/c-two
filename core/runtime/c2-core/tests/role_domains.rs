@@ -264,7 +264,7 @@ fn runtime_constructor_rejects_conflicting_limits_without_creating_roles() {
 
 #[test]
 fn relay_registration_and_withdrawal_do_not_activate_the_host_client_role() {
-    use c2_http::relay::{RelayConfig, RelayServer};
+    use c2_mesh::relay::{RelayConfig, RelayServer};
 
     let runtime = runtime(DomainLimitsOverrides::default());
     let mut relay = RelayServer::start_resolved(

@@ -119,7 +119,7 @@ The language-neutral Cargo workspace is `core/`; the Python SDK owns its PyO3/ma
 | --- | --- | --- |
 | foundation | `c2-contract` | `c-two.contract.v2` validation, canonical descriptor hashing, release identity, and opaque nested-spec extraction |
 | foundation | `c2-codegen` | FastDB Core delegation plus deterministic multi-owner artifact composition and artifact publication, including Java codegen |
-| foundation | `c2-config` | Unified IPC and relay configuration structs/resolvers |
+| foundation | `c2-config` | Shared Core, client, and Host configuration resolvers |
 | foundation | `c2-error` | Canonical error registry and versioned `C2E1` wire codec |
 | foundation | `c2-local-security` | User-scoped security for local OS objects: Windows TokenUser identity, ACLs, pipe-owner checks and native peer identity failures |
 | foundation | `c2-mem` | Buddy allocator, SHM regions, unified memory pool |
@@ -128,7 +128,8 @@ The language-neutral Cargo workspace is `core/`; the Python SDK owns its PyO3/ma
 | transport | `c2-local` | Async Unix UDS / Windows Named Pipe streams, listener ownership and cancellation |
 | transport | `c2-ipc` | Async IPC client, local streams, SHM, chunked transfer |
 | transport | `c2-server` | Local server with per-connection state and peer SHM lazy-open |
-| transport | `c2-http` | HTTP client, relay-aware client, and HTTP relay server behind `relay` feature |
+| transport | `c2-http` | HTTP/HTTPS client, relay-aware client, and `/_c2/*` wire codecs |
+| transport | `c2-mesh` | Relay server, iroh mesh, and private bridge runtime and config |
 | runtime | `c2-core` | Language-neutral runtime, route transactions, client pools, relay projection, and error normalization |
 | sdk/rust | `c-two` / `c_two` | User-facing Rust facade, FastDB adapter, and checked held/borrowed owners |
 | sdk/java | `c2-java-native` | Java 17 facade and JNI projection of Core |

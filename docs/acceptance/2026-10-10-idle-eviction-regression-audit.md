@@ -22,7 +22,7 @@
 
 [`IpcClient::acquire_route()`](../../core/transport/c2-ipc/src/client.rs)（4230 起）每次先执行 `lookup_route_contract_for_acquire()`。后注册路由不再只由握手判断；原来的正缓存问题也不会通过这个入口直接成功。
 
-同文件 `acquire_route_token()`（4348 起）却先执行 `bind_cached_route_token()`，命中后在 4356–4357 直接返回，甚至早于 dirty 检查。该入口服务于 [Core relay-local acquire](../../core/runtime/c2-core/src/client.rs)（577）和 [Relay upstream acquire](../../core/transport/c2-http/src/relay/state.rs)（529）。缓存记录与请求 token 相等，只能说明双方持有同一个旧观察，不能证明当前服务端仍接受该路由。
+同文件 `acquire_route_token()`（4348 起）却先执行 `bind_cached_route_token()`，命中后在 4356–4357 直接返回，甚至早于 dirty 检查。该入口服务于 [Core relay-local acquire](../../core/runtime/c2-core/src/client.rs)（577）和 [Relay upstream acquire](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/state.rs)（529）。缓存记录与请求 token 相等，只能说明双方持有同一个旧观察，不能证明当前服务端仍接受该路由。
 
 本轮用当前源码编译并运行真实本地 IPC 反例：注册并 acquire `grid`，服务端完成 unregister，然后在同一连接用旧 UID/revision 再 acquire。结果为：
 
@@ -46,9 +46,9 @@
 
 ### 3. 单路由语义失败会进入共享连接关闭路径，仍需并发验证
 
-[`RelayState::acquire_upstream_for_route()`](../../core/transport/c2-http/src/relay/state.rs) 在 control watch 不可用后的 live verify 返回路由语义错误时（501–525），以及精确 token acquire 失败时（529–550），都会驱逐当前 client，并调用 `close_failed_acquire_client()`。该 helper（575–581）调用 `close_shared_bounded()`，关闭的是同 endpoint 共享的 `IpcClient`。
+[`RelayState::acquire_upstream_for_route()`](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/state.rs) 在 control watch 不可用后的 live verify 返回路由语义错误时（501–525），以及精确 token acquire 失败时（529–550），都会驱逐当前 client，并调用 `close_failed_acquire_client()`。该 helper（575–581）调用 `close_shared_bounded()`，关闭的是同 endpoint 共享的 `IpcClient`。
 
-[`conn_pool::evict_client()`](../../core/transport/c2-http/src/relay/conn_pool.rs)（689–702）校验 slot 状态和具体 client 的 Arc 身份，没有 `active_requests` 条件。`should_evict()`（765–774）确实保护在途请求，但该条件属于闲置扫描路径，不能覆盖上述显式驱逐。native close 则会关闭流、终止接收并结算 pending（`c2-ipc/src/client.rs:4505–4605`）。
+[`conn_pool::evict_client()`](https://github.com/world-in-progress/c-two/blob/4cc5b4d229d21f00fc25619e8490169b2246edd1/core/transport/c2-http/src/relay/conn_pool.rs)（689–702）校验 slot 状态和具体 client 的 Arc 身份，没有 `active_requests` 条件。`should_evict()`（765–774）确实保护在途请求，但该条件属于闲置扫描路径，不能覆盖上述显式驱逐。native close 则会关闭流、终止接收并结算 pending（`c2-ipc/src/client.rs:4505–4605`）。
 
 需要验证的复合场景是：A、B 两条路由共用健康连接，A 的请求正在执行，B 的 acquire 因 route closed/removed/stale 失败，B 的清理是否导致 A 失去结果。当前源码确认会走整连接关闭；本轮未取得完整并发运行证据，因此“在途 A 的实际失败结果”仍记为待证实。独立探针未创建或运行，此项仍未复现。
 

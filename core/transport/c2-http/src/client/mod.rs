@@ -13,8 +13,8 @@ mod stream;
 mod topic;
 
 pub use call_control::HttpCallControl;
-#[cfg(feature = "relay")]
-pub(crate) use control::validate_local_endpoint_namespace;
+
+pub use control::validate_local_endpoint_namespace;
 pub use control::{
     LOCAL_ENDPOINT_NAMESPACE_HEADER, RelayControlClient, RelayRegistration, RelayRegistrationScope,
     RelayResolvedRoutes, RelayRouteInfo,
@@ -27,6 +27,3 @@ pub use relay_aware::{
 };
 pub use stream::{HttpResponseStream, HttpStreamCancellation};
 pub use topic::{HttpTopicDelivery, HttpTopicSubscription};
-
-#[cfg(all(test, feature = "relay"))]
-mod controlled_tests;

@@ -12,7 +12,7 @@ use c2_contract::ExpectedRouteContract;
 /// Optional discovery hint; it grants no permission to open an endpoint.
 pub const LOCAL_ENDPOINT_NAMESPACE_HEADER: &str = "x-c2-local-namespace";
 
-pub(crate) fn validate_local_endpoint_namespace(value: &str) -> Result<(), HttpError> {
+pub fn validate_local_endpoint_namespace(value: &str) -> Result<(), HttpError> {
     if value.len() != 64
         || !value
             .bytes()
@@ -470,54 +470,6 @@ fn malformed_control_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "relay")]
-    use parking_lot::Mutex;
-
-    #[cfg(feature = "relay")]
-    #[tokio::test]
-    async fn each_acquisition_observes_current_relay_resolution() {
-        use axum::{Router, http::StatusCode, routing::get};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
-        let requests = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&requests);
-        let app = Router::new().route(
-            "/_resolve/{name}",
-            get(move || {
-                let request = observed.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    if request == 0 {
-                        (StatusCode::OK, "[]")
-                    } else {
-                        (StatusCode::CONFLICT, "current route conflict")
-                    }
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let client = RelayControlClient::new(&url, false).unwrap();
-        let expected = expected_contract();
-        assert!(
-            client
-                .resolve_matching_async(&expected)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let second = client.resolve_matching_async(&expected).await;
-        assert!(
-            matches!(second, Err(HttpError::ServerError(409, _))),
-            "{second:?}"
-        );
-        assert_eq!(requests.load(Ordering::SeqCst), 2);
-        server.abort();
-    }
 
     fn expected_contract() -> c2_contract::ExpectedRouteContract {
         c2_contract::ExpectedRouteContract {
@@ -549,56 +501,6 @@ mod tests {
                 "{invalid}"
             );
         }
-    }
-
-    #[cfg(feature = "relay")]
-    #[tokio::test]
-    async fn typed_registration_context_sends_only_namespace_and_legacy_sends_none() {
-        use axum::{
-            Router,
-            extract::State,
-            http::{HeaderMap, StatusCode},
-            routing::post,
-        };
-        use std::sync::Arc;
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        async fn capture(
-            State(seen): State<Arc<Mutex<Vec<Option<String>>>>>,
-            headers: HeaderMap,
-        ) -> StatusCode {
-            seen.lock().push(
-                headers
-                    .get(LOCAL_ENDPOINT_NAMESPACE_HEADER)
-                    .map(|value| value.to_str().unwrap().to_owned()),
-            );
-            StatusCode::OK
-        }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new()
-            .route("/_register", post(capture))
-            .with_state(seen.clone());
-        let handle = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let context = LocalEndpointContext::default_for_platform().unwrap();
-        let legacy = RelayControlClient::new(&url, false).unwrap();
-        legacy
-            .post_json_once("/_register", &serde_json::json!({}), &[200])
-            .await
-            .unwrap();
-        let typed = RelayControlClient::new(&url, false)
-            .unwrap()
-            .with_local_endpoint_context(&context);
-        typed
-            .post_json_once("/_register", &serde_json::json!({}), &[200])
-            .await
-            .unwrap();
-        assert_eq!(
-            *seen.lock(),
-            vec![None, Some(context.namespace_id().to_owned())]
-        );
-        handle.abort();
     }
 
     #[test]
@@ -653,121 +555,6 @@ mod tests {
             HttpError::InvalidInput(message) => assert!(message.contains("abi_hash"), "{message}"),
             other => panic!("unexpected error: {other}"),
         }
-    }
-
-    #[cfg(feature = "relay")]
-    #[test]
-    fn resolve_maps_404_status_from_real_relay_router() {
-        let (addr, server) = runtime().unwrap().handle().block_on(async {
-            let state = crate::relay::test_support::test_state_for_client();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let app = crate::relay::router::build_local_router(state);
-            let server = tokio::spawn(async move {
-                axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                )
-                .await
-                .unwrap();
-            });
-            (addr, server)
-        });
-
-        let client = RelayControlClient::new(&format!("http://{addr}"), false).unwrap();
-        let mut expected = expected_contract();
-        expected.route_name = "missing/name".to_string();
-        let err = match runtime()
-            .unwrap()
-            .handle()
-            .block_on(client.resolve_matching_async(&expected))
-        {
-            Ok(_) => panic!("missing route should return a status error"),
-            Err(err) => err,
-        };
-
-        server.abort();
-        match err {
-            HttpError::ServerError(404, body) => {
-                assert!(
-                    body.contains("ResourceNotFound"),
-                    "unexpected 404 body: {body}"
-                );
-            }
-            other => panic!("unexpected error: {other}"),
-        }
-    }
-
-    #[cfg(feature = "relay")]
-    #[tokio::test]
-    async fn non_utf8_control_error_body_is_not_lossily_repaired_into_json() {
-        use axum::{
-            Router,
-            http::StatusCode,
-            routing::{get, post},
-        };
-
-        let corrupt = b"{\"version\":1,\"code\":719,\"name\":\"RouteConflict\",\"message\":\"bad \xff byte\",\"details\":{\"dispatch_phase\":\"pre_dispatch\"}}".to_vec();
-        let corrupt_get = corrupt.clone();
-        let corrupt_post = corrupt;
-        let app = Router::new()
-            .route(
-                "/_resolve/{*name}",
-                get(move || {
-                    let body = corrupt_get.clone();
-                    async move { (StatusCode::CONFLICT, body) }
-                }),
-            )
-            .route(
-                "/_register",
-                post(move || {
-                    let body = corrupt_post.clone();
-                    async move { (StatusCode::CONFLICT, body) }
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let client = RelayControlClient::new(&format!("http://{addr}"), false).unwrap();
-        let resolve_err = client
-            .resolve_matching_async(&expected_contract())
-            .await
-            .unwrap_err();
-        match resolve_err {
-            HttpError::ServerError(409, body) => {
-                let envelope: c2_error::C2ErrorEnvelope =
-                    serde_json::from_str(&body).expect("malformed control body emits 713 envelope");
-                let parsed = c2_error::C2Error::from_envelope(envelope).unwrap();
-                assert_eq!(parsed.code, c2_error::ErrorCode::ProtocolViolation);
-                assert_eq!(
-                    parsed.details.get("reason").map(String::as_str),
-                    Some("error_body_invalid_utf8")
-                );
-            }
-            other => panic!("unexpected resolve error: {other}"),
-        }
-
-        let post_err = client
-            .post_json_with_retry("/_register", &serde_json::json!({"name": "r"}), &[200])
-            .await
-            .unwrap_err();
-        match post_err {
-            HttpError::ServerError(409, body) => {
-                let envelope: c2_error::C2ErrorEnvelope = serde_json::from_str(&body).unwrap();
-                let parsed = c2_error::C2Error::from_envelope(envelope).unwrap();
-                assert_eq!(parsed.code, c2_error::ErrorCode::ProtocolViolation);
-                assert_eq!(
-                    parsed.details.get("reason").map(String::as_str),
-                    Some("error_body_invalid_utf8")
-                );
-            }
-            other => panic!("unexpected post error: {other}"),
-        }
-
-        server.abort();
     }
 
     #[tokio::test]

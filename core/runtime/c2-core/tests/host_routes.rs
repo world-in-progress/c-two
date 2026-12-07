@@ -10,7 +10,7 @@ use c2_core::{
     ServiceDefinition,
 };
 use c2_error::{C2Error, ErrorCode};
-use c2_http::relay::{RelayConfig, RelayServer};
+use c2_mesh::relay::{RelayConfig, RelayServer};
 
 const DESCRIPTOR: &str =
     include_str!("../../../../tests/fixtures/contracts/portable-release.contract.json");

@@ -10,7 +10,7 @@ use c2_core::{
     ServiceDefinition, TransportPhase,
 };
 use c2_error::{C2Error, ErrorCode};
-use c2_http::relay::{RelayConfig, RelayServer};
+use c2_mesh::relay::{RelayConfig, RelayServer};
 
 const WAIT: Duration = Duration::from_secs(5);
 const TIMEOUT: CallTimeout = CallTimeout::After(WAIT);

@@ -116,3 +116,7 @@ Mesh 11（`PROTOCOL_VERSION = 11`）替换 Mesh 10，不保留兼容路径。认
 仅跨机 `IrohMesh` 数据通道使用 zstd：长度已知且不少于 4 KiB 的一元与服务端流请求可压缩，响应通过 `Accept-Encoding` 显式协商，服务端流与主题记录在条目边界刷新。压缩一元请求和响应使用 `x-c2-decoded-length` 声明明文长度；接收方限制解码输出，验证完整帧和干净 EOF 后才交付可能完成 IPC 派发的最后一片。缺少解码长度的请求仍按解码后的字节执行 64 KiB 和路由上限检查。
 
 编解码器使用单线程 buffer-to-buffer 操作，编码窗口上限为 1 MiB，解码窗口上限为 8 MiB。工作区根据 zstd 的流式估算、保底值和余量从 relay 角色域非阻塞预留，输出使用独立的有界窗口；无法预留时，发送端在提交头之前回落到 identity。回环客户端、LocalControl、PublicEdge、本地 IPC 和 SHM 不启用压缩。主题订阅按实际编码输出保留单片在途计数，并保留慢订阅者带外驱逐。
+
+## 2026-12-05 修订：relay / bridge 运行时与服务端配置拆入 `c2-mesh`
+
+原第 1 节置于 `c2-http`（`relay` feature）的 relay 服务端、跨机 `iroh` Mesh 与 `bridge` 运行时，以及原置于 `c2-config` 的 `RelayConfig`、`BridgeConfig`、`RelayBridgeSpec`、`IrohSeedAddr` 与服务端环境变量键，统一迁入独立工作区 crate `core/transport/c2-mesh`，不依赖 `c2-core`、`c2-codegen` 或 FastDB。`c2-http` 移除 `relay` 与 `test-support` feature，仅保留 HTTP/HTTPS 客户端与 `/_c2/*` 线编解码；`c2-config` 默认只加载 13 个 Core/客户端/Host 环境变量键，relay（18 键）与 bridge（6 键）通过 `EnvCatalog::load_with_keys` 按角色显式 Opt-in 读取。既有的信任边界、协议版本、TLS 校验及各语言 SDK 零 `iroh` 依赖约束均保持不变。

@@ -5,9 +5,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use c2_config::{
     ConfigResolver, ConfigSources, DomainLimitsOverrides, EnvCatalog, LocalEndpointOptions,
-    RelayConfigOverrides,
 };
-use c2_http::relay::RelayServer;
+use c2_mesh::relay::{RELAY_ENV_KEYS, RelayConfigOverrides, RelayServer, resolve_relay_server};
 use clap::Args;
 
 #[derive(Args)]
@@ -132,14 +131,17 @@ pub fn parse_upstream(value: &str) -> Result<(String, String, String), String> {
 }
 
 pub fn run(args: RelayArgs) -> Result<()> {
-    let catalog = EnvCatalog::load(ConfigSources::from_process())?;
+    let catalog = EnvCatalog::load_with_keys(
+        ConfigSources::from_process_with_keys(RELAY_ENV_KEYS),
+        RELAY_ENV_KEYS,
+    )?;
     let context = ConfigResolver::resolve_local_endpoint(
         LocalEndpointOptions {
             unix_root: args.ipc_root,
         },
         &catalog,
     )?;
-    let config = ConfigResolver::resolve_relay_server(
+    let config = resolve_relay_server(
         RelayConfigOverrides {
             bind: args.bind,
             edge_max_connections: args.edge_max_connections,

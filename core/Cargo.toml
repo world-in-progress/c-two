@@ -15,6 +15,7 @@ members = [
     "transport/c2-ipc",
     "transport/c2-local",
     "transport/c2-http",
+    "transport/c2-mesh",
     "transport/c2-server",
     "runtime/c2-core",
 ]

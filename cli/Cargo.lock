@@ -381,6 +381,7 @@ dependencies = [
  "c2-contract",
  "c2-core",
  "c2-http",
+ "c2-mesh",
  "clap",
  "ctrlc",
  "libc",
@@ -415,12 +416,9 @@ version = "0.1.0"
 dependencies = [
  "c2-local-security",
  "dotenvy",
- "gethostname",
  "hex",
  "libc",
  "sha2",
- "url",
- "uuid",
 ]
 
 [[package]]
@@ -467,45 +465,23 @@ dependencies = [
 name = "c2-http"
 version = "0.1.0"
 dependencies = [
- "axum",
  "bytes",
  "c2-config",
  "c2-contract",
  "c2-error",
- "c2-ipc",
- "c2-local-security",
  "c2-mem",
  "c2-wire",
  "futures",
- "getrandom 0.4.2",
- "h2",
- "hex",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
- "iroh",
- "iroh-relay",
  "parking_lot",
  "percent-encoding",
- "rcgen",
  "reqwest 0.12.28",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
- "tokio-util",
- "tower",
- "tower-http 0.7.0",
- "tracing",
- "url",
  "webpki-roots",
- "zstd",
 ]
 
 [[package]]
@@ -563,6 +539,50 @@ dependencies = [
  "sha2",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "c2-mesh"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "c2-config",
+ "c2-contract",
+ "c2-error",
+ "c2-http",
+ "c2-ipc",
+ "c2-local-security",
+ "c2-mem",
+ "c2-wire",
+ "futures",
+ "gethostname",
+ "getrandom 0.4.2",
+ "h2",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "iroh",
+ "iroh-relay",
+ "parking_lot",
+ "rcgen",
+ "reqwest 0.12.28",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -3096,7 +3116,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http 0.6.8",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -3136,7 +3156,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http 0.6.8",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -4054,21 +4074,6 @@ dependencies = [
  "iri-string",
  "pin-project-lite",
  "tower",
- "tower-layer",
- "tower-service",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b11f75e912b0c2be01b63d8cf8057b8c3f97cf34abb3d431a3a4c8675498e233"
-dependencies = [
- "bitflags",
- "bytes",
- "http",
- "percent-encoding",
- "pin-project-lite",
  "tower-layer",
  "tower-service",
 ]

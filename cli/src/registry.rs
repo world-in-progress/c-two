@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use c2_config::{ConfigResolver, ConfigSources, EnvCatalog, ResolvedRelayClientConfig};
-use c2_http::relay::{PeerAddress, PeerConnectionDiagnostics};
+use c2_mesh::relay::{PeerAddress, PeerConnectionDiagnostics};
 use clap::{Args, Subcommand};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};

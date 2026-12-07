@@ -49,10 +49,10 @@ New PyO3 `#[pyclass]` types use `frozen` by default so mutation is explicit thro
 
 ## Relay slow-reader measurement
 
-The run-ahead figures in [Runtime lifecycle](runtime-lifecycle.md#execution-admission) come from an ignored c2-http test that runs only on demand, because it streams hundreds of thousands of items for several minutes. The ordinary suite keeps a short regression that checks that large items stall the TCP writer and keep the producer's lead below the stream length. Run the full measurement with:
+The run-ahead figures in [Runtime lifecycle](runtime-lifecycle.md#execution-admission) come from an ignored c2-mesh test that runs only on demand, because it streams hundreds of thousands of items for several minutes. The ordinary suite keeps a short regression that checks that large items stall the TCP writer and keep the producer's lead below the stream length. Run the full measurement with:
 
 ```bash
-CARGO_TARGET_DIR="$PWD/core/target" cargo test --manifest-path core/Cargo.toml -p c2-http --features relay --lib \
+CARGO_TARGET_DIR="$PWD/core/target" cargo test --manifest-path core/Cargo.toml -p c2-mesh --lib \
   relay::stream_tests::slow_reader_records_real_tcp_stall_and_producer_distance \
   -- --exact --ignored --nocapture --test-threads=1
 ```

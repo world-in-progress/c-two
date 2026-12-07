@@ -12,7 +12,7 @@ use c2_core::{
     RuntimeOptions, ServiceDefinition, SubscribeOptions, TopicStart,
 };
 use c2_error::{C2Error, ErrorCode};
-use c2_http::relay::{RelayConfig, RelayServer};
+use c2_mesh::relay::{RelayConfig, RelayServer};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},

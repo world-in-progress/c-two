@@ -359,12 +359,10 @@ version = "0.1.0"
 dependencies = [
  "c2-local-security",
  "dotenvy",
- "gethostname",
  "hex",
  "libc",
  "sha2",
  "tempfile",
- "url",
  "uuid",
 ]
 
@@ -391,6 +389,7 @@ dependencies = [
  "c2-ipc",
  "c2-local",
  "c2-mem",
+ "c2-mesh",
  "c2-server",
  "c2-wire",
  "futures-util",
@@ -418,34 +417,20 @@ dependencies = [
 name = "c2-http"
 version = "0.1.0"
 dependencies = [
- "axum",
  "bytes",
  "c2-config",
  "c2-contract",
  "c2-error",
- "c2-ipc",
- "c2-local",
- "c2-local-security",
  "c2-mem",
- "c2-server",
  "c2-wire",
  "futures",
- "getrandom 0.4.3",
  "h2",
- "hex",
  "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
- "iroh",
- "iroh-relay",
  "parking_lot",
  "percent-encoding",
  "rcgen",
  "reqwest 0.12.28",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
@@ -453,13 +438,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
- "tokio-util",
- "tower",
- "tower-http 0.7.1",
- "tracing",
- "url",
  "webpki-roots",
- "zstd",
 ]
 
 [[package]]
@@ -531,14 +510,62 @@ dependencies = [
  "c2-contract",
  "c2-core",
  "c2-error",
- "c2-http",
  "c2-ipc",
+ "c2-mesh",
  "futures-util",
  "parking_lot",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "c2-mesh"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "c2-config",
+ "c2-contract",
+ "c2-error",
+ "c2-http",
+ "c2-ipc",
+ "c2-local",
+ "c2-local-security",
+ "c2-mem",
+ "c2-server",
+ "c2-wire",
+ "futures",
+ "gethostname",
+ "getrandom 0.4.3",
+ "h2",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "iroh",
+ "iroh-relay",
+ "parking_lot",
+ "percent-encoding",
+ "rcgen",
+ "reqwest 0.12.28",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -2948,7 +2975,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -2988,7 +3015,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -3905,21 +3932,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "url",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
-dependencies = [
- "bitflags",
- "bytes",
- "http",
- "percent-encoding",
- "pin-project-lite",
- "tower-layer",
- "tower-service",
 ]
 
 [[package]]

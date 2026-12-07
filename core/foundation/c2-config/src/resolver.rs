@@ -6,9 +6,9 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use crate::{
-    BridgeConfig, ConfigField, DEFAULT_FILE_SPILL_BUDGET_BYTES, DEFAULT_MEMORY_BUDGET_BYTES,
+    ConfigField, DEFAULT_FILE_SPILL_BUDGET_BYTES, DEFAULT_MEMORY_BUDGET_BYTES,
     DEFAULT_SERVER_STARTUP_TIMEOUT, DomainLimits, DomainLimitsOverrides, DomainLimitsPatch,
-    LocalEndpointContext, LocalEndpointOptions, RelayConfig, ServerIpcConfig, deadline_after,
+    LocalEndpointContext, LocalEndpointOptions, ServerIpcConfig, deadline_after,
     default_max_outstanding_calls, validate_server_id,
 };
 
@@ -22,35 +22,10 @@ const MAX_PAYLOAD: &str = "C2_MAX_PAYLOAD_SIZE";
 const EXECUTION_WORKERS: &str = "C2_MAX_EXECUTION_WORKERS";
 const OUTCOME_MAX_ENTRIES: &str = "C2_OUTCOME_MAX_ENTRIES";
 const OUTCOME_MAX_RETAINED_BYTES: &str = "C2_OUTCOME_MAX_RETAINED_BYTES";
-const RELAY_BIND: &str = "C2_RELAY_BIND";
-const RELAY_EDGE_BIND: &str = "C2_RELAY_EDGE_BIND";
-const RELAY_EDGE_MAX_CONNECTIONS: &str = "C2_RELAY_EDGE_MAX_CONNECTIONS";
-const RELAY_EDGE_MAX_CONCURRENT_STREAMS: &str = "C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS";
-const RELAY_EDGE_IDLE_TIMEOUT_SECS: &str = "C2_RELAY_EDGE_IDLE_TIMEOUT_SECS";
-const RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS: &str = "C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS";
-const RELAY_TLS_CERT: &str = "C2_RELAY_TLS_CERT";
-const RELAY_TLS_KEY: &str = "C2_RELAY_TLS_KEY";
-const RELAY_TLS_AUTO: &str = "C2_RELAY_TLS_AUTO";
-const RELAY_TLS_SAN: &str = "C2_RELAY_TLS_SAN";
-const RELAY_STATE_DIR: &str = "C2_RELAY_STATE_DIR";
-const RELAY_INSECURE_PLAINTEXT: &str = "C2_RELAY_INSECURE_PLAINTEXT";
-const RELAY_ID: &str = "C2_RELAY_ID";
-const RELAY_ADVERTISE_URL: &str = "C2_RELAY_ADVERTISE_URL";
-const RELAY_SEEDS: &str = "C2_RELAY_SEEDS";
 const RELAY_USE_PROXY: &str = "C2_RELAY_USE_PROXY";
 
 const RELAY_CA_CERT: &str = "C2_RELAY_CA_CERT";
 const RELAY_CERT_SHA256: &str = "C2_RELAY_CERT_SHA256";
-
-const RELAY_BRIDGE: &str = "C2_RELAY_BRIDGE";
-const RELAY_BRIDGE_TOKEN: &str = "C2_RELAY_BRIDGE_TOKEN";
-const RELAY_CLUSTER_SECRET: &str = "C2_RELAY_CLUSTER_SECRET";
-const BRIDGE_BIND: &str = "C2_BRIDGE_BIND";
-const BRIDGE_QUIC_BIND: &str = "C2_BRIDGE_QUIC_BIND";
-const BRIDGE_TLS_CERT: &str = "C2_BRIDGE_TLS_CERT";
-const BRIDGE_TLS_KEY: &str = "C2_BRIDGE_TLS_KEY";
-const BRIDGE_STATE_DIR: &str = "C2_BRIDGE_STATE_DIR";
-const BRIDGE_TOKEN: &str = "C2_BRIDGE_TOKEN";
 
 const ENV_KEYS: &[&str] = &[
     ENV_FILE,
@@ -63,33 +38,9 @@ const ENV_KEYS: &[&str] = &[
     EXECUTION_WORKERS,
     OUTCOME_MAX_ENTRIES,
     OUTCOME_MAX_RETAINED_BYTES,
-    RELAY_BIND,
-    RELAY_EDGE_BIND,
-    RELAY_EDGE_MAX_CONNECTIONS,
-    RELAY_EDGE_MAX_CONCURRENT_STREAMS,
-    RELAY_EDGE_IDLE_TIMEOUT_SECS,
-    RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS,
-    RELAY_TLS_CERT,
-    RELAY_TLS_KEY,
-    RELAY_TLS_AUTO,
-    RELAY_TLS_SAN,
-    RELAY_STATE_DIR,
-    RELAY_INSECURE_PLAINTEXT,
-    RELAY_ID,
-    RELAY_ADVERTISE_URL,
-    RELAY_SEEDS,
     RELAY_USE_PROXY,
     RELAY_CA_CERT,
     RELAY_CERT_SHA256,
-    RELAY_BRIDGE,
-    RELAY_BRIDGE_TOKEN,
-    RELAY_CLUSTER_SECRET,
-    BRIDGE_BIND,
-    BRIDGE_QUIC_BIND,
-    BRIDGE_TLS_CERT,
-    BRIDGE_TLS_KEY,
-    BRIDGE_STATE_DIR,
-    BRIDGE_TOKEN,
 ];
 
 pub type EnvMap = BTreeMap<String, OsString>;
@@ -101,10 +52,20 @@ pub enum EnvFilePolicy {
     Path(PathBuf),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConfigSources {
     pub env_file: EnvFilePolicy,
     pub process_env: EnvMap,
+}
+
+impl fmt::Debug for ConfigSources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.process_env.keys().map(String::as_str).collect();
+        f.debug_struct("ConfigSources")
+            .field("env_file", &self.env_file)
+            .field("process_env_keys", &keys)
+            .finish()
+    }
 }
 
 impl ConfigSources {
@@ -116,10 +77,16 @@ impl ConfigSources {
     }
 
     pub fn from_process() -> Self {
+        Self::from_process_with_keys(&[])
+    }
+
+    /// Capture the core keys plus the caller's role-specific keys.
+    pub fn from_process_with_keys(extra_keys: &[&str]) -> Self {
         Self {
             env_file: EnvFilePolicy::FromC2EnvFile,
             process_env: ENV_KEYS
                 .iter()
+                .chain(extra_keys)
                 .copied()
                 .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
                 .collect(),
@@ -128,13 +95,30 @@ impl ConfigSources {
 }
 
 /// Captured environment for one activation, shared across all its resolutions.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EnvCatalog {
     env: EnvMap,
 }
 
+impl fmt::Debug for EnvCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.env.keys().map(String::as_str).collect();
+        f.debug_struct("EnvCatalog").field("keys", &keys).finish()
+    }
+}
+
 impl EnvCatalog {
     pub fn load(sources: ConfigSources) -> Result<Self, ConfigError> {
+        Self::load_with_keys(sources, &[])
+    }
+
+    /// Snapshot one env file and the captured process values for the selected role.
+    pub fn load_with_keys(
+        sources: ConfigSources,
+        extra_keys: &[&str],
+    ) -> Result<Self, ConfigError> {
+        let captures =
+            |key: &str| key != ENV_FILE && (ENV_KEYS.contains(&key) || extra_keys.contains(&key));
         let mut env = EnvMap::new();
         let env_file = match sources.env_file {
             EnvFilePolicy::Disabled => None,
@@ -164,7 +148,7 @@ impl EnvCatalog {
                                 path.display()
                             ))
                         })?;
-                        if key != ENV_FILE && ENV_KEYS.contains(&key.as_str()) {
+                        if captures(&key) {
                             env.insert(key, value.into());
                         }
                     }
@@ -182,12 +166,12 @@ impl EnvCatalog {
             sources
                 .process_env
                 .into_iter()
-                .filter(|(key, _)| key != ENV_FILE && ENV_KEYS.contains(&key.as_str())),
+                .filter(|(key, _)| captures(key)),
         );
         Ok(Self { env })
     }
 
-    fn raw(&self, key: &str) -> Result<Option<&str>, ConfigError> {
+    pub fn raw(&self, key: &str) -> Result<Option<&str>, ConfigError> {
         self.env
             .get(key)
             .map(|value| {
@@ -198,11 +182,11 @@ impl EnvCatalog {
             .transpose()
     }
 
-    fn text(&self, key: &str) -> Result<Option<&str>, ConfigError> {
+    pub fn text(&self, key: &str) -> Result<Option<&str>, ConfigError> {
         Ok(self.raw(key)?.and_then(nonempty))
     }
 
-    fn positive_timeout(
+    pub fn positive_timeout(
         &self,
         key: &str,
         explicit: Option<f64>,
@@ -224,7 +208,7 @@ impl EnvCatalog {
         Ok(Some(timeout))
     }
 
-    fn integer<T: FromStr>(
+    pub fn integer<T: FromStr>(
         &self,
         key: &str,
         explicit: Option<T>,
@@ -240,106 +224,55 @@ impl EnvCatalog {
             })
             .transpose()
     }
-}
 
-fn override_raw(
-    explicit: Option<String>,
-    key: &str,
-    catalog: &EnvCatalog,
-) -> Result<Option<String>, ConfigError> {
-    match explicit {
-        Some(value) => Ok(Some(value)),
-        None => Ok(catalog.raw(key)?.map(str::to_owned)),
+    pub fn raw_or(
+        &self,
+        key: &str,
+        explicit: Option<String>,
+    ) -> Result<Option<String>, ConfigError> {
+        match explicit {
+            Some(value) => Ok(Some(value)),
+            None => Ok(self.raw(key)?.map(str::to_owned)),
+        }
+    }
+
+    pub fn bool_or(&self, key: &str, explicit: Option<bool>) -> Result<bool, ConfigError> {
+        if let Some(value) = explicit {
+            return Ok(value);
+        }
+        match self.text(key)?.map(str::to_ascii_lowercase).as_deref() {
+            Some("1" | "true" | "yes") => Ok(true),
+            None | Some("0" | "false" | "no") => Ok(false),
+            _ => Err(ConfigError::new(format!(
+                "{key} must be a boolean (1/0, true/false, yes/no)"
+            ))),
+        }
+    }
+
+    pub fn path_or(
+        &self,
+        key: &str,
+        explicit: Option<PathBuf>,
+    ) -> Result<Option<PathBuf>, ConfigError> {
+        match explicit {
+            Some(path) => Ok(Some(path)),
+            None => self
+                .raw(key)?
+                .map(|path| {
+                    nonempty(path)
+                        .map(PathBuf::from)
+                        .ok_or_else(|| ConfigError::new(format!("{key} must be a nonempty path")))
+                })
+                .transpose(),
+        }
     }
 }
 
-fn nonempty(value: &str) -> Option<&str> {
+pub fn nonempty(value: &str) -> Option<&str> {
     let value = value.trim();
     (!value.is_empty()).then_some(value)
 }
 
-fn catalog_bool(
-    explicit: Option<bool>,
-    key: &str,
-    catalog: &EnvCatalog,
-) -> Result<bool, ConfigError> {
-    if let Some(value) = explicit {
-        return Ok(value);
-    }
-    match catalog.text(key)?.map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "true" | "yes") => Ok(true),
-        None | Some("0" | "false" | "no") => Ok(false),
-        _ => Err(ConfigError::new(format!(
-            "{key} must be a boolean (1/0, true/false, yes/no)"
-        ))),
-    }
-}
-
-fn catalog_path(
-    explicit: Option<PathBuf>,
-    key: &str,
-    catalog: &EnvCatalog,
-) -> Result<Option<PathBuf>, ConfigError> {
-    match explicit {
-        Some(path) => Ok(Some(path)),
-        None => catalog
-            .raw(key)?
-            .map(|path| {
-                nonempty(path)
-                    .map(PathBuf::from)
-                    .ok_or_else(|| ConfigError::new(format!("{key} must be a nonempty path")))
-            })
-            .transpose(),
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct BridgeConfigOverrides {
-    pub bind: Option<String>,
-    pub quic_bind: Option<String>,
-    pub tls_cert: Option<PathBuf>,
-    pub tls_key: Option<PathBuf>,
-    pub state_dir: Option<PathBuf>,
-    pub token: Option<String>,
-}
-
-#[derive(Clone, Default)]
-pub struct RelayConfigOverrides {
-    pub bind: Option<String>,
-    pub edge_max_connections: Option<usize>,
-    pub edge_max_concurrent_streams: Option<u32>,
-    pub edge_idle_timeout_secs: Option<f64>,
-    pub request_body_idle_timeout_secs: Option<f64>,
-    pub edge_bind: Option<String>,
-    pub tls_cert: Option<PathBuf>,
-    pub tls_key: Option<PathBuf>,
-    pub tls_auto: Option<bool>,
-    pub tls_san: Option<Vec<String>>,
-    pub state_dir: Option<PathBuf>,
-    pub insecure_plaintext: Option<bool>,
-    pub relay_id: Option<String>,
-    pub bridge: Option<String>,
-    pub bridge_token: Option<String>,
-    pub cluster_secret: Option<String>,
-    pub advertise_url: Option<String>,
-    pub seeds: Option<Vec<String>>,
-    pub use_proxy: Option<bool>,
-    pub domain_limits: DomainLimitsOverrides,
-}
-
-impl fmt::Debug for RelayConfigOverrides {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelayConfigOverrides")
-            .field("bind", &self.bind)
-            .field("edge_bind", &self.edge_bind)
-            .field("relay_id", &self.relay_id)
-            .field("bridge_token_set", &self.bridge_token.is_some())
-            .field("cluster_secret_set", &self.cluster_secret.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-/// Trust policy for a relay HTTPS connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum RelayTlsTrust {
     #[default]
@@ -423,7 +356,7 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    pub(crate) fn new(message: impl Into<String>) -> Self {
+    pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -500,101 +433,6 @@ impl ConfigResolver {
         })
     }
 
-    pub fn resolve_bridge(
-        overrides: BridgeConfigOverrides,
-        catalog: &EnvCatalog,
-    ) -> Result<BridgeConfig, ConfigError> {
-        let defaults = BridgeConfig::default();
-        let config = BridgeConfig {
-            bind: override_raw(overrides.bind, BRIDGE_BIND, catalog)?.unwrap_or(defaults.bind),
-            quic_bind: override_raw(overrides.quic_bind, BRIDGE_QUIC_BIND, catalog)?
-                .or(defaults.quic_bind)
-                .filter(|value| !value.eq_ignore_ascii_case("off")),
-            tls_cert: catalog_path(overrides.tls_cert, BRIDGE_TLS_CERT, catalog)?,
-            tls_key: catalog_path(overrides.tls_key, BRIDGE_TLS_KEY, catalog)?,
-            state_dir: catalog_path(overrides.state_dir, BRIDGE_STATE_DIR, catalog)?,
-            token: override_raw(overrides.token, BRIDGE_TOKEN, catalog)?,
-        };
-        config.validate().map_err(ConfigError::new)?;
-        Ok(config)
-    }
-
-    pub fn resolve_relay_server(
-        overrides: RelayConfigOverrides,
-        catalog: &EnvCatalog,
-    ) -> Result<RelayConfig, ConfigError> {
-        let text = |explicit: Option<String>, key| match explicit.as_deref().and_then(nonempty) {
-            Some(value) => Ok(Some(value.to_owned())),
-            None => Ok::<_, ConfigError>(catalog.text(key)?.map(str::to_owned)),
-        };
-        let defaults = RelayConfig::default();
-        let bind = text(overrides.bind, RELAY_BIND)?.unwrap_or(defaults.bind);
-        let relay_id = text(overrides.relay_id, RELAY_ID)?;
-        let advertise_url = text(overrides.advertise_url, RELAY_ADVERTISE_URL)?.unwrap_or_default();
-        let seeds = match overrides.seeds {
-            Some(seeds) => seeds,
-            None => catalog
-                .text(RELAY_SEEDS)?
-                .into_iter()
-                .flat_map(|value| value.split(',').filter_map(nonempty).map(str::to_owned))
-                .collect(),
-        };
-        let config = RelayConfig {
-            bind,
-            edge_bind: text(overrides.edge_bind, RELAY_EDGE_BIND)?,
-            edge_max_connections: catalog
-                .integer(RELAY_EDGE_MAX_CONNECTIONS, overrides.edge_max_connections)?
-                .unwrap_or(defaults.edge_max_connections),
-            edge_max_concurrent_streams: catalog
-                .integer(
-                    RELAY_EDGE_MAX_CONCURRENT_STREAMS,
-                    overrides.edge_max_concurrent_streams,
-                )?
-                .unwrap_or(defaults.edge_max_concurrent_streams),
-            edge_idle_timeout: catalog
-                .positive_timeout(
-                    RELAY_EDGE_IDLE_TIMEOUT_SECS,
-                    overrides.edge_idle_timeout_secs,
-                )?
-                .unwrap_or(defaults.edge_idle_timeout),
-            request_body_idle_timeout: catalog
-                .positive_timeout(
-                    RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS,
-                    overrides.request_body_idle_timeout_secs,
-                )?
-                .unwrap_or(defaults.request_body_idle_timeout),
-            tls_cert: catalog_path(overrides.tls_cert, RELAY_TLS_CERT, catalog)?,
-            tls_key: catalog_path(overrides.tls_key, RELAY_TLS_KEY, catalog)?,
-            tls_auto: catalog_bool(overrides.tls_auto, RELAY_TLS_AUTO, catalog)?,
-            tls_san: match overrides.tls_san {
-                Some(names) => names,
-                None => catalog
-                    .text(RELAY_TLS_SAN)?
-                    .into_iter()
-                    .flat_map(|names| names.split(',').filter_map(nonempty).map(str::to_owned))
-                    .collect(),
-            },
-            state_dir: catalog_path(overrides.state_dir, RELAY_STATE_DIR, catalog)?,
-            insecure_plaintext: catalog_bool(
-                overrides.insecure_plaintext,
-                RELAY_INSECURE_PLAINTEXT,
-                catalog,
-            )?,
-            relay_id_explicit: relay_id.is_some(),
-            relay_id: relay_id.unwrap_or(defaults.relay_id),
-            bridge: override_raw(overrides.bridge, RELAY_BRIDGE, catalog)?,
-            bridge_token: override_raw(overrides.bridge_token, RELAY_BRIDGE_TOKEN, catalog)?,
-            cluster_secret: override_raw(overrides.cluster_secret, RELAY_CLUSTER_SECRET, catalog)?,
-            advertise_url,
-            seeds,
-            use_proxy: Self::resolve_relay_use_proxy(overrides.use_proxy, catalog)?,
-            domain_limits: Self::resolve_domain_limits(&overrides.domain_limits, catalog)?,
-            ..defaults
-        };
-        config.validate().map_err(ConfigError::new)?;
-        Ok(config)
-    }
-
     pub fn resolve_relay_anchor_address(
         catalog: &EnvCatalog,
     ) -> Result<Option<String>, ConfigError> {
@@ -638,11 +476,11 @@ impl ConfigResolver {
         })
     }
 
-    fn resolve_relay_use_proxy(
+    pub fn resolve_relay_use_proxy(
         use_proxy: Option<bool>,
         catalog: &EnvCatalog,
     ) -> Result<bool, ConfigError> {
-        catalog_bool(use_proxy, RELAY_USE_PROXY, catalog)
+        catalog.bool_or(RELAY_USE_PROXY, use_proxy)
     }
 
     /// Resolve the immutable local endpoint context from typed options and

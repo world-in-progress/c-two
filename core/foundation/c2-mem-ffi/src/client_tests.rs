@@ -1358,7 +1358,7 @@ fn ipc_subscription_owns_ready_delivery_and_terminal_receipt() {
 
 #[test]
 fn relay_endpoints_prepare_concurrently_and_share_one_client_domain() {
-    use c2_http::relay::{RelayConfig, RelayServer};
+    use c2_mesh::relay::{RelayConfig, RelayServer};
 
     fn start_relay(
         runtime: &Runtime,
