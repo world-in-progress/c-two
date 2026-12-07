@@ -429,7 +429,13 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
                           str(ROOT / "core/target/debug" / executable), str(retained_cli)],
          ("cli-test",)),
         ("cli-smoke", [python, "-c",
-                       "import subprocess,sys; [subprocess.run([sys.argv[1],*args],check=True) for args in "
+                       "from pathlib import Path; import os, subprocess, sys, sysconfig; "
+                       "sys.path.insert(0, str(Path.cwd())); "
+                       "from tools.ci.windows_wheel_smoke import clean_environment, windows_architecture; "
+                       "binary = Path(sys.argv[1]); "
+                       "os.name == 'nt' and windows_architecture((binary,), sysconfig.get_platform()); "
+                       "env = clean_environment(); "
+                       "[subprocess.run([str(binary), *args], env=env, check=True) for args in "
                        "[ ['--version'], ['--help'], ['contract','--help'], ['endpoint','--help'], ['registry','--help'] ]]", str(retained_cli)], ("cli-artifact",)),
         ("conduit-build", ["cargo", "build", "--locked", "--manifest-path", "conduit/Cargo.toml", "--bins"], ()),
         ("conduit-test", ["cargo", "test", "--locked", "--manifest-path", "conduit/Cargo.toml"], ("conduit-build",)),

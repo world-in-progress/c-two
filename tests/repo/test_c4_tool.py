@@ -109,3 +109,15 @@ def test_binary_uses_shared_target_directory(monkeypatch, tmp_path):
     target = tmp_path / "core" / "target"
     monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
     assert tool.conduit_binary(tmp_path, release=True) == target / "release" / tool.binary_name()
+
+
+def test_link_preserves_binary_when_bin_dir_is_build_dir(tmp_path):
+    tool = _load_c4_tool()
+    binary = tmp_path / "target" / tool.binary_name()
+    binary.parent.mkdir(parents=True)
+    binary.write_text("binary", encoding="utf-8")
+
+    result = tool.link_c4(binary, binary.parent, force=True, copy=True)
+
+    assert result == binary
+    assert binary.read_text(encoding="utf-8") == "binary"

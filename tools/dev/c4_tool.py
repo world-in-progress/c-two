@@ -72,6 +72,8 @@ def link_c4(binary: Path, bin_dir: Path, *, force: bool, copy: bool) -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
     link = bin_dir / binary_name()
     if link.exists() or link.is_symlink():
+        if link.exists() and os.path.samefile(link, binary):
+            return link
         if not force and not _is_ours(link, binary):
             raise SystemExit(f"refusing to replace existing {link}; pass --force to overwrite")
         link.unlink()

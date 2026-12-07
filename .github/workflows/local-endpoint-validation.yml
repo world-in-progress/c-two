@@ -107,6 +107,14 @@ jobs:
             2>&1 | tee artifacts/local-endpoint-validation/core-workspace-tests.log
           exit "${PIPESTATUS[0]}"
 
+      - name: Test and build the standalone Conduit (c4)
+        working-directory: c-two
+        run: |
+          set -euxo pipefail
+          cargo test --locked --manifest-path conduit/Cargo.toml \
+            2>&1 | tee artifacts/local-endpoint-validation/conduit-tests.log
+          cargo build --locked --manifest-path conduit/Cargo.toml --bin c4
+
       - name: Test the Rust SDK with all features
         working-directory: c-two
         run: |
@@ -122,8 +130,7 @@ jobs:
           set -euxo pipefail
           cargo test --locked --manifest-path cli/Cargo.toml \
             2>&1 | tee artifacts/local-endpoint-validation/cli-tests.log
-          cargo build --locked --manifest-path cli/Cargo.toml
-          cargo build --locked --manifest-path conduit/Cargo.toml --bin c3
+          cargo build --locked --manifest-path cli/Cargo.toml --bin c3
 
       - name: Upload logs and run evidence
         if: always()
@@ -423,6 +430,7 @@ jobs:
           uv sync --locked
           cargo build --locked --manifest-path cli/Cargo.toml
           cargo build --locked --manifest-path conduit/Cargo.toml
+          python tools/dev/build_route_scope_attestor.py
           # The extension and every test dependency live in the uv venv this
           # step just built. Resolve it once, after the sync, as the absolute
           # interpreter path the runner hands to its own child processes.

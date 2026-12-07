@@ -293,7 +293,7 @@ class TypeScriptArtifacts:
             destination = generated_root / payload
             _run_checked(
                 [
-                    str(matrix.c4_binary),
+                    str(matrix.c3_binary),
                     "contract",
                     "codegen",
                     "typescript",
