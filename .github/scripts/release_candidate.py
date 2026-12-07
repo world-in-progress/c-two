@@ -832,6 +832,55 @@ def _validate_candidate_bindings(options: argparse.Namespace, problems: list[str
         for identity in sorted(set(wheels_by_identity) - referenced_wheels):
             problems.append(f"retained wheel {identity[0]} is not consumed by any ABI row")
 
+    if conduit_by_name and meta and "c4_version" in meta:
+        expected_conduit_version = f"c4 {meta['c4_version']}"
+
+        def check_conduit_receipt(receipt_name: str, payload: dict, target: str) -> None:
+            suffix = ".exe" if target.endswith("-pc-windows-msvc") else ""
+            expected_name = f"c4-{target}{suffix}"
+            artifacts = payload.get("artifacts")
+            conduit_art = (
+                next((entry for entry in artifacts
+                      if isinstance(entry, dict) and str(entry.get("name", "")).startswith("c4-")), None)
+                if isinstance(artifacts, list) else None
+            )
+            if conduit_art is None:
+                problems.append(f"receipt {receipt_name} does not bind its c4 executable")
+            else:
+                actual_name = str(conduit_art.get("name"))
+                if actual_name != expected_name:
+                    problems.append(
+                        f"receipt {receipt_name} conduit artifact {actual_name} does not match "
+                        f"target {target}"
+                    )
+                inventory = conduit_by_name.get(expected_name)
+                if inventory is None or inventory["sha256"] != conduit_art.get("sha256"):
+                    problems.append(
+                        f"receipt {receipt_name} conduit bytes do not match the retained {expected_name}"
+                    )
+            if payload.get("conduit_version") != expected_conduit_version:
+                problems.append(
+                    f"receipt {receipt_name} conduit_version {payload.get('conduit_version')!r} "
+                    f"does not match {expected_conduit_version!r}"
+                )
+
+        for name, payload in sorted(parsed_receipts.items()):
+            if not isinstance(payload, dict):
+                continue
+            if name.startswith("smoke-") and name.endswith(".json"):
+                target = name.removeprefix("smoke-").removesuffix(".json")
+                check_conduit_receipt(name, payload, target)
+            elif (name.startswith("standard-user-") and name.endswith(".json")
+                  and not name.endswith(".wrapper.json")):
+                target = name.removeprefix("standard-user-").removesuffix(".json")
+                check_conduit_receipt(name, payload, target)
+            elif name == "sdist-proof.json":
+                lifecycle = payload.get("lifecycle")
+                if not isinstance(lifecycle, dict):
+                    problems.append("receipt sdist-proof.json has no embedded lifecycle receipt")
+                else:
+                    check_conduit_receipt("sdist-proof.json", lifecycle, "x86_64-unknown-linux-gnu")
+
     if options.expect_wheel_name or options.expect_wheel_version:
         expected_name = (options.expect_wheel_name.replace("_", "-").lower()
                          if options.expect_wheel_name else None)

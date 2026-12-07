@@ -10,7 +10,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c4862153e4b97 # v7.0.0
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.12"
         architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
@@ -79,8 +79,9 @@ runs:
         cp "conduit/target/${{ inputs.target }}/release/c4" "conduit-dist/c4-${RC_TARGET}"
         exe="./conduit-dist/c4-${RC_TARGET}"
         python .github/scripts/release_candidate.py checksum "$exe"
+        expected="c4 $(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("conduit/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')"
         version=$("$exe" --version)
-        [[ "$version" == "c4 "* ]]
+        [ "$version" = "$expected" ]
         printf '%s\n' "$version"
         "$exe" --help >/dev/null
         "$exe" relay --dry-run --bind 127.0.0.1:0
@@ -102,8 +103,10 @@ runs:
         if ($LASTEXITCODE -ne 0) { throw "packaged c4 has the wrong PE machine" }
         python .github/scripts/release_candidate.py checksum $exe
         if ($LASTEXITCODE -ne 0) { throw "packaged c4 checksum failed" }
-        $version = & $exe --version
-        if ($LASTEXITCODE -ne 0 -or $version -cnotmatch '^(c4 )') { throw "packaged c4 --version failed" }
+        $expected = "c4 " + (python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("conduit/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])').Trim()
+        if ($LASTEXITCODE -ne 0) { throw "failed to read conduit version" }
+        $version = (& $exe --version | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or $version -cne $expected) { throw "packaged c4 --version returned '$version', expected '$expected'" }
         Write-Output $version
         & $exe --help | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "packaged c4 --help failed" }

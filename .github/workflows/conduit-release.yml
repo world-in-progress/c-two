@@ -194,12 +194,28 @@ jobs:
           if [ "$PRERELEASE" = "true" ]; then
             extra+=(--prerelease)
           fi
+          python - <<'PY' > upload-files.txt
+          import json, pathlib
+          plan = json.loads(pathlib.Path("promotion-plan.json").read_text(encoding="utf-8"))
+          for asset in plan["conduit_github_release"]["assets"]:
+              if asset["disposition"] == "upload":
+                  print(asset["staged_path"])
+          PY
+          test -s upload-files.txt
+          upload_files=()
+          while IFS= read -r file; do
+            upload_files+=("$file")
+          done < upload-files.txt
+          # Pass all verified assets to gh release create so assets upload
+          # before the release becomes visible (no empty-release 404 window).
           gh release create "$TAG" --repo "$REPO" --title "$TITLE" \
-            --notes-file release-body.md --latest=false "${extra[@]}"
+            --notes-file release-body.md --latest=false "${extra[@]}" "${upload_files[@]}"
 
-      # No --clobber anywhere: the upload list holds only plan-verified
-      # missing assets, and gh release upload fails if a name already exists.
+      # No --clobber anywhere: when resuming a partial existing release, the
+      # upload list holds only plan-verified missing assets, and gh release
+      # upload fails if a name already exists.
       - name: Upload the verified candidate bytes as release assets
+        if: needs.prepare.outputs.release_exists == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}

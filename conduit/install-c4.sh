@@ -99,6 +99,12 @@ detect_target() {
             ;;
     esac
 
+    if [ -z "${C4_INSTALLER_ARCH:-}" ] && [ "$os" = "darwin" ] && [ "$arch" = "x86_64" ]; then
+        if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || printf '0')" = "1" ]; then
+            arch="aarch64"
+        fi
+    fi
+
     case "$os" in
         linux)
             printf '%s-unknown-linux-gnu\n' "$arch"
@@ -156,18 +162,89 @@ verify_checksum() {
     [ "${actual%% *}" = "$expected" ] || err "checksum mismatch for $asset"
 }
 
-latest_release_tag() {
-    api_url=${C4_RELEASES_API_URL:-"https://api.github.com/repos/$REPO/releases?per_page=100"}
-    set -- --header "Accept: application/vnd.github+json" --user-agent "c4-installer"
-    if [ -n "${GITHUB_TOKEN:-}" ]; then
-        set -- "$@" --header "Authorization: Bearer $GITHUB_TOKEN"
+download_with_headers() {
+    url=$1
+    dest=$2
+    headers=$3
+    shift 3
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$@" -D "$headers" -o "$dest" -- "$url"
+        return
     fi
-    download "$api_url" "$tmpdir/releases.json" "$@" || err "failed to list c4 releases"
+    if command -v wget >/dev/null 2>&1; then
+        wget -q -S "$@" -O "$dest" -- "$url" 2>"$headers"
+        return
+    fi
+    err "curl or wget is required"
+}
+
+next_page_url() {
+    LC_ALL=C awk '
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            low = tolower(line)
+            if (low ~ /^[[:space:]]*http\//) {
+                url = ""
+            } else if (low ~ /^[[:space:]]*link:[[:space:]]*/) {
+                sub(/^[[:space:]]*[^:]*:[[:space:]]*/, "", line)
+                n = split(line, parts, ",")
+                for (k = 1; k <= n; k++) {
+                    if (parts[k] ~ /;[[:space:]]*rel="next"([[:space:]]*;|$)/ ||
+                        parts[k] ~ /;[[:space:]]*rel=next([[:space:]]*;|$)/) {
+                        if (match(parts[k], /<[^>]+>/)) {
+                            url = substr(parts[k], RSTART + 1, RLENGTH - 2)
+                        }
+                    }
+                }
+            }
+        }
+        END { if (url != "") print url }
+    ' "$1"
+}
+
+latest_release_tag() {
+    page_url=${C4_RELEASES_API_URL:-"https://api.github.com/repos/$REPO/releases?per_page=100"}
+    mkdir -p "$tmpdir/pages"
+    page_num=1
+    seen_urls="
+"
+    while [ -n "$page_url" ]; do
+        case "$seen_urls" in
+            *"
+$page_url
+"*) break ;;
+        esac
+        seen_urls="${seen_urls}${page_url}
+"
+        set -- --header "Accept: application/vnd.github+json" --user-agent "c4-installer"
+        case "$page_url" in
+            https://api.github.com/*)
+                if [ -n "${GITHUB_TOKEN:-}" ]; then
+                    set -- "$@" --header "Authorization: Bearer $GITHUB_TOKEN"
+                fi
+                ;;
+        esac
+        page_file="$tmpdir/pages/page-$page_num.json"
+        header_file="$tmpdir/pages/page-$page_num.headers"
+        download_with_headers "$page_url" "$page_file" "$header_file" "$@" || err "failed to list c4 releases"
+        page_url=$(next_page_url "$header_file")
+        page_num=$((page_num + 1))
+    done
 
     # The root array is depth 0. Only its direct object members can set
     # release fields. Scan strings before interpreting structural characters.
     LC_ALL=C awk '
         BEGIN { depth = -1; hex = "0123456789abcdef" }
+
+        FNR == 1 {
+            if (NR > 1 && (!root_seen || depth != -1 || in_string)) exit 1
+            depth = -1
+            root_seen = 0
+            in_string = 0
+            escaped = 0
+            release = 0
+        }
 
         function field(value, quoted) {
             if (depth != 1 || !release) return
@@ -260,29 +337,22 @@ latest_release_tag() {
             if (!root_seen || depth != -1 || in_string || best == "") exit 1
             print best
         }
-    ' "$tmpdir/releases.json"
+    ' "$tmpdir"/pages/page-*.json
 }
 
-release_base_url() {
-    base=${C4_RELEASE_BASE_URL:-${C4_RELEASE_DOWNLOAD_BASE_URL:-"https://github.com/$REPO/releases/download"}}
-    while [ "${base%/}" != "$base" ]; do base=${base%/}; done
-    if [ -n "${C4_RELEASE_BASE_URL:-}" ]; then
-        printf '%s\n' "$base"
-        return
-    fi
+resolve_release_tag() {
     case "$VERSION" in
         latest)
-            tag=$(latest_release_tag) ||
+            latest_release_tag ||
                 err "no stable c4 release found; pass --version <version>"
             ;;
         c4-v*)
-            tag=$VERSION
+            printf '%s\n' "$VERSION"
             ;;
         *)
-            tag="c4-v$VERSION"
+            printf 'c4-v%s\n' "$VERSION"
             ;;
     esac
-    printf '%s/%s\n' "$base" "$tag"
 }
 
 if [ -z "$TARGET" ]; then
@@ -306,7 +376,17 @@ tmpdir=$(mktemp -d 2>/dev/null || mktemp -d -t c4-install)
 staged=
 trap 'rm -rf "$tmpdir"; if [ -n "$staged" ]; then rm -f "$staged"; fi' 0
 trap 'exit 1' INT HUP TERM
-base_url=$(release_base_url)
+expected_version=
+if [ -n "${C4_RELEASE_BASE_URL:-}" ]; then
+    base_url=$C4_RELEASE_BASE_URL
+    while [ "${base_url%/}" != "$base_url" ]; do base_url=${base_url%/}; done
+else
+    download_base=${C4_RELEASE_DOWNLOAD_BASE_URL:-"https://github.com/$REPO/releases/download"}
+    while [ "${download_base%/}" != "$download_base" ]; do download_base=${download_base%/}; done
+    tag=$(resolve_release_tag)
+    expected_version=${tag#c4-v}
+    base_url="$download_base/$tag"
+fi
 
 download "$base_url/$asset" "$tmpdir/$asset" ||
     err "failed to download $asset"
@@ -319,10 +399,16 @@ chmod 755 "$tmpdir/$asset"
 if ! installed_version=$("$tmpdir/$asset" --version 2>/dev/null); then
     err "downloaded c4 binary failed to run on this host; check --target"
 fi
-case "$installed_version" in
-    "c4 "*) ;;
-    *) err "downloaded binary did not report a c4 version" ;;
-esac
+if [ -n "$expected_version" ]; then
+    if [ "$installed_version" != "c4 $expected_version" ]; then
+        err "downloaded binary reported '$installed_version', expected 'c4 $expected_version'"
+    fi
+else
+    case "$installed_version" in
+        "c4 "*) ;;
+        *) err "downloaded binary did not report a c4 version" ;;
+    esac
+fi
 
 mkdir -p "$BIN_DIR"
 install_path="$BIN_DIR/c4"

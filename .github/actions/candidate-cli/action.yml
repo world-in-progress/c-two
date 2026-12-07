@@ -102,11 +102,12 @@ runs:
         cp "cli/target/${{ inputs.target }}/release/c3" "cli-dist/c3-${RC_TARGET}"
         exe="./cli-dist/c3-${RC_TARGET}"
         python .github/scripts/release_candidate.py checksum "$exe"
+        expected="c3 $(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("cli/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')"
         while IFS= read -r variable; do
           case "$variable" in FASTDB_*|LD_LIBRARY_PATH|DYLD_*) unset "$variable" ;; esac
         done < <(compgen -e)
         version=$("$exe" --version)
-        [[ "$version" == "c3 "* ]]
+        [ "$version" = "$expected" ]
         printf '%s\n' "$version"
         "$exe" --help >/dev/null
         "$exe" contract --help
@@ -129,11 +130,13 @@ runs:
         if ($LASTEXITCODE -ne 0) { throw "packaged c3 has the wrong PE machine" }
         python .github/scripts/release_candidate.py checksum $exe
         if ($LASTEXITCODE -ne 0) { throw "packaged c3 checksum failed" }
+        $expected = "c3 " + (python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("cli/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])').Trim()
+        if ($LASTEXITCODE -ne 0) { throw "failed to read cli version" }
         Get-ChildItem Env: | Where-Object {
           $_.Name -like 'FASTDB_*' -or $_.Name -eq 'LD_LIBRARY_PATH' -or $_.Name -like 'DYLD_*'
         } | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
-        $version = & $exe --version
-        if ($LASTEXITCODE -ne 0 -or $version -cnotmatch '^(c3 )') { throw "packaged c3 --version failed" }
+        $version = (& $exe --version | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or $version -cne $expected) { throw "packaged c3 --version returned '$version', expected '$expected'" }
         Write-Output $version
         & $exe --help | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "packaged c3 --help failed" }

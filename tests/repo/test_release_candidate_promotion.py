@@ -1925,13 +1925,19 @@ def test_conduit_publish_checks_all_release_pages_and_leaves_latest_to_c3(
     create = _extract_step(workflow, "Create the release when the plan says it is missing")
     upload = _extract_step(workflow, "Upload the verified candidate bytes as release assets")
     assert create["if"] == "needs.prepare.outputs.release_exists == 'false'"
+    assert upload["if"] == "needs.prepare.outputs.release_exists == 'true'"
     tag = f"c4-v{version}"
-    pages = [[{"tag_name": "c3-v1.0.0"}], [{"tag_name": tag, "draft": True}] if draft_exists else []]
+    pages = [
+        [{"tag_name": "c3-v1.0.0"}, {"tag_name": None, "draft": True}],
+        [{"tag_name": tag, "draft": True}] if draft_exists else [],
+    ]
     bin_dir = tmp_path / "bin"
     env = shell_environment(bin_dir)
     gh = bin_dir / "gh"
     gh.write_bytes(_FAKE_GH.encode("utf-8"))
     gh.chmod(0o755)
+    if sys.platform == "win32":
+        (bin_dir / "gh.cmd").write_text(f'@"{sys.executable}" "%~dp0gh" %*\r\n', encoding="utf-8")
     log = tmp_path / "gh.log"
     env.update({
         "GH_LOG": str(log), "REPO": REPOSITORY, "TAG": tag, "TITLE": f"c4 {version}",
@@ -1961,6 +1967,11 @@ def test_conduit_publish_checks_all_release_pages_and_leaves_latest_to_c3(
     assert calls[1][:3] == ["release", "create", tag]
     assert "--latest=false" in calls[1] and "--latest" not in calls[1]
     assert ("--prerelease" in calls[1]) == (prerelease == "true")
+    # Atomic creation passes verified upload assets directly to gh release create.
+    assert "staging/c4-missing" in calls[1]
+    assert "staging/c4-existing" not in calls[1]
+
+    # Resuming a partial existing release (release_exists == 'true') runs only upload.
     result = subprocess.run(
         [posix_shell(), "-c", upload["run"]], cwd=tmp_path, env=env, capture_output=True,
         text=True, timeout=30,

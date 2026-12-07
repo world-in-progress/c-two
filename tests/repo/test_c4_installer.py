@@ -40,6 +40,7 @@ RELEASES = [
 @pytest.fixture
 def release_mirror():
     files = {}
+    response_headers: dict[str, dict[str, str]] = {}
     requests = []
 
     class Server(http.server.ThreadingHTTPServer):
@@ -55,9 +56,11 @@ def release_mirror():
                 self.send_error(404)
                 return
             self.send_response(200)
-            kind = "application/vnd.github+json" if self.path == API_PATH else "application/octet-stream"
+            kind = "application/vnd.github+json" if self.path.startswith("/releases?") else "application/octet-stream"
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
+            for name, value in response_headers.get(self.path, {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -68,7 +71,7 @@ def release_mirror():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}", files, requests
+            yield f"http://127.0.0.1:{server.server_port}", files, requests, response_headers
         finally:
             server.shutdown()
             thread.join(timeout=5)
@@ -121,7 +124,7 @@ def test_unsupported_host(env, message):
 
 @pytest.mark.parametrize("indent, reverse", [(None, False), (2, True)])
 def test_latest_filters_and_sorts_semver(release_mirror, tmp_path, indent, reverse):
-    base, files, requests = release_mirror
+    base, files, requests, _ = release_mirror
     listing = RELEASES[::-1] if reverse else RELEASES
     files[API_PATH] = json.dumps(listing, indent=indent, separators=(",", ":")).encode()
     binary = f"/releases/download/c4-v0.10.0/{ASSET}"
@@ -138,12 +141,31 @@ def test_latest_filters_and_sorts_semver(release_mirror, tmp_path, indent, rever
     assert [path for path, _ in requests] == [API_PATH, binary, binary + ".sha256"]
     assert requests[0][1]["Accept"] == "application/vnd.github+json"
     assert requests[0][1]["User-Agent"] == "c4-installer"
-    assert requests[0][1]["Authorization"] == "Bearer fixture-token"
-    assert all("Authorization" not in headers for _, headers in requests[1:])
+    # GITHUB_TOKEN must never be leaked to non-GitHub API mirrors.
+    assert all("Authorization" not in headers for _, headers in requests)
+
+
+def test_latest_follows_link_next_pagination(release_mirror, tmp_path):
+    base, files, requests, headers = release_mirror
+    page2 = "/releases?per_page=100&page=2"
+    files[API_PATH] = json.dumps(RELEASES[1:]).encode()
+    headers[API_PATH] = {"Link": f'<{base}{page2}>; rel="next", <{base}{page2}>; rel="last"'}
+    files[page2] = json.dumps(RELEASES[:1]).encode()
+    binary = f"/releases/download/c4-v0.10.0/{ASSET}"
+    files[binary] = VERSION_OUTPUT
+    files[binary + ".sha256"] = sidecar(VERSION_OUTPUT, ASSET)
+    bin_dir = tmp_path / "bin"
+    result = run_installer("-b", shell_path(bin_dir), env={
+        "C4_RELEASES_API_URL": base + API_PATH,
+        "C4_RELEASE_DOWNLOAD_BASE_URL": base + "/releases/download",
+    })
+    assert result.returncode == 0, result.stderr
+    assert (bin_dir / "c4").read_bytes() == VERSION_OUTPUT
+    assert [path for path, _ in requests] == [API_PATH, page2, binary, binary + ".sha256"]
 
 
 def test_no_stable_release_requests_only_the_listing(release_mirror, tmp_path):
-    base, files, requests = release_mirror
+    base, files, requests, _ = release_mirror
     files[API_PATH] = json.dumps(RELEASES[2:]).encode()
     result = run_installer("--bin-dir", shell_path(tmp_path / "bin"),
                            env={"C4_RELEASES_API_URL": base + API_PATH,
@@ -155,17 +177,36 @@ def test_no_stable_release_requests_only_the_listing(release_mirror, tmp_path):
 
 @pytest.mark.parametrize("version", ["0.1.0-rc.1", "c4-v0.1.0-rc.1"])
 def test_explicit_version_constructs_asset_urls_without_an_api_request(release_mirror, tmp_path, version):
-    base, files, requests = release_mirror
+    base, files, requests, _ = release_mirror
     path = f"/releases/download/c4-v0.1.0-rc.1/{ASSET}"
-    files[path] = VERSION_OUTPUT
-    files[path + ".sha256"] = sidecar(VERSION_OUTPUT, ASSET)
+    rc_binary = b"#!/bin/sh\nprintf 'c4 0.1.0-rc.1\\n'\n"
+    files[path] = rc_binary
+    files[path + ".sha256"] = sidecar(rc_binary, ASSET)
     result = run_installer("--version", version, env={
         "C4_RELEASES_API_URL": base + API_PATH,
         "C4_RELEASE_DOWNLOAD_BASE_URL": base + "/releases/download/",
         "C4_INSTALL_DIR": shell_path(tmp_path / "bin"),
     })
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "bin" / "c4").read_bytes() == VERSION_OUTPUT
+    assert (tmp_path / "bin" / "c4").read_bytes() == rc_binary
+    assert [requested for requested, _ in requests] == [path, path + ".sha256"]
+
+
+def test_explicit_version_rejects_mismatched_binary_version(release_mirror, tmp_path):
+    base, files, requests, _ = release_mirror
+    path = f"/releases/download/c4-v0.1.0-rc.1/{ASSET}"
+    files[path] = VERSION_OUTPUT
+    files[path + ".sha256"] = sidecar(VERSION_OUTPUT, ASSET)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    installed = bin_dir / "c4"
+    installed.write_bytes(b"previous installation")
+    result = run_installer("--version", "0.1.0-rc.1", "-b", shell_path(bin_dir), env={
+        "C4_RELEASE_DOWNLOAD_BASE_URL": base + "/releases/download",
+    })
+    assert result.returncode != 0
+    assert "expected 'c4 0.1.0-rc.1'" in result.stderr
+    assert installed.read_bytes() == b"previous installation"
     assert [requested for requested, _ in requests] == [path, path + ".sha256"]
 
 
@@ -178,7 +219,7 @@ def test_explicit_version_constructs_asset_urls_without_an_api_request(release_m
     (VERSION_OUTPUT, "good", ""),
 ])
 def test_mirror_override_verifies_before_replacing(release_mirror, tmp_path, payload, checksum, message):
-    base, files, requests = release_mirror
+    base, files, requests, _ = release_mirror
     files[f"/{ASSET}"] = payload
     if checksum != "missing":
         files[f"/{ASSET}.sha256"] = (

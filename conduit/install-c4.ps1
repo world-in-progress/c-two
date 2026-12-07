@@ -80,48 +80,83 @@ if ($PrintTarget) {
     exit 0
 }
 
-function Get-ReleaseBaseUrl {
+function Test-GitHubApiOrigin([string]$Url) {
+    try {
+        $uri = [Uri]$Url
+        return $uri.Scheme -ceq "https" -and $uri.Host -ceq "api.github.com" -and $uri.IsDefaultPort
+    } catch {
+        return $false
+    }
+}
+
+function Get-NextLinkUrl($Headers) {
+    if ($null -eq $Headers) { return $null }
+    $raw = $Headers['Link']
+    if ($null -eq $raw) { return $null }
+    $combined = (@($raw) -join ",")
+    foreach ($segment in $combined.Split(",")) {
+        if ($segment -match ';\s*rel="?next"?(?:\s*;|$)' -and $segment -match '<([^>]+)>') {
+            return $Matches[1]
+        }
+    }
+    return $null
+}
+
+function Resolve-ReleaseTarget {
     if ($env:C4_RELEASE_BASE_URL) {
-        return $env:C4_RELEASE_BASE_URL.TrimEnd("/")
+        return [pscustomobject]@{
+            BaseUrl = $env:C4_RELEASE_BASE_URL.TrimEnd("/")
+            ExpectedVersion = ""
+        }
     }
     if ($Version -ceq "latest") {
-        $apiUrl = if ($env:C4_RELEASES_API_URL) {
+        $pageUrl = if ($env:C4_RELEASES_API_URL) {
             $env:C4_RELEASES_API_URL
         } else {
             "https://api.github.com/repos/$Repo/releases?per_page=100"
         }
-        $headers = @{ Accept = "application/vnd.github+json" }
-        if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
-        try {
-            $response = Invoke-WebRequest -Uri $apiUrl -Headers $headers -UserAgent "c4-installer" -UseBasicParsing
-            # Windows PowerShell can return raw bytes for application/*+json.
-            $content = if ($response.Content -is [byte[]]) {
-                [Text.Encoding]::UTF8.GetString($response.Content)
-            } else {
-                $response.Content
+        $seenUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $stable = [Collections.Generic.List[object]]::new()
+        while ($pageUrl -and $seenUrls.Add($pageUrl)) {
+            $headers = @{ Accept = "application/vnd.github+json" }
+            if ($env:GITHUB_TOKEN -and (Test-GitHubApiOrigin $pageUrl)) {
+                $headers.Authorization = "Bearer $env:GITHUB_TOKEN"
             }
-            $decoded = ConvertFrom-Json -InputObject $content
-            $releases = @($decoded)
-        } catch {
-            Fail "failed to list c4 releases: $($_.Exception.Message)"
-        }
-        $stable = foreach ($release in $releases) {
-            if ($null -eq $release) { continue }
-            $fields = $release.PSObject.Properties
-            if ($null -eq $fields['draft'] -or $null -eq $fields['prerelease'] -or $null -eq $fields['tag_name']) {
-                continue
+            try {
+                $response = Invoke-WebRequest -Uri $pageUrl -Headers $headers -UserAgent "c4-installer" -UseBasicParsing
+                # Windows PowerShell can return raw bytes for application/*+json.
+                $content = if ($response.Content -is [byte[]]) {
+                    [Text.Encoding]::UTF8.GetString($response.Content)
+                } else {
+                    $response.Content
+                }
+                if (-not $content.TrimStart().StartsWith("[", [StringComparison]::Ordinal)) {
+                    Fail "failed to list c4 releases: expected a JSON array"
+                }
+                $decoded = ConvertFrom-Json -InputObject $content
+                $releases = @($decoded)
+            } catch {
+                Fail "failed to list c4 releases: $($_.Exception.Message)"
             }
-            if ($release.draft -is [bool] -and -not $release.draft -and
-                $release.prerelease -is [bool] -and -not $release.prerelease -and
-                $release.tag_name -is [string] -and
-                $release.tag_name -cmatch '\Ac4-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
-                [pscustomobject]@{
-                    Tag = $release.tag_name
-                    Major = [System.Numerics.BigInteger]::Parse($Matches[1])
-                    Minor = [System.Numerics.BigInteger]::Parse($Matches[2])
-                    Patch = [System.Numerics.BigInteger]::Parse($Matches[3])
+            foreach ($release in $releases) {
+                if ($null -eq $release) { continue }
+                $fields = $release.PSObject.Properties
+                if ($null -eq $fields['draft'] -or $null -eq $fields['prerelease'] -or $null -eq $fields['tag_name']) {
+                    continue
+                }
+                if ($release.draft -is [bool] -and -not $release.draft -and
+                    $release.prerelease -is [bool] -and -not $release.prerelease -and
+                    $release.tag_name -is [string] -and
+                    $release.tag_name -cmatch '\Ac4-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+                    $stable.Add([pscustomobject]@{
+                        Tag = $release.tag_name
+                        Major = [System.Numerics.BigInteger]::Parse($Matches[1])
+                        Minor = [System.Numerics.BigInteger]::Parse($Matches[2])
+                        Patch = [System.Numerics.BigInteger]::Parse($Matches[3])
+                    })
                 }
             }
+            $pageUrl = Get-NextLinkUrl $response.Headers
         }
         $newest = $stable | Sort-Object -Property Major, Minor, Patch -Descending | Select-Object -First 1
         if ($null -eq $newest) { Fail "no stable c4 release found; pass -Version <version>" }
@@ -134,7 +169,10 @@ function Get-ReleaseBaseUrl {
     } else {
         "https://github.com/$Repo/releases/download"
     }
-    return "$downloadBase/$tag"
+    return [pscustomobject]@{
+        BaseUrl = "$downloadBase/$tag"
+        ExpectedVersion = $tag.Substring(4)
+    }
 }
 
 if (-not $BinDir) {
@@ -144,7 +182,9 @@ if (-not $BinDir) {
     $BinDir = Join-Path $env:LOCALAPPDATA "Programs\c4"
 }
 
-$baseUrl = Get-ReleaseBaseUrl
+$resolved = Resolve-ReleaseTarget
+$baseUrl = $resolved.BaseUrl
+$expectedVersion = $resolved.ExpectedVersion
 if ($Target -cnotmatch '\A[a-zA-Z0-9_-]+\z') { Fail "invalid release target: $Target" }
 $name = "c4-$Target.exe"
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("c4-install-" + [guid]::NewGuid().ToString("N"))
@@ -184,12 +224,18 @@ try {
         if ($LASTEXITCODE -ne 0) {
             Fail "downloaded c4 binary failed to run on this host; check -Target"
         }
-        if (($installedVersion -join "`n") -cnotmatch '\Ac4 ') {
+        $versionLine = ($installedVersion -join "`n").Trim()
+        if ($expectedVersion) {
+            if ($versionLine -cne "c4 $expectedVersion") {
+                Fail "downloaded binary reported '$versionLine', expected 'c4 $expectedVersion'"
+            }
+        } elseif ($versionLine -cnotmatch '\Ac4 ') {
             Fail "downloaded binary did not report a c4 version"
         }
     }
 
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+    $BinDir = (Get-Item -LiteralPath $BinDir).FullName
     $installPath = Join-Path $BinDir "c4.exe"
     $stagedPath = Join-Path $BinDir (".c4-" + [guid]::NewGuid().ToString("N") + ".tmp")
     Copy-Item -LiteralPath $assetPath -Destination $stagedPath

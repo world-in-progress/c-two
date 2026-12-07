@@ -442,7 +442,12 @@ def candidate_tree(tmp_path: Path) -> Path:
          "files": sorted(listing_files, key=lambda file: file["filename"])}).encode())
     retain("smoke-x86_64-unknown-linux-gnu.json", json.dumps(
         {"schema": "c-two.installed-wheel-smoke.v1", "status": "passed",
-         "source_commit_sha": SOURCE_SHA}).encode())
+         "source_commit_sha": SOURCE_SHA,
+         "conduit_version": "c4 0.1.0-rc.1",
+         "artifacts": [
+             {"name": conduit_name("x86_64-unknown-linux-gnu"),
+              "sha256": digest_of(b"conduit:x86_64-unknown-linux-gnu"), "bytes": 7},
+         ]}).encode())
     retain("sdist-inspect.json", json.dumps(
         {"schema": "c-two.release-candidate.sdist-inspection.v1", "status": "passed",
          "source_commit_sha": SOURCE_SHA,
@@ -450,7 +455,16 @@ def candidate_tree(tmp_path: Path) -> Path:
     retain("sdist-proof.json", json.dumps(
         {"schema": "c-two.release-candidate.sdist-proof.v1", "status": "executed",
          "source_commit_sha": SOURCE_SHA,
-         "sdist": {"name": "c_two-0.6.0.tar.gz", "sha256": digest_of(b"sdist")}}).encode())
+         "sdist": {"name": "c_two-0.6.0.tar.gz", "sha256": digest_of(b"sdist")},
+         "lifecycle": {
+             "schema": "c-two.installed-wheel-smoke.v1", "status": "passed",
+             "source_commit_sha": SOURCE_SHA,
+             "conduit_version": "c4 0.1.0-rc.1",
+             "artifacts": [
+                 {"name": conduit_name("x86_64-unknown-linux-gnu"),
+                  "sha256": digest_of(b"conduit:x86_64-unknown-linux-gnu"), "bytes": 7},
+             ],
+         }}).encode())
     return root
 
 
@@ -615,6 +629,18 @@ def test_manifest_fails_when_receipt_bytes_do_not_match_retained_artifacts(rc, t
     def wrong_conduit(receipt):
         receipt["artifacts"][2]["sha256"] = "0" * 64
     rewrite_receipt(root, "abi-aarch64-apple-darwin-3.11.json", wrong_conduit)
+    assert rc.main(manifest_args(root, root / "rc-manifest.json")) == 1
+    assert "conduit bytes do not match" in capsys.readouterr().err
+
+    root = candidate_tree(tmp_path / "bad-smoke")
+    rewrite_receipt(root, "smoke-x86_64-unknown-linux-gnu.json",
+                    lambda receipt: receipt.update(conduit_version="c4 9.9.9"))
+    assert rc.main(manifest_args(root, root / "rc-manifest.json")) == 1
+    assert "conduit_version" in capsys.readouterr().err
+
+    root = candidate_tree(tmp_path / "bad-sdist")
+    rewrite_receipt(root, "sdist-proof.json",
+                    lambda receipt: receipt["lifecycle"]["artifacts"][0].update(sha256="0" * 64))
     assert rc.main(manifest_args(root, root / "rc-manifest.json")) == 1
     assert "conduit bytes do not match" in capsys.readouterr().err
 
