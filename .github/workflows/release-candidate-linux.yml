@@ -43,6 +43,19 @@ jobs:
           target: ${{ inputs.target }}
           manylinux-image: ${{ inputs.manylinux-image }}
 
+  conduit:
+    name: c4
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-sha }}
+      - uses: ./.github/actions/candidate-conduit
+        with:
+          target: ${{ inputs.target }}
+          manylinux-image: ${{ inputs.manylinux-image }}
+
   build-wheels-linux:
     name: wheels
     runs-on: ${{ inputs.runner }}
@@ -103,7 +116,7 @@ jobs:
           collect: "false"
 
   abi-import-linux:
-    needs: [cli, build-wheels-linux]
+    needs: [conduit, build-wheels-linux]
     strategy:
       fail-fast: false
       matrix:
@@ -134,26 +147,26 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: rc-cli-${{ inputs.target }}
-          path: cli
+          name: rc-conduit-${{ inputs.target }}
+          path: conduit
 
       # No skipped rows: every row selects the one wheel whose filename
       # carries this interpreter's exact ABI tag, runs the full installed-
       # wheel lifecycle with it in this very interpreter, and executes the
-      # same retained c3 artifact.
+      # same retained c4 artifact.
       - name: Provision FastDB and verify the retained inputs
         run: |
           set -euxo pipefail
           python -m pip install --quiet packaging "swig>=4.4" uv
           c2_python_scripts="$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')"
           export PATH="$c2_python_scripts:$PATH"
-          C3_PATH="cli/c3-${RC_TARGET}"
-          test -f "$C3_PATH" && test -f "${C3_PATH}.sha256"
-          chmod +x "$C3_PATH"
-          python .github/scripts/release_candidate.py verify "$C3_PATH" wheels/*.whl
-          "$C3_PATH" --version
-          export C3_PATH
-          echo "C3_PATH=$C3_PATH" >> "$GITHUB_ENV"
+          C4_PATH="conduit/c4-${RC_TARGET}"
+          test -f "$C4_PATH" && test -f "${C4_PATH}.sha256"
+          chmod +x "$C4_PATH"
+          python .github/scripts/release_candidate.py verify "$C4_PATH" wheels/*.whl
+          "$C4_PATH" --version
+          export C4_PATH
+          echo "C4_PATH=$C4_PATH" >> "$GITHUB_ENV"
           CTWO_WHEEL="$(python .github/scripts/resolve_fastdb_release.py pick-wheel wheels)"
           export CTWO_WHEEL
           echo "CTWO_WHEEL=$CTWO_WHEEL" >> "$GITHUB_ENV"
@@ -178,7 +191,7 @@ jobs:
           python tools/ci/windows_wheel_smoke.py \
             --fastdb-wheel "$FASTDB_WHEEL" \
             --c-two-wheel "$CTWO_WHEEL" \
-            --c3 "$C3_PATH" \
+            --c4 "$C4_PATH" \
             --receipt "abi-${RC_TARGET}-${RC_PYTHON}.json" \
             --source-sha "$SOURCE_SHA"
 
@@ -237,7 +250,7 @@ jobs:
           name: fastdb-${{ inputs.target }}-${{ matrix.python }}
 
   sdist:
-    needs: cli
+    needs: conduit
     if: inputs.target == 'x86_64-unknown-linux-gnu'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -257,18 +270,18 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: rc-cli-x86_64-unknown-linux-gnu
-          path: cli
+          name: rc-conduit-x86_64-unknown-linux-gnu
+          path: conduit
 
-      - name: Restore, verify, and execute the retained c3
+      - name: Restore, verify, and execute the retained c4
         run: |
           set -euxo pipefail
-          C3_PATH="cli/c3-x86_64-unknown-linux-gnu"
-          test -f "$C3_PATH" && test -f "${C3_PATH}.sha256"
-          chmod +x "$C3_PATH"
-          python .github/scripts/release_candidate.py verify "$C3_PATH"
-          "$C3_PATH" --version
-          echo "C3_PATH=$C3_PATH" >> "$GITHUB_ENV"
+          C4_PATH="conduit/c4-x86_64-unknown-linux-gnu"
+          test -f "$C4_PATH" && test -f "${C4_PATH}.sha256"
+          chmod +x "$C4_PATH"
+          python .github/scripts/release_candidate.py verify "$C4_PATH"
+          "$C4_PATH" --version
+          echo "C4_PATH=$C4_PATH" >> "$GITHUB_ENV"
 
       - name: Build the sdist
         run: |
@@ -367,7 +380,7 @@ jobs:
           PY
 
       # Full cross-platform lifecycle (venv install, native IPC + relay,
-      # held/borrowed payload lifetimes) with the exact retained CLI bytes
+      # held/borrowed payload lifetimes) with the exact retained conduit bytes
       # and the official published FastDB wheel; the helper clears external
       # FASTDB_SDK/loader-path entries in the isolated consumer itself.
       - name: Installed-wheel lifecycle from the sdist-built wheel
@@ -377,7 +390,7 @@ jobs:
           python tools/ci/windows_wheel_smoke.py \
             --fastdb-wheel "$(ls fastdb-dist/*.whl)" \
             --c-two-wheel "$(ls isolated-dist/*.whl)" \
-            --c3 "$C3_PATH" \
+            --c4 "$C4_PATH" \
             --receipt sdist-lifecycle.json \
             --source-sha "$SOURCE_SHA"
 

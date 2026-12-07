@@ -48,6 +48,7 @@ SOURCE_SHA = "a" * 40
 OTHER_SHA = "b" * 40
 C_TWO_VERSION = "0.6.0"
 C3_VERSION = "0.2.0"
+C4_VERSION = "0.1.0-rc.1"
 JAVA_VERSION = "0.13.0-rc.2"
 FASTDB_VERSION = "0.4.0"
 FASTDB_CORE_VERSION = "0.4.0"
@@ -107,6 +108,10 @@ def _cli_name(target: str) -> str:
     return f"c3-{target}{'.exe' if target in WINDOWS_TARGETS else ''}"
 
 
+def _conduit_name(target: str) -> str:
+    return f"c4-{target}{'.exe' if target in WINDOWS_TARGETS else ''}"
+
+
 def _wheel_name(target: str, python: str, version: str = C_TWO_VERSION) -> str:
     interpreter, abi = promote.PYTHON_ABI_PAIRS[python]
     return f"c_two-{version}-{interpreter}-{abi}-{PLATFORM_TAGS[target]}.whl"
@@ -129,7 +134,7 @@ def _smoke_body(
     artifacts: list[dict[str, Any]],
     administrator: bool | None = None,
     c_two_version: str = C_TWO_VERSION,
-    c3_version: str = C3_VERSION,
+    c4_version: str = C4_VERSION,
 ) -> dict[str, Any]:
     """A realistic installed-wheel-smoke receipt body (mirrors the runner output)."""
     installed = {
@@ -175,7 +180,7 @@ def _smoke_body(
             {"name": "fastdb4py", "version": FASTDB_VERSION},
             {"name": "numpy", "version": "2.5.3"},
         ],
-        "cli_version": f"c3 {c3_version}",
+        "conduit_version": f"c4 {c4_version}",
         "host": {"paths": {}, "prefix": "/tmp/venv", "pid": 110, "status": "ready"},
         "borrowed_inputs_invalidated": 4,
         "logs": {"host.log": "", "relay.log": ""},
@@ -185,9 +190,12 @@ def _smoke_body(
 class CandidateBuilder:
     """Builds a structurally exact synthetic candidate plus its manifest."""
 
-    def __init__(self, *, c_two_version: str = C_TWO_VERSION, c3_version: str = C3_VERSION) -> None:
+    def __init__(
+        self, *, c_two_version: str = C_TWO_VERSION, c3_version: str = C3_VERSION, c4_version: str = C4_VERSION,
+    ) -> None:
         self.c_two_version = c_two_version
         self.c3_version = c3_version
+        self.c4_version = c4_version
         self.members: dict[str, bytes] = {}
         self.cli: list[dict[str, Any]] = []
         self.wheels: list[dict[str, Any]] = []
@@ -199,7 +207,7 @@ class CandidateBuilder:
         self.receipt_order: list[dict[str, Any]] = []
         self.wheel_by_row: dict[str, str] = {}
         self.published_listing: dict[str, str] = {}
-        self.cli_by_name: dict[str, dict[str, Any]] = {}
+        self.conduit_by_name: dict[str, dict[str, Any]] = {}
         self.wheel_data: dict[str, bytes] = {}
         self._build()
 
@@ -222,7 +230,8 @@ class CandidateBuilder:
         for target in CLI_TARGETS:
             entry = self._put(_cli_name(target), f"cli-bytes-{target}".encode())
             self.cli.append(entry)
-            self.cli_by_name[entry["name"]] = entry
+            conduit = self._put(_conduit_name(target), f"conduit-bytes-{target}".encode())
+            self.conduit_by_name[conduit["name"]] = conduit
         for target in CLI_TARGETS:
             for python in PYTHONS_BY_TARGET[target]:
                 name = _wheel_name(target, python, self.c_two_version)
@@ -268,6 +277,8 @@ class CandidateBuilder:
         for name, data in (
             ("c3-installer.sh", b"#!/bin/sh\n# unix installer\n"),
             ("c3-installer.ps1", b"# windows installer\n"),
+            ("c4-installer.sh", b"#!/bin/sh\n# conduit installer\n"),
+            ("c4-installer.ps1", b"# windows conduit installer\n"),
         ):
             self.installers.append(self._put(name, data))
 
@@ -293,6 +304,7 @@ class CandidateBuilder:
             "pull_request_head_sha": None,
             "c_two_version": self.c_two_version,
             "c3_version": self.c3_version,
+            "c4_version": self.c4_version,
             "java_version": JAVA_VERSION,
             "fastdb_version": FASTDB_VERSION,
             "fastdb_source_rev": FASTDB_SOURCE_REV,
@@ -322,7 +334,7 @@ class CandidateBuilder:
         # 35 executed ABI rows: installed-wheel-smoke receipts bound to rows.
         for target in CLI_TARGETS:
             for python in PYTHONS_BY_TARGET[target]:
-                cli = self.cli_by_name[_cli_name(target)]
+                conduit = self.conduit_by_name[_conduit_name(target)]
                 ctwo_name = self.wheel_by_row[f"{target}/{python}"]
                 ctwo_data = self.wheel_data[ctwo_name]
                 if target in SDIST_MODE_TARGETS:
@@ -360,10 +372,10 @@ class CandidateBuilder:
                     artifacts=[
                         fastdb_artifact,
                         _wheel_entry(ctwo_name, ctwo_data, "c-two", self.c_two_version),
-                        {"name": cli["name"], "sha256": cli["sha256"], "bytes": cli["bytes"]},
+                        {"name": conduit["name"], "sha256": conduit["sha256"], "bytes": conduit["bytes"]},
                     ],
                     c_two_version=self.c_two_version,
-                    c3_version=self.c3_version,
+                    c4_version=self.c4_version,
                 )
                 receipt["row"] = {"target": target, "python": python,
                                   "fastdb_mode": decision["mode"]}
@@ -374,7 +386,7 @@ class CandidateBuilder:
         # 6 lifecycle smokes on the cp312 wheel of each target (no decision
         # binding: the plain smoke helper records only the consumed entries).
         for target in CLI_TARGETS:
-            cli = self.cli_by_name[_cli_name(target)]
+            conduit = self.conduit_by_name[_conduit_name(target)]
             ctwo_name = self.wheel_by_row[f"{target}/3.12"]
             retained = self.retained_fastdb[target]
             fastdb_artifact = {"name": retained["name"], "sha256": retained["sha256"],
@@ -384,15 +396,15 @@ class CandidateBuilder:
                 artifacts=[
                     fastdb_artifact,
                     _wheel_entry(ctwo_name, self.wheel_data[ctwo_name], "c-two", self.c_two_version),
-                    {"name": cli["name"], "sha256": cli["sha256"], "bytes": cli["bytes"]},
+                    {"name": conduit["name"], "sha256": conduit["sha256"], "bytes": conduit["bytes"]},
                 ],
                 c_two_version=self.c_two_version,
-                c3_version=self.c3_version,
+                c4_version=self.c4_version,
             ))
 
         # Windows standard-user lifecycle/cleanup, ordinary + wrapper.
         for target in WINDOWS_TARGETS:
-            windows_cli = self.cli_by_name[_cli_name(target)]
+            windows_conduit = self.conduit_by_name[_conduit_name(target)]
             windows_ctwo = self.wheel_by_row[f"{target}/3.12"]
             retained = self.retained_fastdb[target]
             standard = _smoke_body(
@@ -402,11 +414,11 @@ class CandidateBuilder:
                      "bytes": retained["bytes"], "distribution": "fastdb4py",
                      "version": FASTDB_VERSION},
                     _wheel_entry(windows_ctwo, self.wheel_data[windows_ctwo], "c-two", self.c_two_version),
-                    {"name": windows_cli["name"], "sha256": windows_cli["sha256"],
-                     "bytes": windows_cli["bytes"]},
+                    {"name": windows_conduit["name"], "sha256": windows_conduit["sha256"],
+                     "bytes": windows_conduit["bytes"]},
                 ],
                 c_two_version=self.c_two_version,
-                c3_version=self.c3_version,
+                c4_version=self.c4_version,
             )
             self._record_receipt(f"standard-user-{target}.json", standard)
             self._record_receipt(f"standard-user-{target}.json.wrapper.json", {
@@ -445,10 +457,10 @@ class CandidateBuilder:
                      "sha256": _sha(b"isolated-wheel"), "distribution": "c-two",
                      "version": self.c_two_version},
                     {**linux_retained, "distribution": "fastdb4py", "version": FASTDB_VERSION},
-                    self.cli_by_name["c3-x86_64-unknown-linux-gnu"],
+                    self.conduit_by_name["c4-x86_64-unknown-linux-gnu"],
                 ],
                 c_two_version=self.c_two_version,
-                c3_version=self.c3_version,
+                c4_version=self.c4_version,
             ),
             "checks": ["build from extracted contents", "standalone import"],
             "fastdb": {"mode": "wheel", "filename": linux_retained["name"],
@@ -459,6 +471,7 @@ class CandidateBuilder:
         self.members.pop(name, None)
         self.members.pop(f"{name}.sha256", None)
         self.cli[:] = [e for e in self.cli if e["name"] != name]
+        self.conduit_by_name.pop(name, None)
         self.wheels[:] = [e for e in self.wheels if e["name"] != name]
         self.sdist[:] = [e for e in self.sdist if e["name"] != name]
         self.fastdb_proof[:] = [e for e in self.fastdb_proof if e["name"] != name]
@@ -475,6 +488,7 @@ class CandidateBuilder:
             "meta": {
                 "c_two_version": self.c_two_version,
                 "c3_version": self.c3_version,
+                "c4_version": self.c4_version,
                 "java_version": JAVA_VERSION,
                 "fastdb_version": FASTDB_VERSION,
                 "fastdb_source_rev": FASTDB_SOURCE_REV,
@@ -482,7 +496,7 @@ class CandidateBuilder:
                 "pr_head_sha": "",
             },
             "counts": {
-                "cli": len(self.cli), "wheels": len(self.wheels),
+                "cli": len(self.cli), "conduit": len(self.conduit_by_name), "wheels": len(self.wheels),
                 "sdist": len(self.sdist), "fastdb_proof": len(self.fastdb_proof),
                 "java": len(self.java),
                 "installers": len(self.installers),
@@ -490,6 +504,7 @@ class CandidateBuilder:
                 "receipts": len(receipts),
             },
             "cli": self.cli,
+            "conduit": list(self.conduit_by_name.values()),
             "wheels": self.wheels,
             "java": self.java,
             "sdist": self.sdist,
@@ -664,7 +679,7 @@ class World:
         context_names = (
             "rc-context.json", "rc-fastdb-public.json", "fastdb-sdist.json",
             "fastdb-LICENSE", "fastdb-THIRD_PARTY_NOTICES.txt",
-            builder.fastdb_sdist_name, "c3-installer.sh", "c3-installer.ps1",
+            builder.fastdb_sdist_name, *promote.EXPECTED_INSTALLER_NAMES,
         )
         context_members = {
             name: builder.members[name]
@@ -843,7 +858,7 @@ def run_prepare(
     body = tmp_path / "release-body.md"
     argv = ["prepare", "--target", target,
             "--download-dir", str(download_dir), "--plan-output", str(plan)]
-    if target == "github-release":
+    if target in ("github-release", "conduit-github-release"):
         argv += ["--release-body-output", str(body)]
     argv += ["--candidate-run-id", str(candidate_run_id)]
     argv += extra or []
@@ -1178,6 +1193,7 @@ def test_happy_path_github_release_plan(tmp_path: Path, environment) -> None:
     plan = json.loads(plan_path.read_text())
     assert plan["schema"] == "c-two.release-promotion-plan.v1"
     assert plan["versions"] == {"c_two_version": C_TWO_VERSION, "c3_version": C3_VERSION,
+                                "c4_version": C4_VERSION,
                                 "java_version": JAVA_VERSION,
                                 "fastdb_version": FASTDB_VERSION,
                                 "fastdb_source_rev": FASTDB_SOURCE_REV}
@@ -1210,6 +1226,82 @@ def test_happy_path_github_release_plan(tmp_path: Path, environment) -> None:
     assert "debug c3 build" in body
     assert api.paths
     assert all(path.startswith("/repos/") for path in api.paths)
+
+
+@pytest.mark.parametrize("version,prerelease", [("0.1.0", False), (C4_VERSION, True)])
+def test_conduit_plan_has_only_c4_assets_and_never_checks_latest(
+    tmp_path, environment, version, prerelease,
+):
+    world = World(candidate=CandidateBuilder(c4_version=version))
+    world.set_source_runs(_run(201, "Source Validation"))
+    api = environment(world)
+    summary = tmp_path / "summary.md"
+    code, plan_path, body_path = run_prepare(
+        tmp_path, target="conduit-github-release", extra=["--summary-output", str(summary)],
+    )
+    assert code == 0
+    plan = json.loads(plan_path.read_text())
+    release = plan["conduit_github_release"]
+    assert plan["versions"]["c4_version"] == version
+    assert plan["channels"]["c4_prerelease"] is prerelease
+    assert release["tag"] == f"c4-v{version}"
+    assert release["title"] == f"c4 {version}"
+    assert release["prerelease"] is prerelease
+    assert release["make_latest"] is False
+    assert release["action"] == "upload"
+    assert not any(path.endswith("/releases/latest") for path in api.paths)
+    binaries = {_conduit_name(target) for target in CLI_TARGETS}
+    expected = binaries | {f"{name}.sha256" for name in binaries} | {
+        "c4-installer.sh", "c4-installer.ps1", "rc-manifest.json",
+    }
+    assert {entry["name"] for entry in release["assets"]} == expected
+    staging = tmp_path / "candidate-download" / "staging"
+    assert {path.name for path in staging.iterdir()} == expected
+    for entry in release["assets"]:
+        assert entry["sha256"] == _sha((staging / entry["name"]).read_bytes())
+    body = body_path.read_text(encoding="utf-8")
+    for text in (
+        f"/c4-installer.sh | sh -s -- --version {version}", f"-Version {version}",
+        "no FastDB dependency", "Latest release remains assigned to c3", "Windows 11 ARM64",
+        SOURCE_SHA, plan["manifest_sha256"], plan["candidate_run"]["url"],
+        plan["source_validation"]["run_url"], plan["source_validation"]["tree_sha"],
+    ):
+        assert text in body
+    assert "Make latest: `False`" in summary.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("problem,error", [
+    ("moved-tag", "refusing to move an existing tag"),
+    ("draft", "is a draft"),
+    ("channel", "has prerelease=False"),
+    ("foreign", "carries foreign assets"),
+    ("changed", "already exists with different bytes"),
+    (None, None),
+])
+def test_conduit_existing_release_is_bound_to_source_channel_and_bytes(problem, error):
+    world = _default_world()
+    api = FakeApi(world)
+    tag, title = f"c4-v{C4_VERSION}", f"c4 {C4_VERSION}"
+    name = _conduit_name(CLI_TARGETS[0])
+    payload = b"same asset"
+    world.tag_refs[tag] = {"object": {"sha": OTHER_SHA if problem == "moved-tag" else SOURCE_SHA,
+                                      "type": "commit"}}
+    world.releases[tag] = {
+        "name": title, "draft": problem == "draft", "prerelease": problem != "channel",
+        "assets": [{"name": "c3-installer.sh" if problem == "foreign" else name, "id": 5001}],
+    }
+    world.release_asset_bytes[5001] = b"different asset" if problem == "changed" else payload
+    assets = [{"name": name, "sha256": _sha(payload)}]
+    kwargs = {"prerelease": True, "tag_prefix": promote.CONDUIT_TAG_PREFIX}
+    if error:
+        with pytest.raises(promote.PromotionError, match=error):
+            promote.github_release_state(api, tag, title, SOURCE_SHA, assets, **kwargs)
+    else:
+        release = promote.github_release_state(api, tag, title, SOURCE_SHA, assets, **kwargs)
+        assert release["action"] == "none"
+        assert release["assets"][0]["disposition"] == "verified-existing"
+        assert release["make_latest"] is False
+    assert not any(path.endswith("/releases/latest") for path in api.paths)
 
 
 def test_c_two_wheels_still_require_a_single_target() -> None:
@@ -1317,7 +1409,7 @@ def test_wheel_rows_must_cover_the_exact_35_row_matrix(tmp_path: Path, environme
 
 
 @pytest.mark.parametrize("mutation", [
-    "missing-cli", "missing-wheel", "wrong-platform", "python-3.10", "missing-fastdb-proof",
+    "missing-cli", "missing-conduit", "missing-wheel", "wrong-platform", "python-3.10", "missing-fastdb-proof",
     "wrong-fastdb-platform", "wrong-fastdb-abi", "missing-fastdb-receipt", "renamed-fastdb-receipt",
     "missing-smoke", "missing-standard-user", "missing-wrapper", "missing-abi",
 ])
@@ -1327,6 +1419,7 @@ def test_windows_arm64_inventory_deviations_fail_closed(tmp_path, environment, c
     wheel = builder.wheel_by_row[f"{target}/3.11"]
     missing = {
         "missing-cli": _cli_name(target), "missing-wheel": wheel,
+        "missing-conduit": _conduit_name(target),
         "missing-fastdb-proof": _fastdb_wheel_name(target, "3.12"),
         "missing-fastdb-receipt": f"fastdb-{target}.json",
         "missing-smoke": f"smoke-{target}.json", "missing-standard-user": f"standard-user-{target}.json",
@@ -1368,6 +1461,8 @@ def test_windows_arm64_inventory_deviations_fail_closed(tmp_path, environment, c
     code, plan, _ = run_prepare(tmp_path)
     assert code == 1 and not plan.exists()
     error = capsys.readouterr().err
+    if mutation == "missing-conduit":
+        assert "conduit inventory" in error
     if mutation == "wrong-platform":
         assert "duplicate wheel row" in error
     elif mutation == "python-3.10":
@@ -1414,8 +1509,7 @@ def test_inventory_and_manifest_deviations_fail_closed(
         manifest["fastdb_proof"] = [
             entry for entry in manifest["fastdb_proof"] if entry["name"] != "fastdb-LICENSE"]
     elif mutation == "missing-installers":
-        for name in ("c3-installer.sh", "c3-installer.ps1"):
-            builder.drop_member(name)
+        builder.drop_member("c4-installer.ps1")
     elif mutation == "manifest-digest-lies":
         manifest["wheels"][3]["sha256"] = _digest("0")
     elif mutation == "receipt-counts-tampered":
@@ -1822,6 +1916,61 @@ def _simulate_staging_roundtrip(tmp_path: Path, destination: Path) -> None:
         target.write_bytes(file.read_bytes())
 
 
+@pytest.mark.parametrize("version,prerelease", [("0.1.0", "false"), (C4_VERSION, "true")])
+@pytest.mark.parametrize("draft_exists", [False, True])
+def test_conduit_publish_checks_all_release_pages_and_leaves_latest_to_c3(
+    tmp_path, version, prerelease, draft_exists,
+):
+    workflow = _workflow_text("conduit-release.yml")
+    create = _extract_step(workflow, "Create the release when the plan says it is missing")
+    upload = _extract_step(workflow, "Upload the verified candidate bytes as release assets")
+    assert create["if"] == "needs.prepare.outputs.release_exists == 'false'"
+    tag = f"c4-v{version}"
+    pages = [[{"tag_name": "c3-v1.0.0"}], [{"tag_name": tag, "draft": True}] if draft_exists else []]
+    bin_dir = tmp_path / "bin"
+    env = shell_environment(bin_dir)
+    gh = bin_dir / "gh"
+    gh.write_bytes(_FAKE_GH.encode("utf-8"))
+    gh.chmod(0o755)
+    log = tmp_path / "gh.log"
+    env.update({
+        "GH_LOG": str(log), "REPO": REPOSITORY, "TAG": tag, "TITLE": f"c4 {version}",
+        "SOURCE_SHA": SOURCE_SHA, "TAG_EXISTS": "false", "PRERELEASE": prerelease,
+        "GH_RELEASES_JSON": json.dumps(pages),
+    })
+    (tmp_path / "release-body.md").write_text("c4 release", encoding="utf-8")
+    (tmp_path / "promotion-plan.json").write_text(json.dumps({
+        "conduit_github_release": {"assets": [
+            {"staged_path": "staging/c4-missing", "disposition": "upload"},
+            {"staged_path": "staging/c4-existing", "disposition": "verified-existing"},
+        ]},
+    }), encoding="utf-8")
+
+    result = subprocess.run(
+        [posix_shell(), "-c", create["run"]], cwd=tmp_path, env=env, capture_output=True,
+        text=True, timeout=30,
+    )
+    calls = [line.split("\0") for line in log.read_text().splitlines()]
+    assert calls[0] == ["api", "--paginate", "--slurp", f"repos/{REPOSITORY}/releases?per_page=100"]
+    if draft_exists:
+        assert result.returncode != 0 and "refusing to create duplicate" in result.stderr
+        assert len(calls) == 1
+        return
+    assert result.returncode == 0, result.stderr
+    assert len(calls) == 2
+    assert calls[1][:3] == ["release", "create", tag]
+    assert "--latest=false" in calls[1] and "--latest" not in calls[1]
+    assert ("--prerelease" in calls[1]) == (prerelease == "true")
+    result = subprocess.run(
+        [posix_shell(), "-c", upload["run"]], cwd=tmp_path, env=env, capture_output=True,
+        text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines()[-1].split("\0") == [
+        "release", "upload", tag, "--repo", REPOSITORY, "staging/c4-missing",
+    ]
+
+
 def test_cli_publish_harness_roundtrip(tmp_path: Path, environment) -> None:
     """Drive the workflow's actual publish shell against a fake gh after
     simulating the GitHub artifact roundtrip; a partial existing release
@@ -2059,6 +2208,7 @@ def test_candidate_gate_rejects_push_events():
 
 @pytest.mark.parametrize("workflow_name,group,collection,relative", [
     ("cli-release.yml", "github_release", "assets", "staging/c3-test"),
+    ("conduit-release.yml", "conduit_github_release", "assets", "staging/c4-test"),
     ("python-package-release.yml", "pypi", "files", "staging/dist/c_two-test.whl"),
 ])
 def test_publish_rechecks_downloaded_staging_bytes(tmp_path, workflow_name, group, collection, relative):
@@ -2069,7 +2219,9 @@ def test_publish_rechecks_downloaded_staging_bytes(tmp_path, workflow_name, grou
     path.write_bytes(b"tested bytes")
     entry = {"staged_path": relative, "bytes": path.stat().st_size,
              "sha256": _sha(path.read_bytes()), "disposition": "upload"}
-    (tmp_path / "promotion-plan.json").write_text(json.dumps({group: {collection: [entry]}}))
+    (tmp_path / "promotion-plan.json").write_text(json.dumps({
+        group: {collection: [entry], "action": "upload", "make_latest": False},
+    }))
     command = [posix_shell(), "-euo", "pipefail", "-c", step["run"]]
     env = shell_environment(tmp_path / "bin")
     assert subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, timeout=30).returncode == 0
@@ -2089,6 +2241,8 @@ def test_provisioning_receipt_must_derive_from_the_retained_source(tmp_path, env
 
 @pytest.mark.parametrize("workflow,target,step_name,group", [
     ("cli-release.yml", "github-release", "Verify the tested candidate and stage release bytes", "github_release"),
+    ("conduit-release.yml", "conduit-github-release", "Verify the tested candidate and stage release bytes",
+     "conduit_github_release"),
     ("python-package-release.yml", "pypi", "Verify the tested candidate and stage distribution files", "pypi"),
 ])
 def test_prepare_summary_exposes_plan_before_environment_approval(
@@ -2146,7 +2300,7 @@ def test_prerelease_candidate_promotes_to_prerelease_channels(
     code, plan_path, body_path = run_prepare(tmp_path, target="github-release")
     assert code == 0
     plan = json.loads(plan_path.read_text())
-    assert plan["channels"] == {"c_two_prerelease": True, "c3_prerelease": True}
+    assert plan["channels"] == {"c_two_prerelease": True, "c3_prerelease": True, "c4_prerelease": True}
     release = plan["github_release"]
     assert release["tag"] == "c3-v0.9.0-rc.1"
     assert release["title"] == "c3 0.9.0-rc.1"
@@ -2163,7 +2317,7 @@ def test_prerelease_candidate_promotes_to_prerelease_channels(
     code, pypi_plan_path, _ = run_prepare(pypi_dir, target="pypi")
     assert code == 0
     pypi_plan = json.loads(pypi_plan_path.read_text())
-    assert pypi_plan["channels"] == {"c_two_prerelease": True, "c3_prerelease": True}
+    assert pypi_plan["channels"] == {"c_two_prerelease": True, "c3_prerelease": True, "c4_prerelease": True}
     assert pypi_plan["pypi"]["version"] == "0.13.0rc1"
     assert pypi_plan["pypi"]["prerelease"] is True
     assert len(pypi_plan["pypi"]["files"]) == 36
@@ -2225,13 +2379,16 @@ def test_existing_github_release_draft_or_channel_mismatch_fails_closed(
     ("abi-x86_64-unknown-linux-gnu-3.12.json",
      lambda p: p["artifacts"][1].update(version="0.5.9")),
     ("abi-x86_64-unknown-linux-gnu-3.12.json",
-     lambda p: p.update(cli_version="c3 0.1.9")),
+     lambda p: p.update(conduit_version="c4 0.1.9")),
     ("smoke-x86_64-unknown-linux-gnu.json",
      lambda p: p["checks"][0]["versions"].update({"c-two": "0.5.9"})),
+    ("smoke-x86_64-unknown-linux-gnu.json",
+     lambda p: p.update(conduit_version="c3 0.1.0-rc.1")),
+    (f"standard-user-{WINDOWS_ARM64_TARGET}.json", lambda p: p.pop("conduit_version")),
     ("sdist-inspect.json",
      lambda p: p["project"].update(version="0.5.9")),
     ("sdist-proof.json",
-     lambda p: p["lifecycle"].update(cli_version="c3 0.1.9")),
+     lambda p: p["lifecycle"].update(conduit_version="c4 0.1.9")),
     ("sdist-proof.json",
      lambda p: p["lifecycle"]["artifacts"][0].update(version="0.5.9")),
 ])

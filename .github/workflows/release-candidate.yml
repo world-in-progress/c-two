@@ -2,7 +2,7 @@ name: Release Candidate
 
 # BUILD-AND-VALIDATE ONLY release-candidate pipeline (step 1 of the release
 # plan). It never publishes: no secrets, no registry upload, read-only
-# contents permission. It retains the exact CLI binaries, wheels, sdist and Java packages
+# contents permission. It retains the exact c3 and c4 binaries, wheels, sdist and Java packages
 # with SHA-256 sidecars plus source-bound receipts (rc-manifest.json) so a
 # later exact-run promotion can reuse the tested bytes without rebuilding.
 #
@@ -53,6 +53,7 @@ jobs:
       source_sha: ${{ steps.versions.outputs.source_sha }}
       c_two_version: ${{ steps.versions.outputs.c_two_version }}
       c3_version: ${{ steps.versions.outputs.c3_version }}
+      c4_version: ${{ steps.versions.outputs.c4_version }}
       java_version: ${{ steps.versions.outputs.java_version }}
       fastdb_version: ${{ steps.fastdb.outputs.version }}
       fastdb_source_rev: ${{ steps.fastdb.outputs.source_rev }}
@@ -151,6 +152,10 @@ jobs:
           test -f cli/install-c3.ps1
           cp cli/install-c3.sh c3-installer.sh
           cp cli/install-c3.ps1 c3-installer.ps1
+          test -x conduit/install-c4.sh
+          test -f conduit/install-c4.ps1
+          cp conduit/install-c4.sh c4-installer.sh
+          cp conduit/install-c4.ps1 c4-installer.ps1
 
       - name: Record candidate context and versions
         id: versions
@@ -162,7 +167,7 @@ jobs:
           import json, os, pathlib, sys
           sys.path.insert(0, ".github/scripts")
           import release_candidate
-          c_two_version, cli_version, java_version = release_candidate.read_repo_versions(pathlib.Path("."))
+          c_two_version, cli_version, conduit_version, java_version = release_candidate.read_repo_versions(pathlib.Path("."))
           source_sha = os.environ["GITHUB_SHA"]
           context = {
               "schema": "c-two.release-candidate.context.v2",
@@ -171,6 +176,7 @@ jobs:
               "ref": os.environ.get("GITHUB_REF", ""),
               "c_two_version": c_two_version,
               "c3_version": cli_version,
+              "c4_version": conduit_version,
               "java_version": java_version,
               "fastdb_version": os.environ["FASTDB_VERSION"],
               "fastdb_source_rev": os.environ["FASTDB_SOURCE_REV"],
@@ -181,6 +187,7 @@ jobs:
               output.write(f"source_sha={source_sha}\n")
               output.write(f"c_two_version={context['c_two_version']}\n")
               output.write(f"c3_version={cli_version}\n")
+              output.write(f"c4_version={conduit_version}\n")
               output.write(f"java_version={java_version}\n")
           print(f"source sha {source_sha}")
           PY
@@ -191,7 +198,7 @@ jobs:
               rc-context.json rc-fastdb-public.json fastdb-sdist.json \
               fastdb4py-*.tar.gz \
               fastdb-LICENSE fastdb-THIRD_PARTY_NOTICES.txt \
-              c3-installer.sh c3-installer.ps1
+              c3-installer.sh c3-installer.ps1 c4-installer.sh c4-installer.ps1
 
       - uses: actions/upload-artifact@v4
         with:
@@ -213,9 +220,13 @@ jobs:
             c3-installer.sh.sha256
             c3-installer.ps1
             c3-installer.ps1.sha256
+            c4-installer.sh
+            c4-installer.sh.sha256
+            c4-installer.ps1
+            c4-installer.ps1.sha256
 
-  # Each target owns its CLI-to-consumer dependencies. The final manifest is
-  # the only all-platform barrier; ARM64 and Windows never wait for macOS CLI.
+  # Each target owns its conduit-to-consumer dependencies. The final manifest is
+  # the only all-platform barrier; ARM64 and Windows never wait for macOS builds.
   native:
     needs: context
     name: native (${{ matrix.target }})
@@ -448,7 +459,7 @@ jobs:
 
       # Inventory binds the exact source sha, versions, and per-artifact
       # SHA-256 digests; enforces the exact 35-row platform/ABI set with
-      # wheel/CLI hash cross-binding against the retained bytes and the
+      # wheel/conduit hash cross-binding against the retained bytes and the
       # verified published FastDB metadata; requires every receipt with a
       # status to be passing (no "skipped" rows); and keeps FastDB proof
       # inputs — including their license evidence — out of product counts.
@@ -464,24 +475,32 @@ jobs:
             --ref "${{ github.ref }}" \
             --meta "c_two_version=${{ needs.context.outputs.c_two_version }}" \
             --meta "c3_version=${{ needs.context.outputs.c3_version }}" \
+            --meta "c4_version=${{ needs.context.outputs.c4_version }}" \
             --meta "java_version=${{ needs.context.outputs.java_version }}" \
             --meta "fastdb_version=${{ needs.context.outputs.fastdb_version }}" \
             --meta "fastdb_source_rev=${{ needs.context.outputs.fastdb_source_rev }}" \
             --meta "fastdb_sdist_sha256=${{ needs.context.outputs.fastdb_sdist_sha256 }}" \
             --expect-cli 6 \
+            --expect-conduit 6 \
             --expect-wheels 35 \
             --expect-sdist 1 \
             --expect-java 4 \
             --java-prefix "c-two-sdk-${{ needs.context.outputs.java_version }}" \
             --expect-java-version "${{ needs.context.outputs.java_version }}" \
             --expect-fastdb-proof 9 \
-            --expect-installers 2 \
+            --expect-installers 4 \
             --require-cli-name c3-x86_64-unknown-linux-gnu \
             --require-cli-name c3-aarch64-unknown-linux-gnu \
             --require-cli-name c3-aarch64-apple-darwin \
             --require-cli-name c3-x86_64-apple-darwin \
             --require-cli-name c3-x86_64-pc-windows-msvc.exe \
             --require-cli-name c3-aarch64-pc-windows-msvc.exe \
+            --require-conduit-name c4-x86_64-unknown-linux-gnu \
+            --require-conduit-name c4-aarch64-unknown-linux-gnu \
+            --require-conduit-name c4-aarch64-apple-darwin \
+            --require-conduit-name c4-x86_64-apple-darwin \
+            --require-conduit-name c4-x86_64-pc-windows-msvc.exe \
+            --require-conduit-name c4-aarch64-pc-windows-msvc.exe \
             --wheel-prefix "c_two-${{ needs.context.outputs.c_two_version }}-" \
             --expect-wheel-name c_two \
             --expect-wheel-version "${{ needs.context.outputs.c_two_version }}" \

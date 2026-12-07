@@ -51,9 +51,13 @@ CLI_TARGETS = (
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
 )
+CONDUIT_TARGETS = CLI_TARGETS
 WINDOWS_TARGETS = ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
 EXPECTED_CLI_NAMES = tuple(
     f"c3-{target}{'.exe' if target in WINDOWS_TARGETS else ''}" for target in CLI_TARGETS
+)
+EXPECTED_CONDUIT_NAMES = tuple(
+    f"c4-{target}{'.exe' if target in WINDOWS_TARGETS else ''}" for target in CONDUIT_TARGETS
 )
 EXPECTED_PYTHONS = ("3.10", "3.11", "3.12", "3.13", "3.14", "3.14t")
 # Advertised row -> exact tag pair. A free-threaded 3.14t wheel is
@@ -82,7 +86,9 @@ EXPECTED_RECEIPT_PREFIX_COUNTS = {
 }
 # Installers are retained by the candidate under their canonical release
 # asset names; the promotion publishes those exact bytes under the same names.
-EXPECTED_INSTALLER_NAMES = ("c3-installer.sh", "c3-installer.ps1")
+EXPECTED_C3_INSTALLER_NAMES = ("c3-installer.sh", "c3-installer.ps1")
+EXPECTED_C4_INSTALLER_NAMES = ("c4-installer.sh", "c4-installer.ps1")
+EXPECTED_INSTALLER_NAMES = (*EXPECTED_C3_INSTALLER_NAMES, *EXPECTED_C4_INSTALLER_NAMES)
 FASTDB_LICENSE_ASSETS = ("fastdb-LICENSE", "fastdb-THIRD_PARTY_NOTICES.txt")
 FASTDB_CORE_VERSION = "0.4.0"
 FASTDB_SOURCE_REV = "af2790068d87d34f19061cb02f4d1c0e7ba224d0"
@@ -91,6 +97,7 @@ STANDARD_USER_WRAPPER_SCHEMA = "c-two.standard-user-wrapper.v1"
 SDIST_INSPECT_SCHEMA = "c-two.release-candidate.sdist-inspection.v1"
 SDIST_PROOF_SCHEMA = "c-two.release-candidate.sdist-proof.v1"
 TAG_PREFIX = "c3-v"
+CONDUIT_TAG_PREFIX = "c4-v"
 SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -285,17 +292,18 @@ def verify_manifest_binding(
              f"rc-manifest ref {manifest.get('ref')!r} is not {EXPECT_REF}")
     meta = manifest.get("meta")
     _require(isinstance(meta, dict), "rc-manifest meta is missing")
-    for key in ("c_two_version", "c3_version", "java_version", "fastdb_version",
+    for key in ("c_two_version", "c3_version", "c4_version", "java_version", "fastdb_version",
                 "fastdb_source_rev", "fastdb_sdist_sha256"):
         _require(isinstance(meta.get(key), str) and meta[key], f"rc-manifest meta.{key} is missing")
     _require(meta.get("fastdb_source_rev") == FASTDB_SOURCE_REV,
              "rc-manifest FastDB source differs from the verified source pair")
     _require(meta["fastdb_version"] == FASTDB_CORE_VERSION,
              "rc-manifest FastDB version differs from the pinned release")
-    c_two_version, c3_version = meta["c_two_version"], meta["c3_version"]
+    c_two_version, c3_version, c4_version = (meta[key] for key in ("c_two_version", "c3_version", "c4_version"))
     try:
         rc_helper.validate_c_two_version(c_two_version)
         rc_helper.validate_c3_version(c3_version)
+        rc_helper.validate_c4_version(c4_version)
     except rc_helper.HelperError as error:
         raise PromotionError(str(error)) from error
 
@@ -327,6 +335,7 @@ def verify_manifest_binding(
         return entries
 
     cli = rehash(manifest.get("cli"), "cli")
+    conduit = rehash(manifest.get("conduit"), "conduit")
     wheels = rehash(manifest.get("wheels"), "wheels")
     sdist = rehash(manifest.get("sdist"), "sdist")
     fastdb_proof = rehash(manifest.get("fastdb_proof"), "fastdb_proof")
@@ -344,6 +353,9 @@ def verify_manifest_binding(
     _require({entry["name"] for entry in cli} == set(EXPECTED_CLI_NAMES),
              f"CLI inventory is not exactly {sorted(EXPECTED_CLI_NAMES)}: "
              f"{sorted(entry['name'] for entry in cli)}")
+    _require({entry["name"] for entry in conduit} == set(EXPECTED_CONDUIT_NAMES),
+             f"conduit inventory is not exactly {sorted(EXPECTED_CONDUIT_NAMES)}: "
+             f"{sorted(entry['name'] for entry in conduit)}")
     wheel_names = [entry["name"] for entry in wheels]
     _require(len(wheel_names) == len(EXPECTED_ABI_ROWS)
              and len(set(wheel_names)) == len(EXPECTED_ABI_ROWS),
@@ -361,7 +373,7 @@ def verify_manifest_binding(
         raise PromotionError(
             "candidate does not stage the canonical installer assets "
             f"{missing or sorted(installer_names)}; the Release Candidate context job must "
-            "retain c3-installer.sh / c3-installer.ps1 and include them in rc-manifest.json"
+            "retain all c3 and c4 installers and include them in rc-manifest.json"
         )
     proof_names = {entry["name"] for entry in fastdb_proof}
     _require(len(proof_names) == 9,
@@ -377,6 +389,7 @@ def verify_manifest_binding(
 
     counts = manifest.get("counts")
     _require(isinstance(counts, dict), "rc-manifest counts are missing")
+    _require(counts.get("conduit") == len(conduit), "rc-manifest conduit artifact count mismatch")
     _require(counts.get("java") == len(java), "rc-manifest Java artifact count mismatch")
     _require(counts.get("receipts_by_prefix") == EXPECTED_RECEIPT_PREFIX_COUNTS,
              f"receipt prefix counts {counts.get('receipts_by_prefix')!r} do not match "
@@ -403,6 +416,7 @@ def verify_manifest_binding(
              f"rc-context ref {context.get('ref')!r} is not {EXPECT_REF}")
     _require(context.get("c_two_version") == c_two_version, "rc-context c_two_version mismatch")
     _require(context.get("c3_version") == c3_version, "rc-context c3_version mismatch")
+    _require(context.get("c4_version") == c4_version, "rc-context c4_version mismatch")
     _require(context.get("java_version") == meta["java_version"], "rc-context java_version mismatch")
     _require(context.get("fastdb_version") == meta["fastdb_version"],
              "rc-context fastdb_version mismatch")
@@ -412,7 +426,7 @@ def verify_manifest_binding(
              "rc-context records a pull_request_head_sha; only main dispatch candidates "
              "are promotable")
     versions = {"c_two_version": c_two_version, "c3_version": c3_version,
-                "java_version": meta["java_version"],
+                "c4_version": c4_version, "java_version": meta["java_version"],
                 "fastdb_version": meta["fastdb_version"],
                 "fastdb_source_rev": meta["fastdb_source_rev"]}
     return versions
@@ -572,12 +586,32 @@ def _verify_windows_architecture(receipt_name: str, payload: dict[str, Any], pyt
                  f"{receipt_name} lacks native PE evidence for {name}")
 
 
+def _bind_conduit_artifact(
+    receipt_name: str, payload: dict[str, Any], manifest: dict[str, Any], conduit_name: str,
+) -> None:
+    conduit = _receipt_artifact(
+        receipt_name, payload.get("artifacts"),
+        lambda entry: str(entry.get("name", "")).startswith("c4-"), "c4 executable")
+    _require(conduit.get("name") == conduit_name,
+             f"receipt {receipt_name} conduit artifact {conduit.get('name')!r} is not {conduit_name}")
+    inventory = {entry["name"]: entry["sha256"] for entry in manifest["conduit"]}
+    _require(conduit_name in inventory and inventory[conduit_name] == conduit.get("sha256"),
+             f"receipt {receipt_name} conduit bytes do not match the retained {conduit_name}")
+    expected_version = f"c4 {manifest['meta']['c4_version']}"
+    _require(payload.get("conduit_version") == expected_version,
+             f"receipt {receipt_name} conduit_version {payload.get('conduit_version')!r} "
+             f"does not match {expected_version!r}")
+    if conduit_name.endswith("-pc-windows-msvc.exe"):
+        _verify_windows_architecture(receipt_name, payload,
+                                     "win-arm64" if "aarch64" in conduit_name else "win-amd64")
+
+
 def _bind_smoke_artifacts(
     receipt_name: str, payload: dict[str, Any], manifest: dict[str, Any],
-    context: dict[str, Any], *, cli_name: str | None, wheel_name: str | None,
+    context: dict[str, Any], *, conduit_name: str, wheel_name: str | None,
     decision: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Bind a lifecycle receipt's wheel/CLI/FastDB artifact entries to retained bytes.
+    """Bind a lifecycle receipt's wheel/conduit/FastDB artifact entries to retained bytes.
 
     ABI-row receipts (and the sdist proof) carry an explicit FastDB decision;
     plain smoke receipts record only the consumed artifact entry, which must
@@ -602,22 +636,7 @@ def _bind_smoke_artifacts(
     if wheel_name is not None:
         _require(ctwo.get("name") == wheel_name,
                  f"receipt {receipt_name} consumed wheel {ctwo.get('name')!r}, expected {wheel_name}")
-    if cli_name is not None:
-        cli = _receipt_artifact(
-            receipt_name, artifacts,
-            lambda entry: str(entry.get("name", "")).startswith("c3-"), "c3 executable")
-        _require(cli.get("name") == cli_name,
-                 f"receipt {receipt_name} CLI artifact {cli.get('name')!r} is not {cli_name}")
-        cli_inventory = {entry["name"]: entry["sha256"] for entry in manifest["cli"]}
-        _require(cli_inventory.get(cli_name) == cli.get("sha256"),
-                 f"receipt {receipt_name} CLI bytes do not match the retained {cli_name}")
-        expected_cli_version = f"c3 {manifest['meta']['c3_version']}"
-        _require(payload.get("cli_version") == expected_cli_version,
-                 f"receipt {receipt_name} cli_version {payload.get('cli_version')!r} "
-                 f"does not match {expected_cli_version!r}")
-        if cli_name.endswith("-pc-windows-msvc.exe"):
-            _verify_windows_architecture(receipt_name, payload,
-                                         "win-arm64" if "aarch64" in cli_name else "win-amd64")
+    _bind_conduit_artifact(receipt_name, payload, manifest, conduit_name)
     if decision is not None:
         _validate_fastdb_decision(receipt_name, decision, context)
         if decision["mode"] == "wheel":
@@ -704,8 +723,6 @@ def verify_candidate_receipts(
                      f"FastDB proof wheel {name} does not support the cp312 target {target}")
 
     c_two_version = manifest["meta"]["c_two_version"]
-    c3_version = manifest["meta"]["c3_version"]
-    expected_cli_version = f"c3 {c3_version}"
 
     # 35 executed ABI rows: installed-wheel-smoke receipts bound to their row.
     rows: dict[tuple[str, str], str] = {}
@@ -735,7 +752,7 @@ def verify_candidate_receipts(
         decision = payload.get("fastdb")
         ctwo = _bind_smoke_artifacts(
             path.name, payload, manifest, context,
-            cli_name=f"c3-{key[0]}{'.exe' if key[0] in WINDOWS_TARGETS else ''}",
+            conduit_name=f"c4-{key[0]}{'.exe' if key[0] in WINDOWS_TARGETS else ''}",
             wheel_name=wheel_by_row[f"{key[0]}/{key[1]}"],
             decision=decision,
         )
@@ -765,7 +782,7 @@ def verify_candidate_receipts(
         _verify_lifecycle_cleanup(receipt_name, payload, expected_c_two_version=c_two_version)
         _bind_smoke_artifacts(
             receipt_name, payload, manifest, context,
-            cli_name=f"c3-{target}{'.exe' if target in WINDOWS_TARGETS else ''}",
+            conduit_name=f"c4-{target}{'.exe' if target in WINDOWS_TARGETS else ''}",
             wheel_name=wheel_by_row[f"{target}/3.12"],
         )
 
@@ -784,7 +801,7 @@ def verify_candidate_receipts(
         _verify_lifecycle_cleanup(receipt_name, standard, expected_c_two_version=c_two_version)
         _bind_smoke_artifacts(
             receipt_name, standard, manifest, context,
-            cli_name=f"c3-{target}.exe",
+            conduit_name=f"c4-{target}.exe",
             wheel_name=wheel_by_row[f"{target}/3.12"],
         )
         wrapper = load(receipt_name + ".wrapper.json")
@@ -858,14 +875,7 @@ def verify_candidate_receipts(
     _require(derived.get("version") == c_two_version,
              f"sdist-proof derived wheel version {derived.get('version')!r} does not match "
              f"{c_two_version!r}")
-    _require(lifecycle.get("cli_version") == expected_cli_version,
-             f"sdist-proof lifecycle cli_version {lifecycle.get('cli_version')!r} "
-             f"does not match {expected_cli_version!r}")
-    cli_name = "c3-x86_64-unknown-linux-gnu"
-    cli = _receipt_artifact("sdist-proof", artifacts,
-                           lambda entry: entry.get("name") == cli_name, "retained CLI")
-    expected_cli = next(entry for entry in manifest["cli"] if entry["name"] == cli_name)
-    _require(cli.get("sha256") == expected_cli["sha256"], "sdist-proof CLI bytes differ")
+    _bind_conduit_artifact("sdist-proof lifecycle", lifecycle, manifest, "c4-x86_64-unknown-linux-gnu")
     decision = proof.get("fastdb")
     _validate_fastdb_decision("sdist-proof.json", decision, context)
     fastdb = _receipt_artifact("sdist-proof", artifacts,
@@ -898,47 +908,41 @@ def verify_candidate_receipts(
                  "file nor a receipt-built wheel")
 
 
-def stage_github_release_assets(
-    extraction: Path, manifest: dict[str, Any], staging: Path, staged_root: Path
+def _stage_release_assets(
+    extraction: Path, staging: Path, staged_root: Path, names: list[str],
 ) -> list[dict[str, Any]]:
-    """Stage the release assets: CLI binaries with their sidecars, the canonical
-    installer assets, FastDB license evidence, and the manifest."""
     staging.mkdir(parents=True, exist_ok=True)
     assets: list[dict[str, Any]] = []
-
-    def stage(name: str, with_sidecar: bool = False) -> None:
+    for name in names:
         source = extraction / name
-        sidecar = extraction / _sidecar_name(name)
         _require(source.is_file(), f"missing staged file {name}")
-        if with_sidecar:
-            _require(sidecar.is_file(), f"missing sidecar for staged file {name}")
         target = staging / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(source.read_bytes())
+        shutil.copyfile(source, target)
         assets.append({
             "name": name,
             "staged_path": target.relative_to(staged_root).as_posix(),
             "sha256": rc_helper.sha256_file(target),
             "bytes": target.stat().st_size,
         })
-        if with_sidecar:
-            published_sidecar = staging / _sidecar_name(name)
-            published_sidecar.write_bytes(sidecar.read_bytes())
-            assets.append({
-                "name": _sidecar_name(name),
-                "staged_path": published_sidecar.relative_to(staged_root).as_posix(),
-                "sha256": rc_helper.sha256_file(published_sidecar),
-                "bytes": published_sidecar.stat().st_size,
-            })
-
-    for entry in manifest["cli"]:
-        stage(entry["name"], with_sidecar=True)
-    for name in EXPECTED_INSTALLER_NAMES:
-        stage(name)
-    for license_name in FASTDB_LICENSE_ASSETS:
-        stage(license_name)
-    stage(MANIFEST_NAME)
     return assets
+
+
+def stage_github_release_assets(
+    extraction: Path, manifest: dict[str, Any], staging: Path, staged_root: Path
+) -> list[dict[str, Any]]:
+    """Stage c3 binaries and their sidecars, installers, licenses and manifest."""
+    names = [name for entry in manifest["cli"] for name in (entry["name"], _sidecar_name(entry["name"]))]
+    return _stage_release_assets(extraction, staging, staged_root,
+                                 [*names, *EXPECTED_C3_INSTALLER_NAMES, *FASTDB_LICENSE_ASSETS, MANIFEST_NAME])
+
+
+def stage_conduit_release_assets(
+    extraction: Path, manifest: dict[str, Any], staging: Path, staged_root: Path
+) -> list[dict[str, Any]]:
+    """Stage c4 binaries and their sidecars, installers and manifest."""
+    names = [name for entry in manifest["conduit"] for name in (entry["name"], _sidecar_name(entry["name"]))]
+    return _stage_release_assets(extraction, staging, staged_root,
+                                 [*names, *EXPECTED_C4_INSTALLER_NAMES, MANIFEST_NAME])
 
 
 def stage_pypi_files(
@@ -990,21 +994,25 @@ def github_release_state(
     *,
     prerelease: bool = False,
     c3_version: str | None = None,
+    tag_prefix: str = TAG_PREFIX,
 ) -> dict[str, Any]:
     """Classify each planned asset against the existing release; never clobber or move tags."""
-    _require(tag.startswith(TAG_PREFIX), f"release tag {tag!r} must start with {TAG_PREFIX!r}")
-    resolved_version = c3_version if c3_version is not None else tag.removeprefix(TAG_PREFIX)
+    _require(tag_prefix in (TAG_PREFIX, CONDUIT_TAG_PREFIX), f"unknown release prefix {tag_prefix!r}")
+    product = "c4" if tag_prefix == CONDUIT_TAG_PREFIX else "c3"
+    validator = rc_helper.validate_c4_version if product == "c4" else rc_helper.validate_c3_version
+    _require(tag.startswith(tag_prefix), f"release tag {tag!r} must start with {tag_prefix!r}")
+    resolved_version = c3_version if c3_version is not None else tag.removeprefix(tag_prefix)
     _require(
-        tag == f"{TAG_PREFIX}{resolved_version}",
-        f"release tag {tag!r} does not match c3 version {resolved_version!r}",
+        tag == f"{tag_prefix}{resolved_version}",
+        f"release tag {tag!r} does not match {product} version {resolved_version!r}",
     )
     try:
-        derived_prerelease = rc_helper.validate_c3_version(resolved_version)
+        derived_prerelease = validator(resolved_version)
     except rc_helper.HelperError as error:
         raise PromotionError(str(error)) from error
     _require(
         derived_prerelease is prerelease,
-        f"release channel prerelease={prerelease!r} conflicts with c3 version {resolved_version!r}",
+        f"release channel prerelease={prerelease!r} conflicts with {product} version {resolved_version!r}",
     )
     tag_commit = resolve_tag_commit(api, tag)
     if tag_commit is not None and tag_commit != source_sha:
@@ -1015,6 +1023,8 @@ def github_release_state(
     status, release = api.get_json(f"/repos/{api.repository}/releases/tags/{tag}")
     release_exists = status == 200
     if release_exists:
+        if tag_prefix == CONDUIT_TAG_PREFIX:
+            _require(tag_commit == source_sha, f"release {tag} has no tag at the candidate source")
         _require(isinstance(release, dict), f"malformed release for {tag}")
         _require(release.get("name") == title,
                  f"existing release for {tag} is named {release.get('name')!r}, expected {title!r}")
@@ -1057,7 +1067,7 @@ def github_release_state(
     else:
         for asset in assets:
             asset["disposition"] = "upload"
-    if prerelease or release_exists:
+    if tag_prefix == CONDUIT_TAG_PREFIX or prerelease or release_exists:
         make_latest = False
     else:
         latest_status, latest_release = api.get_json(f"/repos/{api.repository}/releases/latest")
@@ -1276,8 +1286,54 @@ def write_release_body(path: Path, plan: dict[str, Any], manifest_sha: str) -> N
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def write_conduit_release_body(path: Path, plan: dict[str, Any], manifest_sha: str) -> None:
+    release = plan["conduit_github_release"]
+    version = plan["versions"]["c4_version"]
+    base_url = f"https://github.com/{EXPECT_REPOSITORY}/releases/download/{release['tag']}"
+    evidence = plan["source_validation"]
+    channel = "pre-release" if release["prerelease"] else "stable"
+    lines = [
+        f"# {release['title']}",
+        "",
+        f"c4 is the pure Rust conduit for relay and bridge deployments. This {channel} "
+        "has no FastDB dependency. The repository's Latest release remains assigned to c3.",
+        "",
+        "Install this version on Linux or macOS:",
+        "",
+        "```sh",
+        f"curl -fsSL {base_url}/c4-installer.sh | sh -s -- --version {version}",
+        "```",
+        "",
+        "Install this version on Windows:",
+        "",
+        "```powershell",
+        f"Invoke-WebRequest -UseBasicParsing -Uri '{base_url}/c4-installer.ps1' -OutFile .\\c4-installer.ps1",
+        f"powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\c4-installer.ps1 -Version {version}",
+        "```",
+        "",
+        f"- Source commit `{plan['source_sha']}` on canonical `main`",
+        f"- Release Candidate run {plan['candidate_run']['url']}",
+        f"- Manifest `rc-manifest.json` with SHA-256 `{manifest_sha}`",
+        f"- Source Validation run {evidence['run_url']} (`{evidence['event']}`)",
+        f"- Source Validation tested commit `{evidence['tested_sha']}` with matching Git tree `{evidence['tree_sha']}`",
+    ]
+    for name, attempt in sorted(evidence["job_attempts"].items()):
+        lines.append(f"- {name}, attempt {attempt}")
+    lines += [
+        "",
+        "The candidate ran the retained c4 executables on Linux, macOS and Windows "
+        "for x64 and ARM64. It checked version, help and relay and bridge dry runs. "
+        "The 35 installed-wheel ABI rows and six lifecycle smokes bind to those exact c4 bytes. "
+        "The Windows Server 2025 x64 and Windows 11 ARM64 lanes also verify PE architecture "
+        "and run as standard users. Windows ARM64 covers Python 3.11–3.14 and 3.14t. "
+        "The Linux x64 sdist proof exercises the same retained c4 with a wheel built from the sdist.",
+        "",
+    ]
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
 def write_promotion_summary(path: Path, plan: dict[str, Any]) -> None:
-    github_release = plan["target"] == "github-release"
+    github_release = plan["target"] in ("github-release", "conduit-github-release")
     group = plan[plan["target"].replace("-", "_")]
     entries = group["assets"] if github_release else group["files"]
     evidence = plan["source_validation"]
@@ -1365,6 +1421,7 @@ def command_prepare(options: argparse.Namespace) -> int:
     try:
         c_two_prerelease = rc_helper.validate_c_two_version(versions["c_two_version"])
         c3_prerelease = rc_helper.validate_c3_version(versions["c3_version"])
+        c4_prerelease = rc_helper.validate_c4_version(versions["c4_version"])
     except rc_helper.HelperError as error:
         raise PromotionError(str(error)) from error
 
@@ -1378,6 +1435,7 @@ def command_prepare(options: argparse.Namespace) -> int:
         "channels": {
             "c_two_prerelease": c_two_prerelease,
             "c3_prerelease": c3_prerelease,
+            "c4_prerelease": c4_prerelease,
         },
         "candidate_run": {"id": candidate.get("id"), "url": candidate.get("html_url")},
         "source_validation": source_validation,
@@ -1395,6 +1453,14 @@ def command_prepare(options: argparse.Namespace) -> int:
             assets,
             prerelease=c3_prerelease,
             c3_version=versions["c3_version"],
+        )
+    elif options.target == "conduit-github-release":
+        tag = f"{CONDUIT_TAG_PREFIX}{versions['c4_version']}"
+        title = f"c4 {versions['c4_version']}"
+        assets = stage_conduit_release_assets(extraction, manifest, staging, download_dir)
+        plan["conduit_github_release"] = github_release_state(
+            api, tag, title, source_sha, assets, prerelease=c4_prerelease,
+            tag_prefix=CONDUIT_TAG_PREFIX,
         )
     elif options.target == "pypi":
         files = stage_pypi_files(extraction, manifest, staging / "dist", download_dir)
@@ -1424,6 +1490,8 @@ def command_prepare(options: argparse.Namespace) -> int:
     )
     if options.release_body_output and options.target == "github-release":
         write_release_body(Path(options.release_body_output), plan, manifest_sha)
+    if options.release_body_output and options.target == "conduit-github-release":
+        write_conduit_release_body(Path(options.release_body_output), plan, manifest_sha)
     if options.summary_output:
         write_promotion_summary(Path(options.summary_output), plan)
     summary = plan[options.target.replace("-", "_")]
@@ -1440,7 +1508,7 @@ def main(argv: list[str] | None = None) -> int:
     prepare = subparsers.add_parser(
         "prepare", help="Download, verify, and stage an exact-tested-candidate promotion"
     )
-    prepare.add_argument("--target", choices=("github-release", "pypi", "maven-central"), required=True)
+    prepare.add_argument("--target", choices=("github-release", "conduit-github-release", "pypi", "maven-central"), required=True)
     prepare.add_argument("--candidate-run-id", type=int, required=True,
                          help="The exact successful Release Candidate workflow_dispatch run "
                               "on canonical main whose retained bytes are promoted")

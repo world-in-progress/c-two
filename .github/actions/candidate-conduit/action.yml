@@ -1,0 +1,118 @@
+name: Build retained candidate conduit
+description: Build, checksum and execute one target's retained c4 artifact
+inputs:
+  target:
+    description: Rust target triple
+    required: true
+  manylinux-image:
+    description: Native manylinux image for Linux targets
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c4862153e4b97 # v7.0.0
+      with:
+        python-version: "3.12"
+        architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+
+    - uses: dtolnay/rust-toolchain@stable
+      if: runner.os != 'Linux'
+      with:
+        toolchain: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'stable-aarch64-pc-windows-msvc' || 'stable' }}
+        targets: ${{ inputs.target }}
+
+    - uses: Swatinem/rust-cache@v2
+      if: runner.os != 'Linux'
+      with:
+        workspaces: conduit -> target
+        key: candidate-conduit-${{ inputs.target }}
+
+    # MSVC environment (cl.exe, Windows SDK) for the native Windows build.
+    # https://github.com/ilammy/msvc-dev-cmd
+    - name: Set up MSVC environment
+      if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+
+    - name: Build c4 (manylinux container)
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        CARGO_TARGET: ${{ inputs.target }}
+        MANYLINUX_IMAGE: ${{ inputs.manylinux-image }}
+      run: |
+        set -euxo pipefail
+        docker run --rm \
+          -v "$PWD:/io" \
+          -w /io \
+          -e CARGO_TARGET_DIR=/io/conduit/target \
+          -e CARGO_TARGET="$CARGO_TARGET" \
+          "$MANYLINUX_IMAGE" \
+          bash -euo pipefail -c '
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs |
+              sh -s -- -y --profile minimal --target "$CARGO_TARGET"
+            source "$HOME/.cargo/env"
+            cargo build --locked --manifest-path /io/conduit/Cargo.toml --release --target "$CARGO_TARGET"
+          '
+
+    - name: Build c4 (native macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: cargo build --locked --manifest-path conduit/Cargo.toml --release --target ${{ inputs.target }}
+
+    - name: Build c4 (native Windows MSVC)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        cargo build --locked --manifest-path conduit/Cargo.toml --release --target ${{ inputs.target }}
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+
+    - name: Package and execute the packaged c4 (unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        RC_TARGET: ${{ inputs.target }}
+      run: |
+        set -euxo pipefail
+        mkdir -p conduit-dist
+        cp "conduit/target/${{ inputs.target }}/release/c4" "conduit-dist/c4-${RC_TARGET}"
+        exe="./conduit-dist/c4-${RC_TARGET}"
+        python .github/scripts/release_candidate.py checksum "$exe"
+        version=$("$exe" --version)
+        [[ "$version" == "c4 "* ]]
+        printf '%s\n' "$version"
+        "$exe" --help >/dev/null
+        "$exe" relay --dry-run --bind 127.0.0.1:0
+        "$exe" bridge --dry-run --bind 127.0.0.1:0
+
+    - name: Package and execute the packaged c4 (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        RC_TARGET: ${{ inputs.target }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $detected = & ./conduit/install-c4.ps1 -PrintTarget
+        if ($detected -ne $env:RC_TARGET) { throw "installer selected $detected instead of $env:RC_TARGET" }
+        New-Item -ItemType Directory -Force -Path conduit-dist | Out-Null
+        Copy-Item "conduit/target/${{ inputs.target }}/release/c4.exe" "conduit-dist/c4-$($env:RC_TARGET).exe"
+        $exe = "$PWD/conduit-dist/c4-$($env:RC_TARGET).exe"
+        python .github/scripts/release_candidate.py verify-pe --target $env:RC_TARGET $exe
+        if ($LASTEXITCODE -ne 0) { throw "packaged c4 has the wrong PE machine" }
+        python .github/scripts/release_candidate.py checksum $exe
+        if ($LASTEXITCODE -ne 0) { throw "packaged c4 checksum failed" }
+        $version = & $exe --version
+        if ($LASTEXITCODE -ne 0 -or $version -cnotmatch '^(c4 )') { throw "packaged c4 --version failed" }
+        Write-Output $version
+        & $exe --help | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "packaged c4 --help failed" }
+        foreach ($command in 'relay', 'bridge') {
+          & $exe $command --dry-run --bind 127.0.0.1:0
+          if ($LASTEXITCODE -ne 0) { throw "packaged c4 $command --dry-run failed" }
+        }
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: rc-conduit-${{ inputs.target }}
+        path: conduit-dist/

@@ -9,10 +9,11 @@ Daily validation, release qualification and publication are separate stages. A n
 | Source Validation | PR, merge queue, main push, explicit full run | Workflow policy; full source matrix when required | No |
 | Release Candidate | Explicit dispatch on canonical main | All package and installed-consumer receipts for the dispatch commit | No |
 | CLI Release | Explicit candidate run ID | Same-tree source validation, candidate inventory and hashes, remote-state checks, environment approval | c3 assets only |
+| Conduit Release | Explicit candidate run ID | Same-tree source validation, candidate inventory and hashes, remote-state checks, environment approval | c4 assets only |
 | Python Package Release | Explicit candidate run ID | The same source and candidate proof, all 36 Python distributions and hashes, environment approval | PyPI only |
 | Java Package Release | Explicit candidate run ID (and optional `deployment_id` resume) | The same source and candidate proof, all 4 Maven files (`.jar`, `-sources.jar`, `-javadoc.jar`, `.pom`), 3-OS zero-config smoke receipts | Maven Central only |
 
-CLI and Python publication workflows use one explicit dispatch followed by environment approval; Java publication uses explicit `workflow_dispatch` restricted to `world-in-progress/c-two` `refs/heads/main` with Central Portal and GPG org secrets (and refuses blind `publish` re-runs without an explicit `deployment_id`). None has a `push`, tag or `workflow_run` trigger. A source-test completion cannot start publication, and validation completions cannot create duplicate promotion runs.
+CLI, Conduit and Python publication workflows use one explicit dispatch followed by environment approval. Java publication uses explicit `workflow_dispatch` restricted to `world-in-progress/c-two` `refs/heads/main` with Central Portal and GPG org secrets (and refuses blind `publish` re-runs without an explicit `deployment_id`). A source-test completion cannot start publication, and validation completions cannot create duplicate promotion runs.
 
 ## Daily checks
 
@@ -56,12 +57,14 @@ Dispatch immediately after merging the release commit; packaging does not wait f
 gh workflow run release-candidate.yml --ref main
 ```
 
-Every build and receipt uses the dispatch commit, not a later moving branch head. `rc-context.json` uses `c-two.release-candidate.context.v2` and records source identity and versions; source validation is selected later during promotion. The `context` job reads `sdk/python/pyproject.toml` and `cli/Cargo.toml` through TOML parsing and validates both versions before any packaging job starts:
+Every build and receipt uses the dispatch commit. `rc-context.json` uses `c-two.release-candidate.context.v2` and records source identity and versions. The `context` job validates the four package versions before any packaging job starts. Promotion later selects the same-tree Source Validation run.
 
 - `c-two` (`sdk/python/pyproject.toml`): canonical ASCII PEP 440 `X.Y.Z` or pre-release `X.Y.Z{a,b,rc}N` (epoch 0, no `.dev`, `.post`, or `+local` segments; unnormalized forms such as `0.13.0-rc.1` fail closed so filenames match `rc-context.json`).
 - `c3` (`cli/Cargo.toml`): strict ASCII SemVer 2.0 `X.Y.Z` or pre-release `X.Y.Z-{alpha,beta,rc}.N` (no leading zeros, no build metadata).
+- `c4` (`conduit/Cargo.toml`): the same strict ASCII SemVer rules as c3. The release tag is `c4-v<version>`.
+- `c-two-sdk` (`sdk/java/pom.xml`): `X.Y.Z` or pre-release `X.Y.Z-{alpha,beta,rc}.N`.
 
-The Linux, native and Java candidate jobs produce and verify 35 wheels, 6 c3 binaries, 1 sdist, 4 Java Maven files (`c-two-sdk-<version>.jar`, `-sources.jar`, `-javadoc.jar`, `.pom`), 2 installers and 60 receipts (including `java-inspect.json` and 3 zero-config `java-smoke-<platform>.json` receipts). Windows ARM64 covers Python 3.11–3.14 and 3.14t; the other five targets also cover 3.10. Installed consumers validate native architecture, cross-language calls and cleanup, including standard-user checks on both Windows architectures.
+The Linux, native and Java candidate jobs produce and verify 35 wheels, 6 c3 binaries, 6 c4 binaries, 1 sdist, 4 Java Maven files (`c-two-sdk-<version>.jar`, `-sources.jar`, `-javadoc.jar`, `.pom`), 4 installers (`c3-installer.sh`, `c3-installer.ps1`, `c4-installer.sh`, `c4-installer.ps1`) and 60 receipts (including `java-inspect.json` and 3 zero-config `java-smoke-<platform>.json` receipts). Each c4 binary is built without FastDB and exercised with version, help, relay and bridge dry runs. Installed consumers bind their c4 executable name, SHA-256 and `conduit_version` to the retained artifact. They validate native architecture, cross-language calls and cleanup, including standard-user checks on both Windows architectures. Windows ARM64 covers Python 3.11–3.14 and 3.14t. The other five targets also cover 3.10.
 
 Only a successful candidate is eligible for promotion. Keep its run ID and use it for all publication destinations. Explicit candidate builds do not cancel each other. Publication requires retained, unexpired artifacts; an expired or failed candidate needs a new candidate build. Candidate artifact handling is separate from source-lane reruns: rebuild the complete candidate if candidate qualification fails.
 
@@ -69,11 +72,12 @@ Only a successful candidate is eligible for promotion. Keep its run ID and use i
 
 Pre-releases reuse the exact same immutable `Source Validation` → `Release Candidate` → approved promotion chain without weakening `main`-only or Trusted Publisher protections:
 
-1. Bump versions and refresh lockfiles together on `main` (`sdk/python/pyproject.toml`, `uv.lock`, `cli/Cargo.toml`, `cli/Cargo.lock`, `sdk/java/pom.xml`, `sdk/java/native/Cargo.toml`, `sdk/java/native/Cargo.lock`). While `cli/Cargo.toml` carries a pre-release version, root and CLI READMEs may keep referencing the latest stable `--version X.Y.Z` instead of churning on every `rcN`.
+1. Bump versions and refresh lockfiles together on `main` (`sdk/python/pyproject.toml`, `uv.lock`, `cli/Cargo.toml`, `cli/Cargo.lock`, `conduit/Cargo.toml`, `conduit/Cargo.lock`, `sdk/java/pom.xml`, `sdk/java/native/Cargo.toml`, `sdk/java/native/Cargo.lock`). While `cli/Cargo.toml` carries a pre-release version, root and CLI READMEs may keep referencing the latest stable `--version X.Y.Z`.
 2. Explicitly dispatch `release-candidate.yml` on `main`.
 3. Promote the verified candidate run ID to GitHub Releases, PyPI and Maven Central. Release channels are derived strictly from the validated versions—never from a manual checkbox:
    - Pre-release `c3` versions (`X.Y.Z-{alpha,beta,rc}.N`) publish with `gh release create ... --prerelease --latest=false`, leaving `latest` and default installer users untouched.
    - Stable `c3` versions compare against the current stable GitHub `latest` release both at `prepare` and live inside `publish` right before `gh release create`, passing `--latest` only when monotonic (`>=` current latest, or when no stable release exists yet); backfilling or re-running an older stable candidate passes `--latest=false`.
+   - Conduit Release always creates `c4-v<version>` with `--latest=false` and adds `--prerelease` for alpha, beta or RC versions. GitHub's repository Latest marker is reserved for c3. The c4 installers select the highest stable `c4-vX.Y.Z` from the releases list. A version specified with `--version` or `-Version` selects its tag directly.
    - Retries against an existing GitHub release require `draft == false` and an exact `prerelease` channel match before classifying assets; before creating a new release, `publish` also queries the full releases list with `contents: write` authority so any draft release carrying the target tag fails closed.
    - Pre-release `c-two` versions (`X.Y.Z{a,b,rc}N`) upload to PyPI as standard PEP 440 pre-releases (installable explicitly via `uv add "c-two==0.13.0rc1"` or `pip install --pre "c-two==0.13.0rc1"`; `c3` via `c3-installer.sh --version 0.9.0-rc.1`).
    - Java `c-two-sdk` versions (`X.Y.Z` or `X.Y.Z-{alpha,beta,rc}.N`) publish the exact 4 signed Maven files to Maven Central via Sonatype Central Portal v1; interrupted polling can be resumed explicitly via `-f deployment_id=<UUID>` without re-uploading.
@@ -85,6 +89,7 @@ Trigger each destination once using the same successful candidate ID:
 
 ```bash
 gh workflow run cli-release.yml --ref main -f candidate_run_id=RUN_ID
+gh workflow run conduit-release.yml --ref main -f candidate_run_id=RUN_ID
 gh workflow run python-package-release.yml --ref main -f candidate_run_id=RUN_ID
 gh workflow run java-package-release.yml --ref main -f candidate_run_id=RUN_ID
 # Resume polling/verification after an interrupted Java Central Portal upload:
@@ -95,6 +100,6 @@ The prepare job verifies the canonical-main dispatch candidate, API artifact dig
 
 Prepare writes the plan to its step summary before approval: candidate URL, release source and versions, selected Source Validation run URL and event, tested commit and tree, required job attempt numbers, publication action, and each file's disposition and SHA-256. The retained JSON plan includes the selected source run ID and all this source provenance. A publish job runs only when the plan requires uploads, waits for its environment approval, and rechecks the staged bytes immediately before upload. Already-published identical bytes require no publishing job.
 
-The CLI publish job uses the `github-release` environment and alone receives `contents: write`. PyPI keeps the `python-package-release.yml` Trusted Publisher identity and the `pypi` environment; only its publishing job receives `id-token: write`. Both environments accept deployments only from `main` and require reviewer approval. Preparation has read-only permissions. Environment protection lives in repository settings rather than in the workflows, so a settings change moves the approval boundary.
+CLI Release and Conduit Release grant `contents: write` to their publish jobs in the `github-release` environment. CLI Release publishes its six binaries and sidecars, its two installers, the FastDB license files and the candidate manifest. Conduit Release publishes its six binaries and sidecars, its two installers and the candidate manifest. PyPI keeps the `python-package-release.yml` Trusted Publisher identity and grants `id-token: write` to its publish job in the `pypi` environment. Repository settings restrict both environments to `main` and require reviewer approval. Preparation has read-only permissions.
 
 The flow follows GitHub's [explicit dispatch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch), [reusable workflow](https://docs.github.com/en/actions/concepts/workflows-and-actions/reusing-workflow-configurations) and [concurrency](https://docs.github.com/en/actions/concepts/workflows-and-actions/concurrency) mechanisms, and PyPI's [Trusted Publisher](https://docs.pypi.org/trusted-publishers/using-a-publisher/) permission boundary. No external release service or additional orchestration framework is required.

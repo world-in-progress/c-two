@@ -1,0 +1,216 @@
+name: Conduit Release
+run-name: Conduit Release · candidate ${{ inputs.candidate_run_id }}
+
+# Promotion never builds. Select one verified, immutable candidate explicitly.
+# Ordinary pushes and completed validation runs cannot publish a release.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_run_id:
+        description: "Successful Release Candidate run on canonical main"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Promotions must not race each other: the second run re-checks remote state
+# and skips only byte-identical assets.
+concurrency:
+  group: conduit-release-promotion
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: verify tested candidate
+    # Fail closed outside the canonical repository/main ref and for
+    # pull_request candidate runs: fork PR artifacts and off-main dispatches
+    # must never reach publish authority.
+    if: >-
+      github.repository == 'world-in-progress/c-two' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      action: ${{ steps.prepare.outputs.action }}
+      tag: ${{ steps.prepare.outputs.tag }}
+      title: ${{ steps.prepare.outputs.title }}
+      source_sha: ${{ steps.prepare.outputs.source_sha }}
+      release_exists: ${{ steps.prepare.outputs.release_exists }}
+      tag_exists: ${{ steps.prepare.outputs.tag_exists }}
+      prerelease: ${{ steps.prepare.outputs.prerelease }}
+    steps:
+      # The default checkout is the current main code: the promotion trusts
+      # the reviewed validators on main, never the candidate's input SHA.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install packaging
+        run: python -m pip install --quiet packaging
+
+      - name: Verify the tested candidate and stage release bytes
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+        run: |
+          set -euo pipefail
+          args=(
+            --target conduit-github-release
+            --download-dir candidate-download
+            --plan-output promotion-plan.json
+            --release-body-output release-body.md
+          )
+          args+=(--candidate-run-id "$CANDIDATE_RUN_ID")
+          python .github/scripts/promote_release_candidate.py prepare "${args[@]}" --summary-output "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          import json, os, pathlib
+          plan = json.loads(pathlib.Path("promotion-plan.json").read_text(encoding="utf-8"))
+          release = plan["conduit_github_release"]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"action={release['action']}\n")
+              output.write(f"tag={release['tag']}\n")
+              output.write(f"title={release['title']}\n")
+              output.write(f"source_sha={plan['source_sha']}\n")
+              output.write(f"release_exists={str(release['release_exists']).lower()}\n")
+              output.write(f"tag_exists={str(release['tag_exists']).lower()}\n")
+              output.write(f"prerelease={str(release['prerelease']).lower()}\n")
+          PY
+
+      # The upload's least-common ancestor is the staging directory itself, so
+      # the artifact members are <name>; downloading into ./staging
+      # restores the exact plan staged_path layout.
+      - name: Retain the staged, verified release bytes
+        uses: actions/upload-artifact@v4
+        with:
+          name: promotion-staging
+          path: candidate-download/staging
+          retention-days: 7
+
+      - name: Retain the promotion plan and release body
+        uses: actions/upload-artifact@v4
+        with:
+          name: promotion-plan
+          path: |
+            promotion-plan.json
+            release-body.md
+
+  publish:
+    name: publish verified candidate
+    needs: prepare
+    if: >-
+      needs.prepare.outputs.action == 'upload'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: github-release
+    permissions:
+      contents: write
+    env:
+      REPO: world-in-progress/c-two
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: promotion-staging
+          path: staging
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: promotion-plan
+          path: .
+
+      - name: Recheck staged bytes before publication
+        run: |
+          python - <<'PY'
+          import hashlib, json, pathlib
+          plan = json.loads(pathlib.Path("promotion-plan.json").read_text())
+          group = plan["conduit_github_release"]
+          if group["make_latest"] is not False or group["action"] != "upload":
+              raise SystemExit("invalid Conduit publication plan")
+          root = pathlib.Path("staging").resolve()
+          selected = False
+          for entry in group["assets"]:
+              if entry["disposition"] != "upload":
+                  continue
+              path = pathlib.Path(entry["staged_path"]).resolve()
+              if not path.is_relative_to(root) or not path.is_file():
+                  raise SystemExit(f"missing or invalid staged asset {path}")
+              if path.stat().st_size != entry["bytes"] or hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
+                  raise SystemExit(f"staged asset differs from the release plan: {path}")
+              selected = True
+          if not selected:
+              raise SystemExit("nothing verified for publication")
+          PY
+
+      # Create only when the verified plan says the release is missing; a
+      # partial existing release is completed, never recreated. An existing
+      # tag (already proven to point at the candidate source) is guarded with
+      # --verify-tag; a missing one is created at the candidate source SHA.
+      - name: Create the release when the plan says it is missing
+        if: needs.prepare.outputs.release_exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TITLE: ${{ needs.prepare.outputs.title }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          TAG_EXISTS: ${{ needs.prepare.outputs.tag_exists }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "$TAG_EXISTS" = "true" ]; then
+            extra+=(--verify-tag)
+          else
+            extra+=(--target "$SOURCE_SHA")
+          fi
+          python - <<'PY'
+          import json, os, subprocess, sys
+
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          # The write token sees drafts that are invisible to prepare.
+          listed = subprocess.run(
+              ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+              capture_output=True, text=True, check=True,
+          )
+          pages = json.loads(listed.stdout)
+          if not isinstance(pages, list) or not pages:
+              sys.exit("error: invalid paginated release listing")
+          for page in pages:
+              if not isinstance(page, list):
+                  sys.exit("error: invalid release listing page")
+              for release in page:
+                  if not isinstance(release, dict):
+                      sys.exit("error: invalid release listing entry")
+                  if release.get("tag_name") == tag:
+                      sys.exit(f"error: release for {tag} already exists remotely; refusing to create duplicate")
+          PY
+          if [ "$PRERELEASE" = "true" ]; then
+            extra+=(--prerelease)
+          fi
+          gh release create "$TAG" --repo "$REPO" --title "$TITLE" \
+            --notes-file release-body.md --latest=false "${extra[@]}"
+
+      # No --clobber anywhere: the upload list holds only plan-verified
+      # missing assets, and gh release upload fails if a name already exists.
+      - name: Upload the verified candidate bytes as release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python - <<'PY' > upload-files.txt
+          import json, pathlib
+          plan = json.loads(pathlib.Path("promotion-plan.json").read_text(encoding="utf-8"))
+          for asset in plan["conduit_github_release"]["assets"]:
+              if asset["disposition"] == "upload":
+                  print(asset["staged_path"])
+          PY
+          test -s upload-files.txt
+          xargs gh release upload "$TAG" --repo "$REPO" < upload-files.txt

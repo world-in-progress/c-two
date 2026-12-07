@@ -2,17 +2,38 @@
 
 `c4` runs the C-Two HTTP relay and the private iroh bridge. Use [c3](../cli/README.md) to inspect the relay registry, manage local endpoints, or generate contract bindings.
 
+## Installation
+
+The first prebuilt c4 binaries ship with the `c4-v0.1.0-rc.1` GitHub Release. Each release supports x64 and ARM64 on Linux, macOS, and Windows. The installers select the native target and verify the binary's SHA-256 before installing it.
+
+On Linux and macOS:
+
+```sh
+curl -fsSL https://github.com/world-in-progress/c-two/releases/download/c4-v0.1.0-rc.1/c4-installer.sh | sh -s -- --version 0.1.0-rc.1
+```
+
+On Windows with PowerShell 5.1 or later:
+
+```powershell
+Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/world-in-progress/c-two/releases/download/c4-v0.1.0-rc.1/c4-installer.ps1' -OutFile .\c4-installer.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\c4-installer.ps1 -Version 0.1.0-rc.1
+```
+
+The Unix installer uses `$HOME/.local/bin` for regular users and `/usr/local/bin` for root. The Windows installer uses `%LOCALAPPDATA%\Programs\c4`. Set a different destination with `--bin-dir` or `-BinDir`. Add the install directory to `PATH` to run `c4 --version` from any directory.
+
+Pass `--version` or `-Version` to select a pre-release. With no version specified, the installer chooses the highest published stable `c4-vX.Y.Z` from the GitHub releases list. The repository's Latest marker belongs to c3.
+
 ## Build from source
 
 Use Rust 1.95 or newer and run these commands from the repository root. The conduit build requires no FastDB installation.
 
 ```bash
-cargo build --locked --manifest-path conduit/Cargo.toml --bin c4
-python tools/dev/c4_tool.py --link
+cargo build --locked --manifest-path conduit/Cargo.toml --release
+python tools/dev/c4_tool.py --release --link
 c4 --version
 ```
 
-The default debug executable is `conduit/target/debug/c4` (`c4.exe` on Windows). Set `CARGO_TARGET_DIR` to share a build directory, or pass `--release` to Cargo and the helper to select the release profile. To build and link in one step, run `python tools/dev/c4_tool.py --build --link`.
+The release executable is `conduit/target/release/c4` (`c4.exe` on Windows). Set `CARGO_TARGET_DIR` to share a build directory. To build and link in one step, run `python tools/dev/c4_tool.py --build --release --link`.
 
 ## Configuration
 

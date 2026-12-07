@@ -58,8 +58,8 @@ runs:
     # Consumers still prove the retained artifact bytes, with no rebuilds.
     - uses: actions/download-artifact@v4
       with:
-        name: rc-cli-${{ inputs.target }}
-        path: retained/cli
+        name: rc-conduit-${{ inputs.target }}
+        path: retained/conduit
 
     - uses: actions/download-artifact@v4
       with:
@@ -78,16 +78,16 @@ runs:
         RC_TARGET: ${{ inputs.target }}
       run: |
         set -euxo pipefail
-        C3="retained/cli/c3-${RC_TARGET}"
-        if [ "$RUNNER_OS" = "Windows" ]; then C3="${C3}.exe"; fi
-        test -f "$C3" && test -f "${C3}.sha256"
-        chmod +x "$C3"
-        python .github/scripts/release_candidate.py verify "$C3" retained/fastdb/*.whl retained/wheels/*.whl
-        "$C3" --version
+        C4="retained/conduit/c4-${RC_TARGET}"
+        if [ "$RUNNER_OS" = "Windows" ]; then C4="${C4}.exe"; fi
+        test -f "$C4" && test -f "${C4}.sha256"
+        chmod +x "$C4"
+        python .github/scripts/release_candidate.py verify "$C4" retained/fastdb/*.whl retained/wheels/*.whl
+        "$C4" --version
         FASTDB_WHEEL="$(python .github/scripts/resolve_fastdb_release.py pick-wheel --unique-file retained/fastdb)"
         CTWO_WHEEL="$(python .github/scripts/resolve_fastdb_release.py pick-wheel retained/wheels)"
         {
-          echo "c3=$C3"
+          echo "c4=$C4"
           echo "fastdb=$FASTDB_WHEEL"
           echo "ctwo=$CTWO_WHEEL"
         } >> "$GITHUB_OUTPUT"
@@ -98,7 +98,7 @@ runs:
       env:
         RC_TARGET: ${{ inputs.target }}
         SOURCE_SHA: ${{ inputs.source-sha }}
-        C3_PATH: ${{ steps.retained.outputs.c3 }}
+        C4_PATH: ${{ steps.retained.outputs.c4 }}
         FASTDB_WHEEL: ${{ steps.retained.outputs.fastdb }}
         CTWO_WHEEL: ${{ steps.retained.outputs.ctwo }}
       run: |
@@ -106,7 +106,7 @@ runs:
         python tools/ci/windows_wheel_smoke.py \
           --fastdb-wheel "$FASTDB_WHEEL" \
           --c-two-wheel "$CTWO_WHEEL" \
-          --c3 "$C3_PATH" \
+          --c4 "$C4_PATH" \
           --receipt "smoke-${RC_TARGET}.json" \
           --source-sha "$SOURCE_SHA"
         python .github/scripts/release_candidate.py checksum smoke-*.json
@@ -123,7 +123,7 @@ runs:
       shell: pwsh
       env:
         SOURCE_SHA: ${{ inputs.source-sha }}
-        C3_PATH: ${{ steps.retained.outputs.c3 }}
+        C4_PATH: ${{ steps.retained.outputs.c4 }}
         FASTDB_WHEEL: ${{ steps.retained.outputs.fastdb }}
         CTWO_WHEEL: ${{ steps.retained.outputs.ctwo }}
       run: |
@@ -134,7 +134,7 @@ runs:
           -Helper "$PWD/tools/ci/windows_wheel_smoke.py" `
           -FastdbWheel (Get-Item -LiteralPath $env:FASTDB_WHEEL).FullName `
           -CTwoWheel (Get-Item -LiteralPath $env:CTWO_WHEEL).FullName `
-          -C3 (Get-Item -LiteralPath $env:C3_PATH).FullName `
+          -C4 (Get-Item -LiteralPath $env:C4_PATH).FullName `
           -SourceSha $env:SOURCE_SHA `
           -Receipt "$PWD/standard-user-${{ inputs.target }}.json"
         if ($LASTEXITCODE -ne 0) { exit 1 }

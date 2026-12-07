@@ -474,8 +474,9 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
         ("source-harness-tests", ["uv", "run", "--no-sync", "pytest",
                                    "tests/repo/test_source_validation.py", "tests/repo/test_windows_wheel_smoke.py",
                                    "tests/repo/test_ipc_memory_benchmark.py", "tests/repo/test_install_c3_powershell.py",
+                                   "tests/repo/test_install_c4_powershell.py",
                                    "-q", "--timeout=30", f"--junitxml={output / 'source-harness-tests.xml'}"],
-         ("python-build", "cli-artifact")),
+         ("python-build", "cli-artifact", "conduit-artifact")),
         # The matrix spawns real worker processes, so launch it only after the
         # harness tests proved the worker-dispatch protections and python-build
         # established the venv the driver passes to every child through its
