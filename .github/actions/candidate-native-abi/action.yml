@@ -83,37 +83,37 @@ runs:
         ABI_ROOT: abi-inputs/${{ inputs.python }}
     - uses: actions/download-artifact@v4
       with:
-        name: rc-cli-${{ inputs.target }}
-        path: cli
-    - name: Verify and execute the retained c3 (unix)
+        name: rc-conduit-${{ inputs.target }}
+        path: conduit
+    - name: Verify and execute the retained c4 (unix)
       if: runner.os != 'Windows'
       shell: bash
       run: |
         set -euxo pipefail
-        C3="cli/c3-${RC_TARGET}"
-        test -f "$C3" && test -f "${C3}.sha256"
-        chmod +x "$C3"
-        python .github/scripts/release_candidate.py verify "$C3"
-        "$C3" --version
-        echo "C3_PATH=$C3" >> "$GITHUB_ENV"
+        C4="conduit/c4-${RC_TARGET}"
+        test -f "$C4" && test -f "${C4}.sha256"
+        chmod +x "$C4"
+        python .github/scripts/release_candidate.py verify "$C4"
+        "$C4" --version
+        echo "C4_PATH=$C4" >> "$GITHUB_ENV"
       env:
         RC_TARGET: ${{ inputs.target }}
         RC_PYTHON: ${{ inputs.python }}
         FASTDB_VERSION: ${{ inputs.fastdb-version }}
         SOURCE_SHA: ${{ inputs.source-sha }}
         ABI_ROOT: abi-inputs/${{ inputs.python }}
-    - name: Verify and execute the retained c3 (Windows)
+    - name: Verify and execute the retained c4 (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
-        $c3 = "cli/c3-$($env:RC_TARGET).exe"
-        if (-not (Test-Path $c3) -or -not (Test-Path "$c3.sha256")) { throw "missing $c3" }
-        python .github/scripts/release_candidate.py verify $c3
+        $c4 = "conduit/c4-$($env:RC_TARGET).exe"
+        if (-not (Test-Path $c4) -or -not (Test-Path "$c4.sha256")) { throw "missing $c4" }
+        python .github/scripts/release_candidate.py verify $c4
         if ($LASTEXITCODE -ne 0) { exit 1 }
-        & "$PWD/$c3" --version
+        & "$PWD/$c4" --version
         if ($LASTEXITCODE -ne 0) { exit 1 }
-        Add-Content $env:GITHUB_ENV "C3_PATH=$c3"
+        Add-Content $env:GITHUB_ENV "C4_PATH=$c4"
       env:
         RC_TARGET: ${{ inputs.target }}
         RC_PYTHON: ${{ inputs.python }}
@@ -158,7 +158,7 @@ runs:
         python tools/ci/windows_wheel_smoke.py \
           --fastdb-wheel "$FASTDB_WHEEL" \
           --c-two-wheel "$CTWO_WHEEL" \
-          --c3 "$C3_PATH" \
+          --c4 "$C4_PATH" \
           --receipt "abi-${RC_TARGET}-${RC_PYTHON}.json" \
           --source-sha "$SOURCE_SHA"
       env:

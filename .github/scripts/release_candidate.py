@@ -44,7 +44,9 @@ DEPENDENCY_TABLES = ("dependencies", "build-dependencies", "dev-dependencies")
 # names; both the repository names and the canonical names classify as the
 # installer asset kind, never as CLI executables or product packages.
 INSTALLER_NAMES = ("install-c3.sh", "install-c3.ps1",
-                   "c3-installer.sh", "c3-installer.ps1")
+                   "c3-installer.sh", "c3-installer.ps1",
+                   "install-c4.sh", "install-c4.ps1",
+                   "c4-installer.sh", "c4-installer.ps1")
 FASTDB_PROOF_NAMES = ("fastdb-LICENSE", "fastdb-THIRD_PARTY_NOTICES.txt")
 PASSING_RECEIPT_STATUSES = ("passed", "executed")
 MAVEN_GROUP = "io.github.world-in-progress"
@@ -63,23 +65,22 @@ class HelperError(RuntimeError):
     """A validation failed; the candidate must not be accepted."""
 
 
-# Strict ASCII-only SemVer 2.0 subset for c3 (no leading zeros, no build metadata).
-C3_VERSION_PATTERN = re.compile(
+# Strict ASCII-only SemVer 2.0 subset for c3 and c4 (no leading zeros, no build metadata).
+RUST_PRODUCT_VERSION_PATTERN = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$",
     re.ASCII,
 )
-_C3_PRERELEASE_RANK = {"alpha": 0, "beta": 1, "rc": 2}
+_PRERELEASE_RANK = {"alpha": 0, "beta": 1, "rc": 2}
 
 
-def parse_c3_version(value: str) -> tuple[int, int, int, str | None, int | None]:
-    """Parse and validate a c3 SemVer 2.0 version (stable or alpha/beta/rc)."""
+def _parse_rust_product_version(value: str, product: str) -> tuple[int, int, int, str | None, int | None]:
     if not isinstance(value, str) or not value or not value.isascii():
-        raise HelperError(f"c3 version {value!r} must be a non-empty ASCII SemVer string")
-    match = C3_VERSION_PATTERN.fullmatch(value)
+        raise HelperError(f"{product} version {value!r} must be a non-empty ASCII SemVer string")
+    match = RUST_PRODUCT_VERSION_PATTERN.fullmatch(value)
     if match is None:
         raise HelperError(
-            f"c3 version {value!r} must match X.Y.Z or X.Y.Z-{{alpha,beta,rc}}.N "
+            f"{product} version {value!r} must match X.Y.Z or X.Y.Z-{{alpha,beta,rc}}.N "
             "(strict ASCII SemVer 2.0 without leading zeros)"
         )
     major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
@@ -88,18 +89,39 @@ def parse_c3_version(value: str) -> tuple[int, int, int, str | None, int | None]
     return major, minor, patch, pre_kind, pre_num
 
 
+def parse_c3_version(value: str) -> tuple[int, int, int, str | None, int | None]:
+    return _parse_rust_product_version(value, "c3")
+
+
+def parse_c4_version(value: str) -> tuple[int, int, int, str | None, int | None]:
+    return _parse_rust_product_version(value, "c4")
+
+
 def validate_c3_version(value: str) -> bool:
     """Validate c3 version and return True when it is a pre-release."""
-    _, _, _, pre_kind, _ = parse_c3_version(value)
-    return pre_kind is not None
+    return parse_c3_version(value)[3] is not None
+
+
+def validate_c4_version(value: str) -> bool:
+    """Validate c4 version and return True when it is a pre-release."""
+    return parse_c4_version(value)[3] is not None
+
+
+def _rust_product_version_sort_key(
+    parsed: tuple[int, int, int, str | None, int | None],
+) -> tuple[int, int, int, int, int, int]:
+    major, minor, patch, pre_kind, pre_num = parsed
+    if pre_kind is None:
+        return (major, minor, patch, 1, 3, 0)
+    return (major, minor, patch, 0, _PRERELEASE_RANK[pre_kind], pre_num or 0)
 
 
 def c3_version_sort_key(value: str) -> tuple[int, int, int, int, int, int]:
-    """Return a total SemVer 2.0 precedence key for validated c3 versions."""
-    major, minor, patch, pre_kind, pre_num = parse_c3_version(value)
-    if pre_kind is None:
-        return (major, minor, patch, 1, 3, 0)
-    return (major, minor, patch, 0, _C3_PRERELEASE_RANK[pre_kind], pre_num or 0)
+    return _rust_product_version_sort_key(parse_c3_version(value))
+
+
+def c4_version_sort_key(value: str) -> tuple[int, int, int, int, int, int]:
+    return _rust_product_version_sort_key(parse_c4_version(value))
 
 
 def validate_c_two_version(value: str) -> bool:
@@ -133,7 +155,7 @@ def validate_c_two_version(value: str) -> bool:
 
 def validate_java_version(value: str) -> bool:
     """Validate the Java version and return whether it is a pre-release."""
-    if not isinstance(value, str) or not C3_VERSION_PATTERN.fullmatch(value):
+    if not isinstance(value, str) or not RUST_PRODUCT_VERSION_PATTERN.fullmatch(value):
         raise HelperError(f"Java version {value!r} must match X.Y.Z or X.Y.Z-{{alpha,beta,rc}}.N")
     return "-" in value
 
@@ -160,8 +182,8 @@ def verify_fastdb_java(project: ET.Element, version: str) -> None:
         raise HelperError(f"POM must declare exactly one non-optional compile dependency on {MAVEN_GROUP}:fastdb-java:{version}")
 
 
-def read_repo_versions(root: Path) -> tuple[str, str, str]:
-    """Read and validate the Python, CLI and Java versions from repository manifests."""
+def read_repo_versions(root: Path) -> tuple[str, str, str, str]:
+    """Read and validate the Python, CLI, conduit and Java versions from repository manifests."""
     import tomllib
 
     pyproject = tomllib.loads((root / "sdk" / "python" / "pyproject.toml").read_text(encoding="utf-8"))
@@ -170,9 +192,12 @@ def read_repo_versions(root: Path) -> tuple[str, str, str]:
     c3_version = cargo.get("package", {}).get("version")
     validate_c_two_version(c_two_version)
     validate_c3_version(c3_version)
+    conduit = tomllib.loads((root / "conduit" / "Cargo.toml").read_text(encoding="utf-8"))
+    c4_version = conduit.get("package", {}).get("version")
+    validate_c4_version(c4_version)
     java_version = read_pom(root / "sdk/java/pom.xml").findtext("m:version", namespaces=POM_NAMESPACE)
     validate_java_version(java_version)
-    return c_two_version, c3_version, java_version
+    return c_two_version, c3_version, c4_version, java_version
 
 
 def sha256_file(path: Path) -> str:
@@ -433,6 +458,30 @@ def java_filenames(version: str) -> tuple[str, str, str, str]:
     return tuple(f"{prefix}{suffix}" for suffix in (".jar", "-sources.jar", "-javadoc.jar", ".pom"))
 
 
+def pe_machine(stream, size: int) -> int | None:
+    header = stream.read(64)
+    if len(header) != 64 or header[:2] != b"MZ":
+        return None
+    offset = int.from_bytes(header[60:64], "little")
+    if not 64 <= offset <= size - 24:
+        return None
+    stream.seek(offset)
+    signature = stream.read(6)
+    if signature[:4] == b"PE\0\0" and len(signature) == 6:
+        return int.from_bytes(signature[4:6], "little")
+    return None
+
+
+def command_verify_pe(options: argparse.Namespace) -> int:
+    expected = {"x86_64-pc-windows-msvc": 0x8664, "aarch64-pc-windows-msvc": 0xAA64}
+    path = Path(options.file)
+    with path.open("rb") as stream:
+        machine = pe_machine(stream, path.stat().st_size)
+    if machine != expected[options.target]:
+        raise HelperError(f"{path} has an invalid PE machine for {options.target}")
+    return 0
+
+
 def verify_java_native_header(archive: zipfile.ZipFile, platform: str, member: str) -> None:
     with archive.open(member) as stream:
         header = stream.read(64)
@@ -443,12 +492,8 @@ def verify_java_native_header(archive: zipfile.ZipFile, platform: str, member: s
             matches = (len(header) >= 32 and header[:4] == b"\xcf\xfa\xed\xfe"
                        and int.from_bytes(header[4:8], "little") == 0x0100000c)
         else:
-            matches = False
-            if len(header) == 64 and header[:2] == b"MZ":
-                offset = int.from_bytes(header[60:64], "little")
-                if 64 <= offset <= archive.getinfo(member).file_size - 24:
-                    stream.seek(offset)
-                    matches = stream.read(6) == b"PE\0\0\x64\x86"
+            stream.seek(0)
+            matches = pe_machine(stream, archive.getinfo(member).file_size) == 0x8664
     if not matches:
         raise HelperError(f"{member} has an invalid {platform} binary header")
 
@@ -590,7 +635,7 @@ def _validate_fastdb_decisions(problems: list[str], decisions: list[tuple[str, d
 
 
 def _validate_candidate_bindings(options: argparse.Namespace, problems: list[str],
-                                 cli: list[dict], wheels: list[dict], fastdb_proof: list[dict],
+                                 conduit: list[dict], wheels: list[dict], fastdb_proof: list[dict],
                                  parsed_receipts: dict[str, dict | None],
                                  meta: dict[str, str] | None = None) -> tuple[int, dict]:
     """Cross-bind retained bytes, receipts, published metadata, and row coverage.
@@ -603,7 +648,7 @@ def _validate_candidate_bindings(options: argparse.Namespace, problems: list[str
     from packaging.utils import InvalidWheelFilename, parse_wheel_filename
 
     rows: dict[tuple[str, str], tuple[str, dict]] = {}
-    cli_by_name = {entry["name"]: entry for entry in cli}
+    conduit_by_name = {entry["name"]: entry for entry in conduit}
     wheels_by_identity = {(entry["name"], entry["sha256"]): entry for entry in wheels}
     proof_by_name = {entry["name"]: entry for entry in fastdb_proof}
     referenced_wheels: set[tuple[str, str]] = set()
@@ -665,10 +710,7 @@ def _validate_candidate_bindings(options: argparse.Namespace, problems: list[str
             if key in rows:
                 problems.append(f"duplicate ABI row {key[0]}/{key[1]}: {name} and {rows[key][0]}")
             rows[key] = (name, payload)
-        targets = set()
-        for entry in cli:
-            stem = entry["name"][:-len(".exe")] if entry["name"].endswith(".exe") else entry["name"]
-            targets.add(stem[len("c3-"):])
+        targets = {name.removeprefix("c4-").removesuffix(".exe") for name in conduit_by_name}
         expected = {(target, python) for target in targets for python in options.expect_abi_python
                     if target_supports_python(target, python)}
         for key in sorted(expected - set(rows)):
@@ -688,9 +730,9 @@ def _validate_candidate_bindings(options: argparse.Namespace, problems: list[str
 
             ctwo_art = artifact(lambda entry: entry.get("distribution") == "c-two")
             fastdb_art = artifact(lambda entry: entry.get("distribution") == "fastdb4py")
-            cli_art = artifact(lambda entry: str(entry.get("name", "")).startswith("c3-"))
+            conduit_art = artifact(lambda entry: str(entry.get("name", "")).startswith("c4-"))
             for label, found in (("c-two wheel", ctwo_art), ("fastdb4py wheel", fastdb_art),
-                                 ("c3 executable", cli_art)):
+                                 ("c4 executable", conduit_art)):
                 if found is None:
                     problems.append(f"receipt {name} does not bind its {label}")
             decision = payload.get("fastdb")
@@ -734,22 +776,22 @@ def _validate_candidate_bindings(options: argparse.Namespace, problems: list[str
                             problems.append(f"receipt {name} wheel_abi {recorded} differs from "
                                             f"row python {python}")
 
-            if cli_art is not None:
-                cli_name = str(cli_art.get("name"))
-                if not cli_name.startswith(f"c3-{target}"):
-                    problems.append(f"receipt {name} CLI artifact {cli_name} does not match "
+            if conduit_art is not None:
+                conduit_name = str(conduit_art.get("name"))
+                suffix = ".exe" if target.endswith("-pc-windows-msvc") else ""
+                if conduit_name != f"c4-{target}{suffix}":
+                    problems.append(f"receipt {name} conduit artifact {conduit_name} does not match "
                                     f"row target {target}")
-                inventory = cli_by_name.get(cli_name)
-                if inventory is None or inventory["sha256"] != cli_art.get("sha256"):
-                    problems.append(f"receipt {name} CLI bytes do not match the retained "
-                                    f"{cli_name or 'CLI artifact'}")
-                if meta and "c3_version" in meta:
-                    expected_cli_version = f"c3 {meta['c3_version']}"
-                    if payload.get("cli_version") != expected_cli_version:
-                        problems.append(
-                            f"receipt {name} cli_version {payload.get('cli_version')!r} "
-                            f"does not match {expected_cli_version!r}"
-                        )
+                inventory = conduit_by_name.get(conduit_name)
+                if inventory is None or inventory["sha256"] != conduit_art.get("sha256"):
+                    problems.append(f"receipt {name} conduit bytes do not match the retained {conduit_name}")
+            if meta and "c4_version" in meta:
+                expected_conduit_version = f"c4 {meta['c4_version']}"
+                if payload.get("conduit_version") != expected_conduit_version:
+                    problems.append(
+                        f"receipt {name} conduit_version {payload.get('conduit_version')!r} "
+                        f"does not match {expected_conduit_version!r}"
+                    )
 
             expected_ctwo_version = (
                 meta.get("c_two_version") if meta else None
@@ -790,6 +832,55 @@ def _validate_candidate_bindings(options: argparse.Namespace, problems: list[str
         for identity in sorted(set(wheels_by_identity) - referenced_wheels):
             problems.append(f"retained wheel {identity[0]} is not consumed by any ABI row")
 
+    if conduit_by_name and meta and "c4_version" in meta:
+        expected_conduit_version = f"c4 {meta['c4_version']}"
+
+        def check_conduit_receipt(receipt_name: str, payload: dict, target: str) -> None:
+            suffix = ".exe" if target.endswith("-pc-windows-msvc") else ""
+            expected_name = f"c4-{target}{suffix}"
+            artifacts = payload.get("artifacts")
+            conduit_art = (
+                next((entry for entry in artifacts
+                      if isinstance(entry, dict) and str(entry.get("name", "")).startswith("c4-")), None)
+                if isinstance(artifacts, list) else None
+            )
+            if conduit_art is None:
+                problems.append(f"receipt {receipt_name} does not bind its c4 executable")
+            else:
+                actual_name = str(conduit_art.get("name"))
+                if actual_name != expected_name:
+                    problems.append(
+                        f"receipt {receipt_name} conduit artifact {actual_name} does not match "
+                        f"target {target}"
+                    )
+                inventory = conduit_by_name.get(expected_name)
+                if inventory is None or inventory["sha256"] != conduit_art.get("sha256"):
+                    problems.append(
+                        f"receipt {receipt_name} conduit bytes do not match the retained {expected_name}"
+                    )
+            if payload.get("conduit_version") != expected_conduit_version:
+                problems.append(
+                    f"receipt {receipt_name} conduit_version {payload.get('conduit_version')!r} "
+                    f"does not match {expected_conduit_version!r}"
+                )
+
+        for name, payload in sorted(parsed_receipts.items()):
+            if not isinstance(payload, dict):
+                continue
+            if name.startswith("smoke-") and name.endswith(".json"):
+                target = name.removeprefix("smoke-").removesuffix(".json")
+                check_conduit_receipt(name, payload, target)
+            elif (name.startswith("standard-user-") and name.endswith(".json")
+                  and not name.endswith(".wrapper.json")):
+                target = name.removeprefix("standard-user-").removesuffix(".json")
+                check_conduit_receipt(name, payload, target)
+            elif name == "sdist-proof.json":
+                lifecycle = payload.get("lifecycle")
+                if not isinstance(lifecycle, dict):
+                    problems.append("receipt sdist-proof.json has no embedded lifecycle receipt")
+                else:
+                    check_conduit_receipt("sdist-proof.json", lifecycle, "x86_64-unknown-linux-gnu")
+
     if options.expect_wheel_name or options.expect_wheel_version:
         expected_name = (options.expect_wheel_name.replace("_", "-").lower()
                          if options.expect_wheel_name else None)
@@ -821,6 +912,7 @@ def command_manifest(options: argparse.Namespace) -> int:
                    if path.is_file() and path.name != output.name and not path.name.endswith(".sha256"))
 
     cli: list[dict] = []
+    conduit: list[dict] = []
     wheels: list[dict] = []
     java: list[dict] = []
     sdist: list[dict] = []
@@ -838,6 +930,8 @@ def command_manifest(options: argparse.Namespace) -> int:
             installers.append(artifact_entry(path))
         elif name.startswith("c3-") and not name.endswith((".json", ".whl", ".tar.gz")):
             cli.append(artifact_entry(path))
+        elif name.startswith("c4-") and not name.endswith((".json", ".whl", ".tar.gz")):
+            conduit.append(artifact_entry(path))
         elif name.startswith("fastdb4py-") and name.endswith((".whl", ".tar.gz")):
             fastdb_proof.append(artifact_entry(path))
         elif name in FASTDB_PROOF_NAMES:
@@ -863,11 +957,11 @@ def command_manifest(options: argparse.Namespace) -> int:
         else:
             problems.append(f"unclassified candidate file {path.relative_to(root)}")
 
-    expected_counts = {"cli": options.expect_cli, "wheels": options.expect_wheels,
+    expected_counts = {"cli": options.expect_cli, "conduit": options.expect_conduit, "wheels": options.expect_wheels,
                        "sdist": options.expect_sdist, "java": options.expect_java,
                        "fastdb_proof": options.expect_fastdb_proof,
                        "installers": options.expect_installers}
-    actual_counts = {"cli": len(cli), "wheels": len(wheels), "sdist": len(sdist), "java": len(java),
+    actual_counts = {"cli": len(cli), "conduit": len(conduit), "wheels": len(wheels), "sdist": len(sdist), "java": len(java),
                      "fastdb_proof": len(fastdb_proof), "installers": len(installers)}
     for kind, expected in expected_counts.items():
         if expected is not None and actual_counts[kind] != expected:
@@ -875,6 +969,15 @@ def command_manifest(options: argparse.Namespace) -> int:
     for required in options.require_cli_name or []:
         if not any(entry["name"] == required for entry in cli):
             problems.append(f"missing required CLI artifact {required}")
+
+    for required in options.require_conduit_name:
+        if not any(entry["name"] == required for entry in conduit):
+            problems.append(f"missing required conduit artifact {required}")
+    if cli and conduit:
+        cli_targets = {entry["name"].removeprefix("c3-").removesuffix(".exe") for entry in cli}
+        conduit_targets = {entry["name"].removeprefix("c4-").removesuffix(".exe") for entry in conduit}
+        if cli_targets != conduit_targets:
+            problems.append("CLI and conduit target sets differ")
 
     receipts_by_prefix: dict[str, int] = {}
     unmatched: list[str] = []
@@ -961,8 +1064,14 @@ def command_manifest(options: argparse.Namespace) -> int:
         except HelperError as error:
             problems.append(str(error))
 
+    if conduit or options.expect_abi_python or "c4_version" in meta:
+        try:
+            validate_c4_version(meta.get("c4_version"))
+        except HelperError as error:
+            problems.append(str(error))
+
     abi_rows, _proof_by_name = _validate_candidate_bindings(
-        options, problems, cli, wheels, fastdb_proof, parsed_receipts, meta=meta)
+        options, problems, conduit, wheels, fastdb_proof, parsed_receipts, meta=meta)
 
     if problems:
         for problem in problems:
@@ -979,6 +1088,7 @@ def command_manifest(options: argparse.Namespace) -> int:
                    "receipts_by_prefix": receipts_by_prefix,
                    "receipts": len(receipts)},
         "cli": cli,
+        "conduit": conduit,
         "wheels": wheels,
         "java": java,
         "sdist": sdist,
@@ -988,7 +1098,7 @@ def command_manifest(options: argparse.Namespace) -> int:
     }
     output.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     sidecar_for(output).write_text(f"{sha256_file(output)}  {output.name}\n", encoding="utf-8")
-    print(f"manifest {output} cli={len(cli)} wheels={len(wheels)} sdist={len(sdist)} "
+    print(f"manifest {output} cli={len(cli)} conduit={len(conduit)} wheels={len(wheels)} sdist={len(sdist)} "
           f"java={len(java)} fastdb_proof={len(fastdb_proof)} installers={len(installers)} receipts={len(receipts)}")
     return 0
 
@@ -1004,6 +1114,12 @@ def main(argv: list[str] | None = None) -> int:
     verify = commands.add_parser("verify", help="Verify files against .sha256 sidecars")
     verify.add_argument("files", nargs="+")
     verify.set_defaults(handler=command_verify)
+
+    verify_pe = commands.add_parser("verify-pe", help="Verify the PE machine for a Windows target")
+    verify_pe.add_argument("file")
+    verify_pe.add_argument("--target", required=True,
+                           choices=("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"))
+    verify_pe.set_defaults(handler=command_verify_pe)
 
     inspect = commands.add_parser("inspect-sdist", help="Validate the sdist member tree")
     inspect.add_argument("archive")
@@ -1029,6 +1145,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest.add_argument("--meta", action="append", default=[],
                           help="key=value provenance such as c_two_version=0.6.0")
     manifest.add_argument("--expect-cli", type=int, default=None)
+    manifest.add_argument("--expect-conduit", type=int, default=None)
     manifest.add_argument("--expect-wheels", type=int, default=None)
     manifest.add_argument("--expect-java", type=int, default=None)
     manifest.add_argument("--java-prefix", default=None)
@@ -1037,6 +1154,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest.add_argument("--expect-fastdb-proof", type=int, default=None)
     manifest.add_argument("--expect-installers", type=int, default=None)
     manifest.add_argument("--require-cli-name", action="append", default=[])
+    manifest.add_argument("--require-conduit-name", action="append", default=[])
     manifest.add_argument("--wheel-prefix", default=None)
     manifest.add_argument("--sdist-prefix", default="c_two-")
     manifest.add_argument("--expect-wheel-name", default=None,

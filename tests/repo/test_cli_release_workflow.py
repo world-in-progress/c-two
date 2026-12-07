@@ -36,6 +36,43 @@ def test_cli_release_requires_one_explicit_candidate():
     assert "workflow_run" not in _workflow_text()
 
 
+def test_conduit_release_requires_an_explicit_candidate_and_protected_publication():
+    text = (_repo_root() / ".github/workflows/conduit-release.yml").read_text(encoding="utf-8")
+    workflow = yaml.load(text, Loader=yaml.BaseLoader)
+    assert workflow["name"] == "Conduit Release"
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"candidate_run_id"}
+    assert inputs["candidate_run_id"]["required"] == "true"
+    assert workflow["concurrency"] == {"group": "conduit-release-promotion", "cancel-in-progress": "false"}
+    prepare = workflow["jobs"]["prepare"]
+    assert prepare["permissions"] == {"actions": "read", "contents": "read"}
+    assert "github.repository == 'world-in-progress/c-two'" in prepare["if"]
+    assert "github.ref == 'refs/heads/main'" in prepare["if"]
+    assert "github.event_name == 'workflow_dispatch'" in prepare["if"]
+    assert "--target conduit-github-release" in text
+    publish = workflow["jobs"]["publish"]
+    assert publish["needs"] == "prepare"
+    assert publish["if"].strip() == "needs.prepare.outputs.action == 'upload'"
+    assert publish["permissions"] == {"contents": "write"}
+    assert publish["environment"] == "github-release"
+
+
+def test_candidate_conduit_builds_locked_native_artifacts_without_fastdb_setup():
+    text = (_repo_root() / ".github/actions/candidate-conduit/action.yml").read_text(encoding="utf-8")
+    action = yaml.load(text, Loader=yaml.BaseLoader)
+    steps = action["runs"]["steps"]
+    builds = [step for step in steps if step.get("name", "").startswith("Build c4")]
+    assert {step["if"] for step in builds} == {
+        "runner.os == 'Linux'", "runner.os == 'macOS'", "runner.os == 'Windows'",
+    }
+    assert all("cargo build --locked --manifest-path " in step["run"] for step in builds)
+    assert all("conduit/Cargo.toml --release --target " in step["run"] for step in builds)
+    assert all(marker not in text for marker in ("FASTDB_", "cmake", "setup-cpp-cache", "report-cpp-cache"))
+    upload = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
+    assert upload["with"] == {"name": "rc-conduit-${{ inputs.target }}", "path": "conduit-dist/"}
+
+
 @pytest.mark.parametrize("changed", ["version", "executable", "LIBDIR", "LDLIBRARY", "LIBRARY", "SOABI"])
 def test_cargo_cache_identity_tracks_the_actual_python(changed, tmp_path, monkeypatch):
     import subprocess
@@ -146,7 +183,7 @@ def test_cli_release_publishes_installer_assets_under_stable_names():
         _repo_root() / ".github" / "scripts" / "promote_release_candidate.py"
     ).read_text(encoding="utf-8")
 
-    assert 'EXPECTED_INSTALLER_NAMES = ("c3-installer.sh", "c3-installer.ps1")' in script
+    assert 'EXPECTED_C3_INSTALLER_NAMES = ("c3-installer.sh", "c3-installer.ps1")' in script
     assert '"fastdb-LICENSE"' in script
     assert '"fastdb-THIRD_PARTY_NOTICES.txt"' in script
 

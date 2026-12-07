@@ -312,6 +312,10 @@ def cli_name(target: str) -> str:
     return f"c3-{target}{'.exe' if target.endswith('windows-msvc') else ''}"
 
 
+def conduit_name(target: str) -> str:
+    return cli_name(target).replace("c3-", "c4-", 1)
+
+
 def candidate_tree(tmp_path: Path) -> Path:
     """A coherent miniature candidate mirroring the real receipt shapes."""
     root = tmp_path / "candidate"
@@ -323,6 +327,7 @@ def candidate_tree(tmp_path: Path) -> Path:
 
     for target in TARGETS:
         retain(cli_name(target), f"cli:{target}".encode())
+        retain(conduit_name(target), f"conduit:{target}".encode())
 
     wheel_sha: dict[str, str] = {}
     for target in TARGETS:
@@ -406,13 +411,13 @@ def candidate_tree(tmp_path: Path) -> Path:
                      "sha256": wheel_sha[
                          f"c_two-0.6.0-{tag}-{tag}-{PLATFORM_BY_TARGET[target]}.whl"],
                      "bytes": 6, "distribution": "c-two", "version": "0.6.0"},
-                    {"name": cli_name(target), "sha256": digest_of(f"cli:{target}".encode()),
+                    {"name": conduit_name(target), "sha256": digest_of(f"conduit:{target}".encode()),
                      "bytes": 7},
                 ],
                 "row": {"target": target, "python": python, "fastdb_mode": decision["mode"]},
                 "wheel_abi": {"interpreter": tag, "abi": tag},
                 "fastdb": decision,
-                "cli_version": "c3 0.2.0",
+                "conduit_version": "c4 0.1.0-rc.1",
                 "checks": [
                     {"status": "passed", "versions": {"c-two": "0.6.0"}},
                     {"status": "passed", "versions": {"c-two": "0.6.0"}},
@@ -437,7 +442,12 @@ def candidate_tree(tmp_path: Path) -> Path:
          "files": sorted(listing_files, key=lambda file: file["filename"])}).encode())
     retain("smoke-x86_64-unknown-linux-gnu.json", json.dumps(
         {"schema": "c-two.installed-wheel-smoke.v1", "status": "passed",
-         "source_commit_sha": SOURCE_SHA}).encode())
+         "source_commit_sha": SOURCE_SHA,
+         "conduit_version": "c4 0.1.0-rc.1",
+         "artifacts": [
+             {"name": conduit_name("x86_64-unknown-linux-gnu"),
+              "sha256": digest_of(b"conduit:x86_64-unknown-linux-gnu"), "bytes": 7},
+         ]}).encode())
     retain("sdist-inspect.json", json.dumps(
         {"schema": "c-two.release-candidate.sdist-inspection.v1", "status": "passed",
          "source_commit_sha": SOURCE_SHA,
@@ -445,7 +455,16 @@ def candidate_tree(tmp_path: Path) -> Path:
     retain("sdist-proof.json", json.dumps(
         {"schema": "c-two.release-candidate.sdist-proof.v1", "status": "executed",
          "source_commit_sha": SOURCE_SHA,
-         "sdist": {"name": "c_two-0.6.0.tar.gz", "sha256": digest_of(b"sdist")}}).encode())
+         "sdist": {"name": "c_two-0.6.0.tar.gz", "sha256": digest_of(b"sdist")},
+         "lifecycle": {
+             "schema": "c-two.installed-wheel-smoke.v1", "status": "passed",
+             "source_commit_sha": SOURCE_SHA,
+             "conduit_version": "c4 0.1.0-rc.1",
+             "artifacts": [
+                 {"name": conduit_name("x86_64-unknown-linux-gnu"),
+                  "sha256": digest_of(b"conduit:x86_64-unknown-linux-gnu"), "bytes": 7},
+             ],
+         }}).encode())
     return root
 
 
@@ -455,7 +474,9 @@ def manifest_args(root: Path, output: Path) -> list[str]:
         "--source-sha", SOURCE_SHA,
         "--event", "push", "--ref", "refs/heads/dev-feature",
         "--meta", "c_two_version=0.6.0", "--meta", "c3_version=0.2.0",
+        "--meta", "c4_version=0.1.0-rc.1",
         "--expect-cli", str(len(TARGETS)),
+        "--expect-conduit", str(len(TARGETS)),
         "--expect-wheels", str(len(ABI_ROWS)),
         "--expect-sdist", "1",
         "--expect-fastdb-proof", "6",
@@ -464,7 +485,7 @@ def manifest_args(root: Path, output: Path) -> list[str]:
         "--expect-wheel-version", "0.6.0",
     ]
     for target in TARGETS:
-        args += ["--require-cli-name", cli_name(target)]
+        args += ["--require-cli-name", cli_name(target), "--require-conduit-name", conduit_name(target)]
     for python in PYTHONS:
         args += ["--expect-abi-python", python]
     for prefix in ("rc-context", "abi-", "smoke-", "sdist-"):
@@ -502,6 +523,7 @@ def test_manifest_binds_the_full_candidate_matrix(rc, tmp_path):
     assert manifest["schema"] == "c-two.release-candidate.v1"
     assert manifest["source_commit_sha"] == SOURCE_SHA
     assert manifest["counts"]["cli"] == len(TARGETS)
+    assert manifest["counts"]["conduit"] == len(TARGETS)
     assert manifest["counts"]["wheels"] == len(ABI_ROWS)
     assert manifest["counts"]["sdist"] == 1
     assert manifest["counts"]["fastdb_proof"] == 6
@@ -515,12 +537,15 @@ def test_manifest_classifies_installers_as_their_own_asset_kind(rc, tmp_path):
     root = candidate_tree(tmp_path)
     sidecar_for_tree(write(root, "c3-installer.sh", b"installer"))
     sidecar_for_tree(write(root, "c3-installer.ps1", b"installer"))
-    args = manifest_args(root, root / "rc-manifest.json") + ["--expect-installers", "2"]
+    sidecar_for_tree(write(root, "c4-installer.sh", b"installer"))
+    sidecar_for_tree(write(root, "c4-installer.ps1", b"installer"))
+    args = manifest_args(root, root / "rc-manifest.json") + ["--expect-installers", "4"]
     assert rc.main(args) == 0
     manifest = json.loads((root / "rc-manifest.json").read_text(encoding="utf-8"))
     assert sorted(entry["name"] for entry in manifest["installers"]) == \
-        ["c3-installer.ps1", "c3-installer.sh"]
+        ["c3-installer.ps1", "c3-installer.sh", "c4-installer.ps1", "c4-installer.sh"]
     assert manifest["counts"]["cli"] == len(TARGETS)
+    assert manifest["counts"]["conduit"] == len(TARGETS)
 
 
 def test_manifest_fails_on_incomplete_inventory(rc, tmp_path, capsys):
@@ -601,11 +626,23 @@ def test_manifest_fails_when_receipt_bytes_do_not_match_retained_artifacts(rc, t
 
     root = candidate_tree(tmp_path)
 
-    def wrong_cli(receipt):
+    def wrong_conduit(receipt):
         receipt["artifacts"][2]["sha256"] = "0" * 64
-    rewrite_receipt(root, "abi-aarch64-apple-darwin-3.11.json", wrong_cli)
+    rewrite_receipt(root, "abi-aarch64-apple-darwin-3.11.json", wrong_conduit)
     assert rc.main(manifest_args(root, root / "rc-manifest.json")) == 1
-    assert "CLI bytes do not match" in capsys.readouterr().err
+    assert "conduit bytes do not match" in capsys.readouterr().err
+
+    root = candidate_tree(tmp_path / "bad-smoke")
+    rewrite_receipt(root, "smoke-x86_64-unknown-linux-gnu.json",
+                    lambda receipt: receipt.update(conduit_version="c4 9.9.9"))
+    assert rc.main(manifest_args(root, root / "rc-manifest.json")) == 1
+    assert "conduit_version" in capsys.readouterr().err
+
+    root = candidate_tree(tmp_path / "bad-sdist")
+    rewrite_receipt(root, "sdist-proof.json",
+                    lambda receipt: receipt["lifecycle"]["artifacts"][0].update(sha256="0" * 64))
+    assert rc.main(manifest_args(root, root / "rc-manifest.json")) == 1
+    assert "conduit bytes do not match" in capsys.readouterr().err
 
 
 def test_manifest_fails_when_a_retained_wheel_is_not_consumed(rc, tmp_path, capsys):
@@ -867,10 +904,17 @@ def test_target_workflows_keep_the_complete_abi_inventory_and_local_dependencies
         assert caller["with"]["source-sha"] == "${{ needs.context.outputs.source_sha }}"
         workflow = yaml.safe_load((_ROOT / caller["uses"]).read_text())
         job = workflow["jobs"][consumer]
-        # Dependency IDs resolve inside one target invocation, never to the
-        # parent's complete cross-platform CLI matrix.
-        assert job["needs"] == ("cli" if family == "native" else ["cli", "build-wheels-linux"])
-        assert workflow["jobs"]["cli"]["steps"][0]["with"]["ref"] == "${{ inputs.source-sha }}"
+        assert job["needs"] == ("conduit" if family == "native" else ["conduit", "build-wheels-linux"])
+        for builder, product in (("cli", "c3"), ("conduit", "c4")):
+            build = workflow["jobs"][builder]
+            assert build["name"] == product and "needs" not in build
+            assert build["steps"][0]["with"]["ref"] == "${{ inputs.source-sha }}"
+            assert build["steps"][1]["uses"] == f"./.github/actions/candidate-{builder}"
+            assert build["steps"][1]["with"]["target"] == "${{ inputs.target }}"
+        if family == "linux":
+            assert workflow["jobs"]["sdist"]["needs"] == "conduit"
+            conduit_action = workflow["jobs"]["conduit"]["steps"][1]
+            assert conduit_action["with"]["manylinux-image"] == "${{ inputs.manylinux-image }}"
         for platform in caller["strategy"]["matrix"]["include"]:
             if family == "native":
                 assert caller["with"]["abi-groups"] == "${{ toJSON(matrix.abi-groups) }}"
@@ -960,8 +1004,9 @@ def test_validate_c_two_version_rejects_unnormalized_or_out_of_subset_versions(r
     ("0.9.0-rc.1", True),
     ("0.9.0-rc.12", True),
 ])
-def test_validate_c3_version_accepts_strict_ascii_semver(rc, version, expected_prerelease):
-    assert rc.validate_c3_version(version) is expected_prerelease
+@pytest.mark.parametrize("product", ["c3", "c4"])
+def test_rust_product_versions_accept_strict_ascii_semver(rc, version, expected_prerelease, product):
+    assert getattr(rc, f"validate_{product}_version")(version) is expected_prerelease
 
 
 @pytest.mark.parametrize("bad_version", [
@@ -976,12 +1021,14 @@ def test_validate_c3_version_accepts_strict_ascii_semver(rc, version, expected_p
     "0.9.0-rc.١",
     "０.9.0",
 ])
-def test_validate_c3_version_rejects_leading_zeros_non_ascii_and_invalid_suffixes(rc, bad_version):
-    with pytest.raises(rc.HelperError):
-        rc.validate_c3_version(bad_version)
+@pytest.mark.parametrize("product", ["c3", "c4"])
+def test_rust_product_versions_reject_invalid_semver(rc, bad_version, product):
+    with pytest.raises(rc.HelperError, match=f"{product} version"):
+        getattr(rc, f"validate_{product}_version")(bad_version)
 
 
-def test_c3_version_sort_key_orders_prereleases_before_stable(rc):
+@pytest.mark.parametrize("product", ["c3", "c4"])
+def test_rust_product_version_sort_key_orders_prereleases_before_stable(rc, product):
     ordered = [
         "0.8.0",
         "0.9.0-alpha.1",
@@ -992,10 +1039,10 @@ def test_c3_version_sort_key_orders_prereleases_before_stable(rc):
         "0.9.0",
         "0.9.1",
     ]
-    assert sorted(reversed(ordered), key=rc.c3_version_sort_key) == ordered
+    assert sorted(reversed(ordered), key=getattr(rc, f"{product}_version_sort_key")) == ordered
 
 
-def test_read_repo_versions_uses_project_versions_in_all_three_manifests(rc, tmp_path):
+def test_read_repo_versions_uses_project_versions_in_all_four_manifests(rc, tmp_path):
     (tmp_path / "sdk" / "python").mkdir(parents=True)
     (tmp_path / "cli").mkdir(parents=True)
     (tmp_path / "sdk" / "python" / "pyproject.toml").write_text(
@@ -1007,6 +1054,10 @@ def test_read_repo_versions_uses_project_versions_in_all_three_manifests(rc, tmp
         '[package]\nname = "c3"\nversion = "0.9.0-rc.1"\n',
         encoding="utf-8",
     )
+    (tmp_path / "conduit").mkdir()
+    (tmp_path / "conduit" / "Cargo.toml").write_text(
+        '[package]\nname = "c2-conduit"\nversion = "0.1.0-rc.1"\n', encoding="utf-8",
+    )
     java = tmp_path / "sdk/java"
     java.mkdir()
     (java / "pom.xml").write_text(
@@ -1014,7 +1065,7 @@ def test_read_repo_versions_uses_project_versions_in_all_three_manifests(rc, tmp
         '<parent><version>9.9.9</version></parent><version>0.13.0-rc.1</version></project>',
         encoding="utf-8",
     )
-    assert rc.read_repo_versions(tmp_path) == ("0.13.0rc1", "0.9.0-rc.1", "0.13.0-rc.1")
+    assert rc.read_repo_versions(tmp_path) == ("0.13.0rc1", "0.9.0-rc.1", "0.1.0-rc.1", "0.13.0-rc.1")
 
 
 def test_manifest_accepts_prerelease_versions_and_rejects_invalid_meta_versions(rc, tmp_path, capsys):
@@ -1043,15 +1094,15 @@ def test_manifest_accepts_prerelease_versions_and_rejects_invalid_meta_versions(
     assert rc.main(manifest_args(root, root / "rc-manifest.json")) == 1
     assert "c-two wheel version" in capsys.readouterr().err
 
-    # Mismatched ABI cli_version fails closed at candidate sealing.
+    # Mismatched ABI conduit_version fails closed at candidate sealing.
     root2 = candidate_tree(tmp_path / "cli-mismatch")
     rewrite_receipt(
         root2,
         "abi-x86_64-unknown-linux-gnu-3.12.json",
-        lambda payload: payload.update(cli_version="c3 0.1.9"),
+        lambda payload: payload.update(conduit_version="c4 0.1.9"),
     )
     assert rc.main(manifest_args(root2, root2 / "rc-manifest.json")) == 1
-    assert "cli_version" in capsys.readouterr().err
+    assert "conduit_version" in capsys.readouterr().err
 
     # Mismatched installed check version fails closed at candidate sealing.
     root3 = candidate_tree(tmp_path / "check-mismatch")
