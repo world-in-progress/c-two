@@ -210,7 +210,21 @@ try {
         Fail "checksum sidecar $name.sha256 does not contain a sha256 digest"
     }
     $expected = $Matches[1].ToLowerInvariant()
-    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $assetPath).Hash.ToLowerInvariant()
+    # Compute SHA-256 directly through .NET rather than the Get-FileHash script
+    # function, which fails under Windows PowerShell 5.1 when a parent pwsh 7
+    # session places its Modules directory ahead on PSModulePath.
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($assetPath)
+        try {
+            $hashBytes = $sha.ComputeHash($stream)
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+    $actual = ([System.BitConverter]::ToString($hashBytes)).Replace("-", "").ToLowerInvariant()
     if ($expected -ne $actual) {
         Fail "checksum mismatch for ${name}: expected $expected, got $actual"
     }
