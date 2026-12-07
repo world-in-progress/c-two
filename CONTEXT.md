@@ -181,7 +181,7 @@ A same-machine connection to an `ipc://` address that needs no relay.
 _Avoid_: local relay, native mode
 
 **relay**:
-The standalone `c3 relay` process that resolves route names across machines and forwards calls over HTTP. SDKs never embed or start it.
+The standalone `c4 relay` process (from `conduit/`) that resolves route names across machines and forwards calls over HTTP. SDKs never embed or start it.
 _Avoid_: 中继, proxy, gateway, broker
 
 **relay 锚点 / relay anchor**:

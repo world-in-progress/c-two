@@ -86,19 +86,19 @@ uv run python examples/python/local.py
 uv run python examples/python/ipc_resource.py
 uv run python examples/python/ipc_client.py <address>
 
-# Relay mesh example, three terminals (with shared CARGO_TARGET_DIR above, build c3 into it and add to PATH;
-# or run `python tools/dev/c3_tool.py --build --link` without CARGO_TARGET_DIR set)
-cargo build --manifest-path cli/Cargo.toml && export PATH="$CARGO_TARGET_DIR/debug:$PATH"
-c3 relay --bind 127.0.0.1:8300
+# Relay mesh example, three terminals (with shared CARGO_TARGET_DIR above, build c4 into it and add to PATH;
+# or run `python tools/dev/c4_tool.py --build --link` without CARGO_TARGET_DIR set)
+cargo build --manifest-path conduit/Cargo.toml && export PATH="$CARGO_TARGET_DIR/debug:$PATH"
+c4 relay --bind 127.0.0.1:8300
 uv run python examples/python/relay_mesh/resource.py
 uv run python examples/python/relay_mesh/client.py
 
 # Example dependencies such as pandas
 uv sync --group examples
 
-# CLI tool
-c3 --version
-c3 relay --upstream grid=my_server@ipc://my_server --bind 127.0.0.1:8080
+# CLI & Conduit
+c3 --version && c4 --version
+c4 relay --upstream grid=my_server@ipc://my_server --bind 127.0.0.1:8080
 ```
 
 Windows ARM64 uses the same native source gates on `windows-11-arm`, including Rust/Python/Node interoperability and standard-user consumers. Release wheels cover Python 3.11–3.14 and 3.14t on ARM64; other platforms retain 3.10. Windows syntax-only 3.10 checks install/find `3.10-windows-x86_64-none`; runtime tests must use the native architecture.
@@ -165,7 +165,7 @@ Retired surfaces have no compatibility aliases; names of still-supported interna
 | `_native.CoreError`, legacy-named error codec APIs, Python error-wire parsers, `ERROR_Code`, `CCError.serialize` / `deserialize`, `_native.encode_error_wire` / `decode_error_wire_parts`, `CoreError.error_bytes`, `server/reply.py` (`wrap_error`, `unpack_resource_result`) | Use `c_two.error.ErrorCode`, `CoreError.semantic`, `CCBaseError.transport_phase` and the native canonical error registry; Rust transports own `C2E1` wire encoding/decoding. |
 | Python `side × stage` error classes (`ResourceDeserializeInput`, `ResourceInputFromBuffer`, `ResourceSerializeOutput`, `ResourceExecuteFunction`, `ClientSerializeInput`, `ClientDeserializeOutput`, `ClientOutputFromBuffer`, `ClientCallResource`) and `RegistryUnavailable` / `RouteWatchUnavailable` subclasses | Use `ResourceExecutionError` (code 3) and `SerializationError` (codes 1, 2, 4, 5, 6, 8 with `side` and `stage`); codes 7, 705 and 712 project to `CCError`. |
 | Name-only relay resolve/probe/call and Python or route-name-only relay IPC trust | Validate `ExpectedRouteContract` plus native server and server-instance identity. |
-| SDK relay-server lifecycle APIs | Run standalone `c3 relay` through external orchestration. |
+| SDK relay-server lifecycle APIs | Run standalone `c4 relay` through external orchestration. |
 | Python `wait_closed()`, its Core blocking bridge, per-connection observation workers | Use `ConnectionEvents.recv()` and the existing Rust async close barrier. |
 | Python `c_two.mem.ChunkAssembler`, `MemHandle`, `_native.ChunkAssembler`, `_native.MemHandle`, consumed/released manual wrappers | Use automatic Rust `ChunkRegistry` / `ChunkAssembler` / `ReassemblyBacking`; Rust memory APIs remain supported. |
 | Replaceable receive-pool slots and safe coordinate-to-lease constructors | Frame admission mints pool-bound carriers; prepared SHM replies carry their allocated owner. |
@@ -214,7 +214,7 @@ Retired surfaces have no compatibility aliases; names of still-supported interna
 | `core/foundation/c2-mem/`, `core/foundation/c2-mem-ffi/` | [Memory policy](docs/reference/memory-policy.md), [C ABI](docs/reference/c-abi.md), [payload lifetimes](docs/reference/payload-lifetime.md) |
 | `core/transport/c2-local/`, `core/foundation/c2-local-security/`, endpoint parts of `core/foundation/c2-config/` | [Local endpoint lifecycle](docs/reference/local-endpoint-lifecycle.md), [Windows native implementation](docs/reference/windows-native-implementation.md), [configuration](docs/reference/configuration.md) |
 | `core/protocol/c2-wire/`, `core/transport/c2-ipc/`, `core/transport/c2-server/` | [IPC handshake](docs/reference/ipc-handshake.md), [memory policy](docs/reference/memory-policy.md), [payload lifetimes](docs/reference/payload-lifetime.md), [Runtime lifecycle](docs/reference/runtime-lifecycle.md) |
-| Relay in `core/transport/c2-http/` | [Contracts and routing](docs/reference/contracts-and-routing.md), [configuration](docs/reference/configuration.md), [c3](cli/README.md) |
+| `core/transport/c2-mesh/`, `conduit/` | [Contracts and routing](docs/reference/contracts-and-routing.md), [configuration](docs/reference/configuration.md), [c4](conduit/README.md) |
 | `core/runtime/c2-core/` | [Runtime lifecycle](docs/reference/runtime-lifecycle.md), [contracts and routing](docs/reference/contracts-and-routing.md), [errors](docs/reference/errors.md) |
 | `core/foundation/c2-contract/`, `core/foundation/c2-codegen/` | [Contracts and routing](docs/reference/contracts-and-routing.md), [c3 portable contracts](cli/README.md#portable-contracts) |
 | `core/foundation/c2-error/` | [Errors](docs/reference/errors.md) |

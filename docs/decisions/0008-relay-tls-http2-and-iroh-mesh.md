@@ -120,3 +120,7 @@ Mesh 11（`PROTOCOL_VERSION = 11`）替换 Mesh 10，不保留兼容路径。认
 ## 2026-12-05 修订：relay / bridge 运行时与服务端配置拆入 `c2-mesh`
 
 原第 1 节置于 `c2-http`（`relay` feature）的 relay 服务端、跨机 `iroh` Mesh 与 `bridge` 运行时，以及原置于 `c2-config` 的 `RelayConfig`、`BridgeConfig`、`RelayBridgeSpec`、`IrohSeedAddr` 与服务端环境变量键，统一迁入独立工作区 crate `core/transport/c2-mesh`，不依赖 `c2-core`、`c2-codegen` 或 FastDB。`c2-http` 移除 `relay` 与 `test-support` feature，仅保留 HTTP/HTTPS 客户端与 `/_c2/*` 线编解码；`c2-config` 默认只加载 13 个 Core/客户端/Host 环境变量键，relay（18 键）与 bridge（6 键）通过 `EnvCatalog::load_with_keys` 按角色显式 Opt-in 读取。既有的信任边界、协议版本、TLS 校验及各语言 SDK 零 `iroh` 依赖约束均保持不变。
+
+## 2026-12-06 修订：`c4`（C-Two Compact Conduit）与 `c3` 正交拆分
+
+`relay` 与 `bridge` 守护子命令从 `c3`（`cli/`）迁出至独立纯 Rust 包 `conduit/`（crate `c2-conduit`，二进制 `c4`，`0.1.0-rc.1` 起独立演进），零 `c2-core`、`c2-codegen` 与 FastDB C++ 依赖；默认状态目录同步切割为 `~/.c4-relay` 与 `~/.c4-bridge`（`C2_RELAY_*` / `C2_BRIDGE_*` 环境变量保持不变）。`c3`（`cli/`）收敛为 `contract`、`endpoint`、`registry` 三个开发/运维交互子命令，不再依赖 `c2-mesh`、`iroh`、`axum`、`zstd` 或 `c2-core`（仅保留测试期 `dev-dependency`），并将 `/_peers` 与 `/_routes` 纯 HTTP 线 DTO 放在 `c2-http` 共享。既有的三面入口隔离、TLS/指纹校验与 Mesh 11 认证/压缩语义均保持不变。
