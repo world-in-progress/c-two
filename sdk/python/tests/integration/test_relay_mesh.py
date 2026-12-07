@@ -170,8 +170,8 @@ def _wait_for_peer(url: str, relay_id: str, *, timeout: float = 8.0):
 class TestSingleRelay:
     """Tests with one relay."""
 
-    def test_register_and_resolve(self, start_c3_relay, route_scope_attestor_binary):
-        relay = start_c3_relay()
+    def test_register_and_resolve(self, start_c4_relay, route_scope_attestor_binary):
+        relay = start_c4_relay()
         base = relay.url
 
         # Register a mock upstream.
@@ -199,14 +199,14 @@ class TestSingleRelay:
         with pytest.raises(urllib.error.HTTPError, match="404"):
             urllib.request.urlopen(_resolve_url(base, "grid"), timeout=5)
 
-    def test_peers_empty(self, start_c3_relay):
-        relay = start_c3_relay()
+    def test_peers_empty(self, start_c4_relay):
+        relay = start_c4_relay()
 
         peers = _http_get_json(f"{relay.url}/_peers")
         assert peers == []
 
-    def test_register_rejects_incomplete_crm_tag_before_ipc_connect(self, start_c3_relay):
-        relay = start_c3_relay()
+    def test_register_rejects_incomplete_crm_tag_before_ipc_connect(self, start_c4_relay):
+        relay = start_c4_relay()
         req = _http_post(
             f"{relay.url}/_register",
             {
@@ -232,13 +232,13 @@ class TestSingleRelay:
 class TestTwoRelayMesh:
     """Tests with two relays in a mesh."""
 
-    def test_gossip_route_propagation(self, start_c3_relay):
-        relay_a = start_c3_relay(
+    def test_gossip_route_propagation(self, start_c4_relay):
+        relay_a = start_c4_relay(
             relay_id="relay-a",
         )
         url_a = relay_a.url
 
-        relay_b = start_c3_relay(
+        relay_b = start_c4_relay(
             relay_id="relay-b",
             seeds=[url_a],
         )
@@ -264,13 +264,13 @@ class TestTwoRelayMesh:
         assert peer_b["address"] == {"http_url": url_b}
         assert "url" not in peer_b
 
-    def test_route_withdraw_propagation(self, start_c3_relay, route_scope_attestor_binary):
-        relay_a = start_c3_relay(
+    def test_route_withdraw_propagation(self, start_c4_relay, route_scope_attestor_binary):
+        relay_a = start_c4_relay(
             relay_id="relay-a",
         )
         url_a = relay_a.url
 
-        relay_b = start_c3_relay(
+        relay_b = start_c4_relay(
             relay_id="relay-b",
             seeds=[url_a],
         )
@@ -298,14 +298,14 @@ class TestTwoRelayMesh:
         # Resolve on B should now 404.
         _wait_for_route_missing(url_b, "net")
 
-    def test_peer_discovery_bidirectional(self, start_c3_relay):
+    def test_peer_discovery_bidirectional(self, start_c4_relay):
         """Both relays should discover each other after join."""
-        relay_a = start_c3_relay(
+        relay_a = start_c4_relay(
             relay_id="relay-a",
         )
         url_a = relay_a.url
 
-        relay_b = start_c3_relay(
+        relay_b = start_c4_relay(
             relay_id="relay-b",
             seeds=[url_a],
         )
@@ -319,14 +319,14 @@ class TestTwoRelayMesh:
         peers_b = _wait_for_peer(url_b, "relay-a")
         assert any(p["relay_id"] == "relay-a" for p in peers_b)
 
-    def test_resolve_returns_relay_url(self, start_c3_relay):
+    def test_resolve_returns_relay_url(self, start_c4_relay):
         """/_resolve response includes the relay_url of the registering relay."""
-        relay_a = start_c3_relay(
+        relay_a = start_c4_relay(
             relay_id="relay-a",
         )
         url_a = relay_a.url
 
-        relay_b = start_c3_relay(
+        relay_b = start_c4_relay(
             relay_id="relay-b",
             seeds=[url_a],
         )

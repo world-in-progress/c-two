@@ -213,19 +213,32 @@ def test_full_scope_preserves_coverage_and_reuses_prepared_outputs(monkeypatch):
         for name, command, _ in gates[index["cli-artifact"]:]:
             assert not any("cli/Cargo.toml" in part for part in command), name
         dependencies = {name: set(required) for name, _, required in gates}
+        assert index["conduit-build"] < index["conduit-test"] < index["conduit-artifact"] < index["python-suite"]
+        assert {"conduit-build", "conduit-test"}.isdisjoint(runner.SOURCE_MODE_GATES)
+        assert dependencies["conduit-test"] == {"conduit-build"}
+        assert dependencies["conduit-artifact"] == {"conduit-test"}
+        assert dependencies["conduit-smoke"] == {"conduit-artifact"}
+        assert "conduit-artifact" in dependencies["wheel-consumer"]
         assert dependencies["cli-artifact"] == {"cli-test"}
-        assert dependencies["java-validation"] == {"python-build", "cli-artifact", "rust-sdk-test"}
+        assert dependencies["java-validation"] == {"python-build", "cli-artifact", "conduit-artifact", "rust-sdk-test"}
         assert "java-validation" not in runner.SOURCE_MODE_GATES
         assert dependencies["fastdb-npm-build"] == {"fastdb-npm-install", "fastdb-wasm-build"}
         assert dependencies["c2-mem-node-tests"] == {"c2-mem-build"}
         assert dependencies["c2-mem-node-package"] == {"c2-mem-build"}
-        assert {"python-build", "cli-artifact", "python310-install", "typescript-packages"} <= dependencies["python-suite"]
+        assert {"python-build", "cli-artifact", "conduit-artifact", "python310-install", "typescript-packages"} <= dependencies["python-suite"]
         assert dependencies[runner.IPC_MEMORY_GATE] == {"python-build", "source-harness-tests"}
         commands = {name: command for name, command, _ in gates}
         assert "--ignore-scripts" in commands["c2-mem-node-tests"]
         assert "--ignore-scripts" in commands["c2-mem-npm-install"]
         assert "--prepared" in commands["c2-mem-node-package"]
-        assert "--workers" in commands["python-suite"] and "--fastdb-package" in commands["python-suite"]
+        python_command = commands["python-suite"]
+        assert "--workers" in python_command and "--fastdb-package" in python_command
+        suffix = ".exe" if platform_name == "windows" else ""
+        assert Path(python_command[python_command.index("--c3") + 1]) == Path("evidence/cli") / f"c3{suffix}"
+        assert Path(python_command[python_command.index("--c4") + 1]) == Path("evidence/conduit") / f"c4{suffix}"
+        assert "--c4" in commands["wheel-consumer"] and "--c3" not in commands["wheel-consumer"]
+        if platform_name == "windows":
+            assert "-C4" in commands["windows-standard-user-consumer"]
         assert commands["core-test"][-2:] == ["--workspace", "--no-fail-fast"]
         assert "--all-targets" in commands["core-check"]
         assert "--all-features" in commands["rust-sdk-test"]
@@ -249,7 +262,8 @@ def test_full_scope_preserves_coverage_and_reuses_prepared_outputs(monkeypatch):
         "foreign_object_owner_rejects_connect_and_listener_join", "--", "--ignored", "--exact",
     ]
     python = {name for name, _, _ in runner.gates(sys.executable, Path("evidence"), runner.PYTHON_SCOPE)}
-    assert {"python-suite", "python-native-test", "python-build", "cli-artifact", "python310-install"} <= python
+    assert {"conduit-build", "conduit-test", "conduit-smoke"} <= python
+    assert {"python-suite", "python-native-test", "python-build", "cli-artifact", "conduit-artifact", "python310-install"} <= python
     assert {"core-test", "python-wheel-build", "java-validation"}.isdisjoint(python)
 
 
@@ -268,7 +282,9 @@ def test_java_gate_targets_full_lanes(tmp_path, monkeypatch, target, machine, el
     if eligible:
         [command] = java
         assert command[:2] == [sys.executable, str(runner.ROOT / "tools/ci/test_java.py")]
-        assert Path(command[command.index("--c3") + 1]).name == ("c3.exe" if target == "windows" else "c3")
+        suffix = ".exe" if target == "windows" else ""
+        assert Path(command[command.index("--c3") + 1]) == tmp_path / "cli" / f"c3{suffix}"
+        assert Path(command[command.index("--c4") + 1]) == tmp_path / "conduit" / f"c4{suffix}"
         assert command[-2:] == ["--output", str(tmp_path / "java-validation")]
     else:
         assert not java
@@ -306,7 +322,7 @@ def test_python310_runtime_gate_is_linux_x64_full_only(monkeypatch, tmp_path, pl
         assert suite[suite.index("--python") + 1] == str(tmp_path / ".venv-py310/bin/python")
         assert suite[suite.index("--output") + 1] == str(tmp_path / "python310-suite")
         assert "--ordinary-only" in suite
-        assert {"python310-build", "fastdb-npm-build", "c2-mem-node-tests", "cli-artifact", "typescript-packages"} <= dependencies["python310-suite"]
+        assert {"python310-build", "fastdb-npm-build", "c2-mem-node-tests", "cli-artifact", "conduit-artifact", "typescript-packages"} <= dependencies["python310-suite"]
         assert 0 < runner.GATE_TIMEOUT_S.get("python310-build", runner.STEP_TIMEOUT_S) < float("inf")
         assert 0 < runner.GATE_TIMEOUT_S["python310-suite"] < float("inf")
 
@@ -727,7 +743,7 @@ def test_independent_setup_overlaps_but_consumers_wait(tmp_path, monkeypatch):
 
 
 def test_artifact_inventory_retains_proofs_without_disposable_build_trees(tmp_path):
-    paths = ["cli/c3", "python-suite/run.json", "python-suite/portable-matrix-receipt.v3.json",
+    paths = ["cli/c3", "conduit/c4", "python-suite/run.json", "python-suite/portable-matrix-receipt.v4.json",
              "python-suite/ordinary/junit.xml", "python-suite/typescript/output.log",
              "python310-suite/ordinary/junit.xml", "python310-suite/collection/ordinary/collected-master.json",
              "python-suite/portable/tmp/build/unneeded", "python-suite/typescript/tmp/node_modules/typescript/index.js",
@@ -737,7 +753,7 @@ def test_artifact_inventory_retains_proofs_without_disposable_build_trees(tmp_pa
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("evidence")
     retained = {p.relative_to(tmp_path).as_posix() for p in _runner().retained_artifacts(tmp_path)}
-    assert retained == set(paths[:7])
+    assert retained == set(paths[:8])
 
 
 @pytest.mark.parametrize("build_failed,cleanup_confirmed", [(False, True), (True, True), (False, False)])

@@ -1,4 +1,4 @@
-//! Relay server runtime used by the `c3 relay` CLI and Rust callers.
+//! Relay server runtime used by the `c4 relay` CLI and Rust callers.
 //!
 //! Runs axum + tokio in a background thread. Provides synchronous
 //! control methods (start, stop, register_upstream, etc.) that send

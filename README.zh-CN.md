@@ -46,7 +46,7 @@ C-Two 是为有状态资源设计的 RPC 框架，主要用于分布式科学计
 - **服务端流**：标了 `@cc.stream` 的方法对一份输入返回零条或多条条目。Python、Rust 与 Java 资源一步一步产出条目，只在一步之内持有路由许可；客户端可以迭代、hold 或关闭这条流。流可以在同一进程内、经 IPC 以及（对 Rust、Python 与 Java 客户端）经 relay HTTP 转发使用；生成的 TypeScript 客户端支持直接 IPC 与 relay 发现后选中的本机 IPC，选到 relay HTTP 时在派发前以 `UnsupportedCallMode` 拒绝。详见 [Python 服务端流](docs/reference/python-usage.zh-CN.md#服务端流)。
 - **发布/订阅主题**：标了 `@cc.topic` 的成员把有状态资源的不可变帧发布给任意数量的本地与远端订阅者。注册返回 `Registration`，其发布句柄绝不阻塞在慢订阅者上；同机订阅者共享一块封存共享内存帧，relay 在 HTTP 上扇出单份预算副本。每条交付携带序号与跳过的帧数；落后且采用严格策略的订阅以 `SubscriptionLagged`（720）结束。详见 [Python 主题](docs/reference/python-usage.zh-CN.md#发布订阅主题)与 [pubsub 示例](examples/python/pubsub.py)。
 - **跨语言契约**：契约工具验证可移植描述符，并生成 Python、Rust、Java、TypeScript 绑定；客户端会匹配路由名称、CRM 身份和契约哈希。Python、Rust 与 Java 共用同一个 Rust core 的路由、传输、内存、错误和生命周期机制。
-- **relay、工具与生命周期**：原生 c3 CLI 在 Linux、macOS、Windows x64 / ARM64 上提供 relay 与 relay mesh、契约工具和端点维护。`cc.observe.connection_events()` 把客户端和服务端的物理 IPC 连接汇总给一个可关闭的消费者，原因只描述连接事实，不能证明进程已经退出。原生 shutdown 与路由注销让已发出的一元调用跑完；开着的服务端流在两步之间结束，先交付已产出的条目，再以 `CallCancelled` 结束。限定范围的端点维护会清理已确认退出的端点，详见[生命周期指南](docs/reference/local-endpoint-lifecycle.md)。
+- **relay、工具与生命周期**：c4 运行 relay 与 bridge，c3 提供契约、端点和注册表命令，支持 Linux、macOS、Windows x64 / ARM64。`cc.observe.connection_events()` 把客户端和服务端的物理 IPC 连接汇总给一个可关闭的消费者，原因只描述连接事实，不能证明进程已经退出。原生 shutdown 与路由注销让已发出的一元调用跑完；开着的服务端流在两步之间结束，先交付已产出的条目，再以 `CallCancelled` 结束。限定范围的端点维护会清理已确认退出的端点，详见[生命周期指南](docs/reference/local-endpoint-lifecycle.md)。
 
 ## 安装
 
@@ -101,7 +101,7 @@ finally:
 
 `runtime = cc.Runtime()` 让应用分别拥有自己的 Python 配置、路由和原生会话。用 `runtime.set_*()` 配置后，可以调用 `runtime.start()` 等待空 Host 就绪，或用 `runtime.register()` 承载资源。模块函数继续使用默认 Runtime；`cc.serve()` 负责默认 Runtime 的进程信号处理，没有实例版。应用结束时调用 `runtime.shutdown()` 并检查结构化结果；若结果为 pending，再调用 shutdown 观察完成并换代。通过 `runtime.set_client()` 和 `runtime.set_server()` 分别配置该实例的两个角色域，通过 `runtime.memory_stats()` 和 `runtime.call_execution_snapshot()` 查看两侧（模块级 `cc.observe.*` 读取的是默认 Runtime）。见[独立 Runtime 示例](examples/python/independent_runtime.py)及 [Python API 指南](docs/reference/python-usage.zh-CN.md#独立的-python-runtime)。
 
-使用 relay 时，启动 `c3 relay --bind 127.0.0.1:8300`，在两端设置 `cc.set_relay_anchor('http://127.0.0.1:8300')`，再按名称连接。Relay 独立运行。远程客户端通过 `--edge-bind` 开放的 HTTPS 地址连接，并配置客户端证书信任。资源通过回环地址注册。显式 IPC 地址直接连接端点。[Relay CLI](cli/README.md#relay)
+使用 relay 时，启动 `c4 relay --bind 127.0.0.1:8300`，在两端设置 `cc.set_relay_anchor('http://127.0.0.1:8300')`，再按名称连接。Relay 独立运行。远程客户端通过 `--edge-bind` 开放的 HTTPS 地址连接，并配置客户端证书信任。资源通过回环地址注册。显式 IPC 地址直接连接端点。[Relay CLI](conduit/README.md#relay)
 
 ## 示例与文档
 
@@ -115,7 +115,8 @@ finally:
 | 配置：代码、环境变量与 `.env` | [配置指南](docs/reference/configuration.zh-CN.md) |
 | Python 契约、跨语言载荷与 API 索引 | [Python SDK 指南](docs/reference/python-usage.zh-CN.md) |
 | Rust SDK 与 API 迁移 | [Rust SDK 指南](sdk/rust/README.md) |
-| Relay 与契约工具 | [c3 CLI 指南](cli/README.md) |
+| Relay 与 bridge | [c4 指南](conduit/README.md) |
+| 契约、端点与注册表工具 | [c3 CLI 指南](cli/README.md) |
 | 连接与端点 API | [生命周期指南](docs/reference/local-endpoint-lifecycle.md) |
 | Windows | [构建与使用](docs/reference/windows-native-usage.zh-CN.md) |
 | 环境变量 | [.env.example](.env.example) |

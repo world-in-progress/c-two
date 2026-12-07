@@ -135,17 +135,18 @@ def _run_checked(
     return completed
 
 
-def _c3_binary() -> Path:
-    configured = os.environ.get("C2_PORTABLE_MATRIX_C3_BIN")
+def _tool_binary(tool: str, crate: str) -> Path:
+    variable = f"C2_PORTABLE_MATRIX_{tool.upper()}_BIN"
+    configured = os.environ.get(variable)
     if configured:
         candidate = Path(configured)
         if not candidate.is_file():
             raise AssertionError(
-                f"C2_PORTABLE_MATRIX_C3_BIN is not a file: {candidate}"
+                f"{variable} is not a file: {candidate}"
             )
         return candidate
-    name = "c3.exe" if os.name == "nt" else "c3"
-    target = REPOSITORY / os.environ.get("CARGO_TARGET_DIR", "cli/target")
+    name = f"{tool}.exe" if os.name == "nt" else tool
+    target = REPOSITORY / os.environ.get("CARGO_TARGET_DIR", f"{crate}/target")
     candidates = (
         target / "debug" / name,
         target / "release" / name,
@@ -157,17 +158,18 @@ def _c3_binary() -> Path:
         [
             "cargo",
             "build",
+            "--locked",
             "--manifest-path",
-            str(REPOSITORY / "cli/Cargo.toml"),
+            str(REPOSITORY / crate / "Cargo.toml"),
             "--bin",
-            "c3",
+            tool,
         ],
         cwd=REPOSITORY,
         timeout=300,
     )
     candidate = candidates[0]
     if not candidate.is_file():
-        raise AssertionError(f"cargo did not produce the c3 binary at {candidate}")
+        raise AssertionError(f"cargo did not produce the {tool} binary at {candidate}")
     return candidate
 
 
@@ -198,16 +200,19 @@ class ContractFacts:
 class MatrixArtifacts:
     work: Path
     c3_binary: Path
+    c4_binary: Path
     rust_harness: Path
     rust_package_sha256: str
     python_package_sha256: str
     c3_sha256: str
+    c4_sha256: str
     generated_python: dict[str, ModuleType]
     contracts: dict[str, ContractFacts]
 
     @classmethod
     def prepare(cls, work: Path) -> MatrixArtifacts:
-        c3_binary = _c3_binary()
+        c3_binary = _tool_binary("c3", "cli")
+        c4_binary = _tool_binary("c4", "conduit")
         generated_root = work / "generated"
         generated_python: dict[str, ModuleType] = {}
         contracts: dict[str, ContractFacts] = {}
@@ -382,10 +387,12 @@ publish = false
         return cls(
             work=work,
             c3_binary=c3_binary,
+            c4_binary=c4_binary,
             rust_harness=rust_harness,
             rust_package_sha256=rust_package_sha256,
             python_package_sha256=python_package_sha256,
             c3_sha256=c3_sha256,
+            c4_sha256=_configured_sha256("C2_PORTABLE_MATRIX_C4_SHA256", sha256_file(c4_binary)),
             generated_python=generated_python,
             contracts=contracts,
         )
@@ -497,7 +504,7 @@ class MatrixRelay:
         self._stderr = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
         self._process = subprocess.Popen(
             [
-                str(artifacts.c3_binary),
+                str(artifacts.c4_binary),
                 "relay",
                 "--bind",
                 f"127.0.0.1:{port}",
@@ -532,7 +539,7 @@ class MatrixRelay:
             if self._process.poll() is not None:
                 stdout, stderr = self._logs()
                 raise AssertionError(
-                    f"c3 relay exited before readiness\n"
+                    f"c4 relay exited before readiness\n"
                     f"stdout:\n{stdout}\nstderr:\n{stderr}"
                 )
             try:
@@ -542,7 +549,7 @@ class MatrixRelay:
             except Exception:
                 pass
             time.sleep(0.05)
-        raise TimeoutError(f"c3 relay did not become ready: {self.url}")
+        raise TimeoutError(f"c4 relay did not become ready: {self.url}")
 
     def stop(self) -> None:
         try:
@@ -557,7 +564,7 @@ class MatrixRelay:
                     self._process.kill()
                     self._process.wait(timeout=5)
             if self._process.poll() is None:
-                raise AssertionError("c3 relay survived cleanup")
+                raise AssertionError("c4 relay survived cleanup")
         finally:
             self._stdout.close()
             self._stderr.close()

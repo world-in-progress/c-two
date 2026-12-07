@@ -11,7 +11,7 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 
 fn command() -> Command {
-    let mut command = assert_cmd::cargo::cargo_bin_cmd!("c3");
+    let mut command = assert_cmd::cargo::cargo_bin_cmd!("c4");
     command.env_clear().env("C2_ENV_FILE", "");
     command
 }
@@ -70,6 +70,7 @@ fn bridge_dry_run_rejects_invalid_configuration() {
         .success()
         .stdout(predicate::str::contains("bind=0.0.0.0:8443"))
         .stdout(predicate::str::contains("quic_bind=0.0.0.0:7842"))
+        .stdout(predicate::str::contains("state_dir=~/.c4-bridge"))
         .stdout(predicate::str::contains("token=auto"));
 }
 
@@ -117,7 +118,7 @@ fn assert_bridge_startup(configured_token: Option<&str>) {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("bridge");
     let stderr_path = dir.path().join("stderr");
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_c3"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_c4"));
     for (key, _) in std::env::vars() {
         if key.starts_with("C2_") || key == "RUST_LOG" {
             command.env_remove(key);

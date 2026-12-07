@@ -302,8 +302,8 @@ def test_ci_keeps_workflow_policy_tests_lightweight():
                for argument in commands["python-suite"])
 
 
-def test_cli_enables_graceful_termination_signal_handling():
-    cargo_toml = (_repo_root() / "cli" / "Cargo.toml").read_text(encoding="utf-8")
+def test_conduit_enables_graceful_termination_signal_handling():
+    cargo_toml = (_repo_root() / "conduit" / "Cargo.toml").read_text(encoding="utf-8")
     parsed = tomllib.loads(cargo_toml)
 
     ctrlc_dep = parsed["dependencies"]["ctrlc"]

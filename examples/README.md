@@ -6,7 +6,7 @@ These examples use the optional examples dependencies. Install them first:
 uv sync --group examples
 ```
 
-Relay examples also require the standalone `c3` CLI. Install the latest released binary with:
+Relay examples use the standalone [c4 daemon](../conduit/README.md). The separately released c3 CLI provides registry, endpoint and contract commands. Install c3 with:
 
 ```bash
 curl -fsSL https://github.com/world-in-progress/c-two/releases/latest/download/c3-installer.sh | sh
@@ -15,7 +15,7 @@ curl -fsSL https://github.com/world-in-progress/c-two/releases/latest/download/c
 From a source checkout, build and link it once before running relay examples, integration tests, or SDK development flows that depend on relay behavior:
 
 ```bash
-python tools/dev/c3_tool.py --build --link
+python tools/dev/c4_tool.py --build --link
 ```
 
 If the selected bin directory is not already on `PATH`, the tool prints the exact `export PATH=...` command.
@@ -77,7 +77,7 @@ Use this path when a relay resolves the CRM by name. The resource and client are
 Start the relay:
 
 ```bash
-c3 relay --bind 127.0.0.1:8300
+c4 relay --bind 127.0.0.1:8300
 ```
 
 Start the Grid resource and register it with the relay:

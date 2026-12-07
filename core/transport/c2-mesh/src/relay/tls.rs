@@ -23,7 +23,7 @@ impl EdgeTls {
                 config.tls_key.clone().expect("validated TLS key"),
             ),
             Some(RelayEdgeTlsMode::AutoSelfSigned) => persistent_tls_identity(
-                &state_dir(config.state_dir.as_deref(), ".c3-relay")?,
+                &state_dir(config.state_dir.as_deref(), ".c4-relay")?,
                 "edge",
                 edge_subject_alt_names(config),
             )?,

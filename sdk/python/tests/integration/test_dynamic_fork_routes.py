@@ -467,9 +467,9 @@ def test_dynamic_fork_routes_direct_ipc(monkeypatch, tmp_path):
         _assert_retired_memory_drained(server)
 
 
-def test_dynamic_fork_routes_via_relay(start_c3_relay, monkeypatch):
+def test_dynamic_fork_routes_via_relay(start_c4_relay, monkeypatch):
     monkeypatch.delenv('C2_RELAY_ANCHOR_ADDRESS', raising=False)
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     server = cc.Runtime()
     client = cc.Runtime()
     server.set_relay_anchor(relay.url)

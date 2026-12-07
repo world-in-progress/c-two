@@ -1,4 +1,4 @@
-"""Python server streams over a real one-hop c3 relay and explicit HTTP client."""
+"""Python server streams over a real one-hop c4 relay and explicit HTTP client."""
 
 from __future__ import annotations
 
@@ -96,9 +96,9 @@ class RelayResource:
 
 
 @pytest.fixture
-def relay_values(start_c3_relay, monkeypatch, request):
+def relay_values(start_c4_relay, monkeypatch, request):
     monkeypatch.delenv("C2_RELAY_ANCHOR_ADDRESS", raising=False)
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     server = cc.Runtime()
     client = cc.Runtime()
     if hasattr(request, "param"):

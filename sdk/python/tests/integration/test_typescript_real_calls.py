@@ -293,7 +293,7 @@ class TypeScriptArtifacts:
             destination = generated_root / payload
             _run_checked(
                 [
-                    str(matrix.c3_binary),
+                    str(matrix.c4_binary),
                     "contract",
                     "codegen",
                     "typescript",
@@ -871,10 +871,10 @@ def test_typescript_real_calls_write_strict_development_receipt(
         Path(configured)
         if configured
         else REPOSITORY
-        / "target/local-rc/typescript-real-call-receipt.v3.json"
+        / "target/local-rc/typescript-real-call-receipt.v4.json"
     )
     receipt = {
-        "schema": "c-two.typescript-real-call-receipt.v3",
+        "schema": "c-two.typescript-real-call-receipt.v4",
         "evidence_stage": evidence_stage,
         "runtime": {
             "node_version": typescript_artifacts.node_version,
@@ -886,6 +886,7 @@ def test_typescript_real_calls_write_strict_development_receipt(
             "fastdb4ts_sha256": typescript_artifacts.fastdb4ts_sha256,
             "c2_mem_ffi_sha256": typescript_artifacts.c2_mem_ffi_sha256,
             "c3_sha256": typescript_artifacts.matrix.c3_sha256,
+            "c4_sha256": typescript_artifacts.matrix.c4_sha256,
         },
         "rows": [_ROWS[row_id] for row_id in EXPECTED_ROW_IDS],
         "negative_evidence": deepcopy(_NEGATIVE_EVIDENCE),

@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from tools.dev import test_python as strict
 
-ALL = ['core', 'cli', 'rust-sdk', 'native', 'node', 'repo', 'python']
+ALL = ['core', 'cli', 'conduit', 'rust-sdk', 'native', 'node', 'repo', 'python']
 TS = ROOT / 'core/foundation/c2-mem-ffi/bindings/typescript'
 # Child-process entrypoints run through their parent tests. The slow-reader
 # measurement runs on demand, using the command in its adjacent Rust comments.
@@ -82,7 +82,7 @@ def selected_suites(suite: str) -> list[str]:
 def required_tools(suite: str, *, prepare: bool) -> list[str]:
     selected = selected_suites(suite)
     required = {'git'}
-    if any(s in selected for s in ('core', 'cli', 'rust-sdk', 'native', 'python', 'typescript', 'node')):
+    if any(s in selected for s in ('core', 'cli', 'conduit', 'rust-sdk', 'native', 'python', 'typescript', 'node')):
         required.add('cargo')
     if 'repo' in selected and not prepare:
         required.add('cargo')
@@ -155,17 +155,19 @@ def suite_steps(options, root: Path) -> list[Step]:
     output = options.output.resolve()
     python = os.path.abspath(os.path.expanduser(options.python))
     c3 = options.c3 or root / ('cli/target/debug/c3.exe' if os.name == 'nt' else 'cli/target/debug/c3')
+    c4 = options.c4 or root / ('conduit/target/debug/c4.exe' if os.name == 'nt' else 'conduit/target/debug/c4')
     attestor = root / 'core/target/debug' / ('c2-route-scope-attestor.exe' if os.name == 'nt' else 'c2-route-scope-attestor')
     env = child_environment(dict(os.environ), options.tool_path, options.coresdk_lib)
     node = Path(shutil.which('node', path=env['PATH']) or 'node')
     commands = {
         'core': ['cargo', 'test', '--locked', '--manifest-path', 'core/Cargo.toml', '--workspace'],
         'cli': ['cargo', 'test', '--locked', '--manifest-path', 'cli/Cargo.toml'],
+        'conduit': ['cargo', 'test', '--locked', '--manifest-path', 'conduit/Cargo.toml'],
         'rust-sdk': ['cargo', 'test', '--locked', '--manifest-path', 'sdk/rust/Cargo.toml', '--all-features'],
         'native': [python, 'tools/dev/test_native.py'],
         'repo': [os.path.abspath(options.repo_python or python), '-m', 'pytest', '--confcutdir=tests/repo', 'tests/repo', '-q', '-rs', '--timeout=60',
                  f'--basetemp={output / "repo/tmp"}', f'--junitxml={output / "repo/junit.xml"}'],
-        'python': [python, 'tools/dev/test_python.py', '--python', python, '--c3', str(c3.resolve()),
+        'python': [python, 'tools/dev/test_python.py', '--python', python, '--c3', str(c3.resolve()), '--c4', str(c4.resolve()),
                    '--route-scope-attestor', str(attestor.resolve()),
                    '--output', str(output / 'python/evidence'), '--workers', str(options.workers),
                    '--stage-timeout', str(options.stage_timeout), *package_args(options)],
@@ -249,7 +251,7 @@ def test_counts(name: str, log: str, junit: Path | None) -> dict:
         if counts['tests'] <= counts['skipped']:
             raise LocalError(f'JUnit contains no executed tests: {counts}')
         return counts
-    if name in ('core', 'cli', 'rust-sdk', 'native'):
+    if name in ('core', 'cli', 'conduit', 'rust-sdk', 'native'):
         summaries = re.findall(r'test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;', log)
         if not summaries:
             raise LocalError('Cargo test summary missing')
@@ -349,8 +351,10 @@ def check(options, env: dict[str, str]) -> dict:
             if Path(info['python_sdk']).resolve().parent != (ROOT / 'sdk/python/src/c_two').resolve():
                 raise LocalError('selected Python SDK does not belong to this checkout; run prepare first')
             c3 = options.c3 or ROOT / ('cli/target/debug/c3.exe' if os.name == 'nt' else 'cli/target/debug/c3')
+            c4 = options.c4 or ROOT / ('conduit/target/debug/c4.exe' if os.name == 'nt' else 'conduit/target/debug/c4')
             probe([str(c3), '--version'], env)
-            report.setdefault('input_hashes', {}).update({str(c3.resolve()): strict.sha256(c3), info['native']: info['native_sha256']})
+            probe([str(c4), '--version'], env)
+            report.setdefault('input_hashes', {}).update({str(c3.resolve()): strict.sha256(c3), str(c4.resolve()): strict.sha256(c4), info['native']: info['native_sha256']})
             if 'python' in selected:
                 attestor = ROOT / 'core/target/debug' / ('c2-route-scope-attestor.exe' if os.name == 'nt' else 'c2-route-scope-attestor')
                 if not attestor.is_file():
@@ -392,7 +396,7 @@ def execute_steps(steps: list[Step], output: Path, environment: dict[str, str], 
         env = {**environment, 'FASTDB_PAYLOAD_LINK_MODE': step.link_mode}
         print(f'{step.name}: {subprocess.list2cmdline(step.command)}', flush=True)
         if step.name == 'typescript':
-            env.update(CTWO_PYTHON_STAGE_DIR=str(directory), C2_TYPESCRIPT_RECEIPT=str(directory / 'typescript-real-call-receipt.v3.json'),
+            env.update(CTWO_PYTHON_STAGE_DIR=str(directory), C2_TYPESCRIPT_RECEIPT=str(directory / 'typescript-real-call-receipt.v4.json'),
                        C2_TYPESCRIPT_EVIDENCE_STAGE='development')
         # The strict Python subprocess acquires all its own resource leases.
         with ExitStack() as stack:
@@ -443,7 +447,7 @@ def execute_steps(steps: list[Step], output: Path, environment: dict[str, str], 
                     if planned is not None and record['status'] == 'passed':
                         strict.validate_execution(directory, planned, 1)
                         from tools.local_rc.typescript_receipt import load_and_validate_receipt
-                        load_and_validate_receipt(directory / 'typescript-real-call-receipt.v3.json', expected_stage='development')
+                        load_and_validate_receipt(directory / 'typescript-real-call-receipt.v4.json', expected_stage='development')
                 except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
                     record['status'] = 'cancelled' if isinstance(error, KeyboardInterrupt) else 'timed_out'
                     record['error'] = str(error)
@@ -463,7 +467,7 @@ def execute_steps(steps: list[Step], output: Path, environment: dict[str, str], 
                             record['cleanup_confirmed'] = False
                             record['cleanup_error'] = str(error)
                     record['duration_seconds'] = time.monotonic() - started
-            if record['status'] == 'passed' and step.name in ('core', 'cli', 'rust-sdk', 'native', 'node', 'repo'):
+            if record['status'] == 'passed' and step.name in ('core', 'cli', 'conduit', 'rust-sdk', 'native', 'node', 'repo'):
                 try:
                     record['test_counts'] = test_counts(step.name, (directory / 'output.log').read_text(encoding='utf-8', errors='replace'),
                                                        directory / 'junit.xml' if step.name == 'repo' else None)
@@ -505,6 +509,8 @@ def preparation_steps(options, staging: Path) -> list[Step]:
                                'source' if suite == 'native' else 'system'))
     if any(s in selected for s in ('cli', 'python', 'typescript')):
         result.append(Step('c3-build', ['cargo', 'build', '--locked', '--manifest-path', 'cli/Cargo.toml', '--bins'], 'source'))
+    if any(s in selected for s in ('conduit', 'rust-sdk', 'python', 'typescript')):
+        result.append(Step('c4-build', ['cargo', 'build', '--locked', '--manifest-path', 'conduit/Cargo.toml', '--bins']))
     if 'python' in selected:
         result.append(Step('route-scope-attestor-build', [options.python, 'tools/dev/build_route_scope_attestor.py']))
     if any(s in selected for s in ('python', 'typescript', 'native')):
@@ -587,6 +593,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--python', default=sys.executable)
     p.add_argument('--repo-python', help='prepared repository-test interpreter; defaults to --python')
     p.add_argument('--c3', type=Path)
+    p.add_argument('--c4', type=Path)
     p.add_argument('--coresdk-lib', type=Path, default=Path(os.environ['FASTDB_PAYLOAD_SYSTEM_LIB_DIR']) if os.environ.get('FASTDB_PAYLOAD_SYSTEM_LIB_DIR') else None)
     p.add_argument('--tool-path', type=Path, action='append', default=[], help='prepend tool directory to child PATH; repeatable')
     p.add_argument('--emsdk', type=Path, default=Path(os.environ['EMSDK']) if os.environ.get('EMSDK') else None)
@@ -680,7 +687,9 @@ def main(argv=None) -> int:
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0 if report['status'] == 'passed' else 1
         c3 = options.c3 or ROOT / ('cli/target/debug/c3.exe' if os.name == 'nt' else 'cli/target/debug/c3')
-        env.update(CTWO_TEST_C3_BIN=str(c3.resolve()), C2_PORTABLE_MATRIX_C3_BIN=str(c3.resolve()))
+        c4 = options.c4 or ROOT / ('conduit/target/debug/c4.exe' if os.name == 'nt' else 'conduit/target/debug/c4')
+        env.update(CTWO_TEST_C3_BIN=str(c3.resolve()), C2_PORTABLE_MATRIX_C3_BIN=str(c3.resolve()),
+                   CTWO_TEST_C4_BIN=str(c4.resolve()), C2_PORTABLE_MATRIX_C4_BIN=str(c4.resolve()))
         for key, path in zip(('C2_TYPESCRIPT_FASTDB_PACKAGE', 'C2_TYPESCRIPT_C2_MEM_PACKAGE', 'C2_TYPESCRIPT_COMPILER_PACKAGE'), packages(options)):
             if path:
                 env[key] = str(path.resolve())

@@ -46,7 +46,7 @@ c3.exe --version
 
 安装脚本支持 PowerShell 5.1，且不需要管理员权限。自动架构检测使用 [`IsWow64Process2`](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process2)（Windows 10 版本 1709 / Windows Server 2016 版本 1709 或更新版本），因此在模拟运行的 PowerShell 中仍会选择原生可执行文件。脚本将验证过的可执行文件复制为 `$env:LOCALAPPDATA\Programs\c3` 中的 `c3.exe`，或复制到 `-BinDir` 指定的目录。它不会永久注册 PATH；示例只更新当前会话。脚本选择原生操作系统架构。ARM64 wheel 支持 Python 3.11–3.14 和 3.14t；x64 还支持 3.10。相同选项见 [CLI 安装说明](../../cli/README.md#windows-x64--arm64)。
 
-同机资源调用使用资源进程的 `cc.server_address()`，并传给 `cc.connect(..., address=...)`。直接 IPC 调用不需要 relay。使用 relay 路由时，在资源和客户端进程中配置 `cc.set_relay_anchor('http://127.0.0.1:8300')`。SDK 不会启动或拥有 `c3 relay`。
+同机资源调用使用资源进程的 `cc.server_address()`，并传给 `cc.connect(..., address=...)`。直接 IPC 调用不需要 relay。使用 relay 路由时，在资源和客户端进程中配置 `cc.set_relay_anchor('http://127.0.0.1:8300')`。SDK 不会启动或拥有 `c4 relay`。
 
 使用 `cc.serve()` 的 Python 资源服务端接受 Ctrl+C；自动化子进程监管器可以创建新进程组并发送 `CTRL_BREAK_EVENT`。普通应用也可以在所属进程内调用 `cc.shutdown()` 并等待完成。IPC 管理关闭的确认仅表示开始排空，不构成完成屏障。
 
@@ -66,6 +66,8 @@ $env:CMAKE_GENERATOR = 'Ninja'
 uv sync --python 3.12
 cargo build --locked --manifest-path cli/Cargo.toml --bin c3
 .\cli\target\debug\c3.exe --version
+cargo build --locked --manifest-path conduit/Cargo.toml --bin c4
+.\conduit\target\debug\c4.exe --version
 # Use system mode for subsequent Core/Rust SDK tests.
 $env:FASTDB_PAYLOAD_LINK_MODE = 'system'
 ```

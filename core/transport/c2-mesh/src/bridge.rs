@@ -96,7 +96,7 @@ impl BridgeServer {
         let (bind, quic_bind) = config.validated_listen_addresses()?;
         let self_signed = config.tls_cert.is_none();
         let state = (self_signed || config.token.is_none())
-            .then(|| state_dir(config.state_dir.as_deref(), ".c3-bridge"))
+            .then(|| state_dir(config.state_dir.as_deref(), ".c4-bridge"))
             .transpose()?;
         let (cert_path, key_path) = if let (Some(cert), Some(key)) =
             (config.tls_cert, config.tls_key)

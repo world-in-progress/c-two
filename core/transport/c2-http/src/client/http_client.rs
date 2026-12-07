@@ -5,7 +5,6 @@ use std::sync::{Arc, OnceLock};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::CONTENT_LENGTH;
-use thiserror::Error;
 
 use super::HttpCallControl;
 use super::HttpTopicSubscription;
@@ -15,7 +14,7 @@ use crate::http_wire::{
     topic_open_headers,
 };
 use crate::outcome_wire::{CALL_ID_HEADER, MAX_OUTCOME_JSON_BYTES, OutcomeJson};
-use crate::{CALL_PATH, KEYED_PATH, OUTCOME_PATH, RECOVER_PATH, TOPIC_SUBSCRIBE_PATH};
+use crate::{CALL_PATH, HttpError, KEYED_PATH, OUTCOME_PATH, RECOVER_PATH, TOPIC_SUBSCRIBE_PATH};
 use c2_config::CallMetadata;
 use c2_contract::ExpectedRouteContract;
 
@@ -88,45 +87,6 @@ fn runtime_cell_with_deadline<'a>(
     })?;
     // The coordinator is the sole publication authority for this cell.
     Ok(cell.get_or_init(|| runtime))
-}
-
-// ── Error type ──────────────────────────────────────────────────────────
-
-/// Errors returned by [`HttpClient`] operations.
-#[derive(Debug, Error)]
-pub enum HttpError {
-    #[error(transparent)]
-    ForkedProcess(#[from] c2_config::ForkedProcessError),
-
-    /// The logical call owner rejected a local guard. Preserve code and details
-    /// for the caller's canonical conversion; this is never a transport failure.
-    #[error("HTTP local call rejected: {0}")]
-    LocalCallRejected(#[source] c2_error::C2Error),
-
-    /// Invalid local request configuration.
-    #[error("HTTP invalid request: {0}")]
-    InvalidInput(String),
-
-    /// HTTP 500 — body contains serialized CCError bytes.
-    #[error("CRM method error")]
-    CrmError(BudgetedBuffer),
-
-    /// Received bounded HTTP control error body.
-    #[error("HTTP {0}: {1:?}")]
-    ResponseError(u16, Vec<u8>),
-
-    /// Network / connection errors.
-    #[error("HTTP request error: {0}")]
-    Request(#[source] reqwest::Error),
-
-    /// Local transport/runtime errors without a reqwest source.
-    #[error("HTTP transport error: {0}")]
-    Transport(String),
-
-    /// Remote HTTP errors, or a canonical local response protocol violation
-    /// paired with the actual received status (including 200/500).
-    #[error("HTTP {0}: {1}")]
-    ServerError(u16, String),
 }
 
 // ── HttpClient ──────────────────────────────────────────────────────────

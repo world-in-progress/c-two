@@ -12,13 +12,12 @@ cd c-two
 uv sync  # installs dependencies and builds the Python SDK native extension
 ```
 
-Relay tests and examples use the standalone Rust `c3 relay` runtime. From a
-source checkout, build and link the local `c3` binary before running relay
-flows:
+Relay tests and examples use the standalone Rust `c4 relay` runtime. From a
+source checkout, build and link the local `c4` binary before running relay flows:
 
 ```bash
-python tools/dev/c3_tool.py --build --link
-c3 relay --bind 127.0.0.1:8080
+python tools/dev/c4_tool.py --build --link
+c4 relay --bind 127.0.0.1:8080
 ```
 
 To force-rebuild after Rust source changes:
@@ -48,11 +47,11 @@ python tools/dev/build_route_scope_attestor.py
 C2_RELAY_ANCHOR_ADDRESS= uv run pytest sdk/python/tests -q --timeout=30
 ```
 
-For local Unix validation with two Python workers, prepare the native extension, `c3`, the registration attestor (`python tools/dev/build_route_scope_attestor.py`), Node 22 with Node-API 10 or newer, the pinned FastDB CoreSDK and TypeScript build inputs first, then use:
+For local Unix validation with two Python workers, prepare the native extension, `c3`, `c4`, the registration attestor (`python tools/dev/build_route_scope_attestor.py`), Node 22 with Node-API 10 or newer, the pinned FastDB CoreSDK and TypeScript build inputs first, then use:
 
 ```bash
 .venv/bin/python tools/dev/test_python.py --python .venv/bin/python \
-  --c3 cli/target/debug/c3 --workers 2 --output /tmp/c-two-python-validation
+  --c3 cli/target/debug/c3 --c4 conduit/target/debug/c4 --workers 2 --output /tmp/c-two-python-validation
 ```
 
 The output directory must be new. Ordinary test files run in parallel; the complete Rust/Python and TypeScript matrices run serially and retain strict receipts. The runner rejects missing inputs, skips, omitted tests and failed cleanup. A test that applies to only one platform family uses `@pytest.mark.platform("windows")` or `@pytest.mark.platform("posix")`; that marker's skip is the only one the runner accepts. See [the validation guide](docs/acceptance/2026-10-02-python-parallel-validation.md) for preparation and evidence details. Windows uses its existing native gates.
@@ -107,6 +106,8 @@ core/
 └── runtime/
 cli/
 └── src/          # Native c3 CLI
+conduit/
+└── src/          # c4 relay and bridge
 sdk/python/src/c_two/
 ├── crm/          # CRM contracts, @transfer, @stream, decorators
 ├── transport/    # Registry, proxy, server bridge, scheduler

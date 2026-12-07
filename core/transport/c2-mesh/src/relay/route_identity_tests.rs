@@ -215,7 +215,7 @@ async fn edge_preserves_route_error_codes_without_exposing_registrations() {
 
     let state = test_state_for_client();
     let peer_id = iroh::SecretKey::from_bytes(&[7; 32]).public();
-    let address = PeerAddress::iroh(iroh::EndpointAddr::new(peer_id), None);
+    let address = peer_address_from_iroh(iroh::EndpointAddr::new(peer_id), None);
     state.register_peer(PeerInfo {
         relay_id: "relay-peer".into(),
         address: address.clone(),

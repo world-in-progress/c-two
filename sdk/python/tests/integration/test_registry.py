@@ -840,10 +840,10 @@ class TestErrors:
 
     def test_failed_relay_registration_leaves_existing_route_usable(
         self,
-        start_c3_relay,
+        start_c4_relay,
     ):
         registry = _get_default_runtime()
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         registry.set_relay_anchor(relay.url)
         cc.register(Hello, HelloImpl(), name='hello')
         relay.stop()
@@ -858,9 +858,9 @@ class TestErrors:
             cc.close(crm)
 
     def test_clear_relay_anchor_restores_environment_and_env_file(
-        self, start_c3_relay, monkeypatch, tmp_path,
+        self, start_c4_relay, monkeypatch, tmp_path,
     ):
-        relay = start_c3_relay()
+        relay = start_c4_relay()
         registrar = Runtime()
         registrar.set_relay_anchor(relay.url)
         try:
@@ -896,8 +896,8 @@ class TestErrors:
         finally:
             registry.shutdown()
 
-    def test_relay_rejects_duplicate_name_from_second_registry(self, start_c3_relay):
-        relay = start_c3_relay()
+    def test_relay_rejects_duplicate_name_from_second_registry(self, start_c4_relay):
+        relay = start_c4_relay()
         relay_url = relay.url
 
         first = Runtime()

@@ -296,8 +296,8 @@ def test_portable_payload_matrix_row(
             "client_sha256": matrix_artifacts.package_sha256(client_language),
             "host_sha256": matrix_artifacts.package_sha256(host_language),
         },
-        "c3_sha256": (
-            matrix_artifacts.c3_sha256 if transport == "relay" else None
+        "c4_sha256": (
+            matrix_artifacts.c4_sha256 if transport == "relay" else None
         ),
         "path_counters": {
             "requests": requests,
@@ -320,10 +320,10 @@ def test_portable_payload_matrix_writes_complete_receipt(
         Path(configured_path)
         if configured_path
         else REPOSITORY
-        / "target/local-rc/portable-matrix-receipt.v3.json"
+        / "target/local-rc/portable-matrix-receipt.v4.json"
     )
     receipt = {
-        "schema": "c-two.portable-matrix-receipt.v3",
+        "schema": "c-two.portable-matrix-receipt.v4",
         "evidence_stage": evidence_stage,
         "rows": [_MATRIX_ROWS[row_id] for row_id in EXPECTED_ROW_IDS],
     }

@@ -135,8 +135,8 @@ def test_relay_qps_headers_form_a_valid_hey_request(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize('script', ['relay_qps_benchmark.py', 'three_mode_benchmark.py'])
-def test_benchmark_http_calls_and_cleanup(script, start_c3_relay, monkeypatch, tmp_path):
-    relay_process = start_c3_relay()
+def test_benchmark_http_calls_and_cleanup(script, start_c4_relay, monkeypatch, tmp_path):
+    relay_process = start_c4_relay()
     port = int(relay_process.bind.rsplit(':', 1)[1])
     module = _load_benchmark(script)
     _reset_default_runtime()
@@ -183,9 +183,9 @@ def test_benchmark_http_calls_and_cleanup(script, start_c3_relay, monkeypatch, t
 
 
 @pytest.mark.parametrize('body_fails', [False, True])
-def test_relay_session_keeps_anchor_while_native_call_drains(body_fails, start_c3_relay, monkeypatch, capsys):
+def test_relay_session_keeps_anchor_while_native_call_drains(body_fails, start_c4_relay, monkeypatch, capsys):
     module = _load_benchmark('three_mode_benchmark.py')
-    relay_process = start_c3_relay()
+    relay_process = start_c4_relay()
     started, finish = threading.Event(), threading.Event()
     shutdown = cc.Runtime.shutdown
     monkeypatch.setattr(cc.Runtime, 'shutdown', lambda runtime: shutdown(runtime, timeout=0.01))

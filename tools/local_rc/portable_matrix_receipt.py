@@ -22,7 +22,7 @@ EXPECTED_ROW_IDS = tuple(
     for transport in TRANSPORTS
 )
 
-RECEIPT_SCHEMA = "c-two.portable-matrix-receipt.v3"
+RECEIPT_SCHEMA = "c-two.portable-matrix-receipt.v4"
 RELEASE_REF_SCHEMA = "c-two.contract-release-ref.v1"
 CONTRACT_SCHEMA = "c-two.contract.v2"
 
@@ -41,7 +41,7 @@ _ROW_FIELDS = frozenset(
         "route",
         "logical_result_sha256",
         "packages",
-        "c3_sha256",
+        "c4_sha256",
         "path_counters",
         "status",
     )
@@ -246,7 +246,7 @@ def _validate_row(value: object, expected_id: str, index: int) -> None:
                 f"{path}.observed_path",
                 "relay row must observe ExplicitRelay",
             )
-        _require_sha256(row["c3_sha256"], f"{path}.c3_sha256")
+        _require_sha256(row["c4_sha256"], f"{path}.c4_sha256")
         if requests <= 0 or responses <= 0:
             _fail(path, "relay request/response path counters must be positive")
     else:
@@ -255,8 +255,8 @@ def _validate_row(value: object, expected_id: str, index: int) -> None:
                 f"{path}.observed_path",
                 "direct row must observe DirectIpc",
             )
-        if row["c3_sha256"] is not None:
-            _fail(f"{path}.c3_sha256", "direct row must use explicit null")
+        if row["c4_sha256"] is not None:
+            _fail(f"{path}.c4_sha256", "direct row must use explicit null")
 
     if row["status"] != "passed":
         _fail(f"{path}.status", "status must be 'passed'")

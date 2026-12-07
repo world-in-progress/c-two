@@ -38,8 +38,8 @@ def _clean_env() -> dict[str, str]:
 
 def test_portable_payload_benchmark_smoke_all_ctwo_suites(tmp_path):
     output = tmp_path / 'receipt.json'
-    c3_bin = os.environ.get('CTWO_TEST_C3_BIN') or shutil.which('c3')
-    relay_args = ['--c3-bin', c3_bin] if c3_bin else []
+    c4_bin = os.environ.get('CTWO_TEST_C4_BIN') or shutil.which('c4')
+    relay_args = ['--c4-bin', c4_bin] if c4_bin else []
     proc = subprocess.run(
         [
             sys.executable,
@@ -110,7 +110,7 @@ def test_portable_payload_benchmark_smoke_all_ctwo_suites(tmp_path):
     assert all(row['server_pool_peak_mib'] > 0 for row in fanout_rows)
 
     pubsub_rows = suites['pubsub_fanout']['rows']
-    transports = {'direct_ipc', 'explicit_relay', 'dual_relay'} if c3_bin else {'direct_ipc'}
+    transports = {'direct_ipc', 'explicit_relay', 'dual_relay'} if c4_bin else {'direct_ipc'}
     assert {(row['transport'], row['readers']) for row in pubsub_rows} == {
         (transport, readers) for transport in transports for readers in (1, 2)
     }

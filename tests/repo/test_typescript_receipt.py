@@ -84,7 +84,7 @@ def _receipt() -> dict[str, object]:
             }
         )
     return {
-        "schema": "c-two.typescript-real-call-receipt.v3",
+        "schema": "c-two.typescript-real-call-receipt.v4",
         "evidence_stage": "development",
         "runtime": {
             "node_version": "v25.8.1",
@@ -96,6 +96,7 @@ def _receipt() -> dict[str, object]:
             "fastdb4ts_sha256": _digest("d"),
             "c2_mem_ffi_sha256": _digest("e"),
             "c3_sha256": _digest("f"),
+            "c4_sha256": _digest("7"),
         },
         "rows": rows,
         "negative_evidence": {
@@ -142,7 +143,7 @@ def test_dimensions_freeze_all_real_node_paths() -> None:
 
 def test_receipt_round_trips_as_canonical_json(tmp_path: Path) -> None:
     receipt = _receipt()
-    destination = tmp_path / "typescript-real-call-receipt.v3.json"
+    destination = tmp_path / "typescript-real-call-receipt.v4.json"
 
     write_receipt(destination, receipt, expected_stage="development")
     first = destination.read_bytes()
@@ -156,12 +157,12 @@ def test_receipt_round_trips_as_canonical_json(tmp_path: Path) -> None:
     ) == receipt
 
 
-@pytest.mark.parametrize("old_version", ("v1", "v2"))
+@pytest.mark.parametrize("old_version", ("v1", "v2", "v3"))
 def test_old_schema_is_rejected(old_version: str) -> None:
     receipt = _receipt()
     receipt["schema"] = f"c-two.typescript-real-call-receipt.{old_version}"
 
-    with pytest.raises(ReceiptValidationError, match=r"\$\.schema.*v3"):
+    with pytest.raises(ReceiptValidationError, match=r"\$\.schema.*v4"):
         validate_receipt(receipt, expected_stage="development")
 
 

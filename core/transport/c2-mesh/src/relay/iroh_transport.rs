@@ -132,7 +132,7 @@ impl PreparedIrohRequest {
 
 impl IrohMeshTransport {
     pub(super) fn load_identity(config: &RelayConfig) -> Result<SecretKey, String> {
-        let dir = state_dir(config.state_dir.as_deref(), ".c3-relay")?;
+        let dir = state_dir(config.state_dir.as_deref(), ".c4-relay")?;
         let key = persistent_hex32(&dir, "mesh-key.ed25519")?;
         Ok(SecretKey::from_bytes(&key))
     }

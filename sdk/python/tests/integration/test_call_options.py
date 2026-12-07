@@ -162,13 +162,13 @@ def test_obtained_hold_survives_deadline_and_view_close(ipc_connection):
 
 
 @pytest.fixture
-def http_connection(start_c3_relay):
+def http_connection(start_c4_relay):
     resource = TimedResource()
     name = 'timed-call-options'
     cc.register(TimedContract, resource, name=name)
     registry = _get_default_runtime()
     identity = registry._runtime_session.ensure_server()
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     max_payload_size = 16 * 1024**3
     with httpx.Client(
         trust_env=False, timeout=5,

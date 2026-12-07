@@ -34,7 +34,7 @@ macOS/Unix uses the same actions and flags with Unix paths and `.venv/bin/python
 
 ```bash
 .venv/bin/python tools/dev/test_python.py \
-  --python "$PWD/.venv/bin/python" --c3 "$PWD/cli/target/debug/c3" \
+  --python "$PWD/.venv/bin/python" --c3 "$PWD/cli/target/debug/c3" --c4 "$PWD/conduit/target/debug/c4" \
   --output /absolute/new/evidence --workers 2
 ```
 
@@ -42,7 +42,7 @@ The existing command requires the CoreSDK environment and prebuilt TypeScript in
 
 ## Suites and evidence
 
-Available suites are `core`, `cli`, `rust-sdk`, `native`, `node`, `repo`, `python`, `typescript` and `all`. `all` runs the four Rust suites, Node bindings, repository checks, and the complete Python SDK including both portable and TypeScript matrices. The focused `typescript` suite still validates exact execution and its development receipt. c3 defaults to the source debug binary; `--c3` selects an explicit prebuilt binary.
+Available suites are `core`, `cli`, `conduit`, `rust-sdk`, `native`, `node`, `repo`, `python`, `typescript` and `all`. `all` runs the five Rust suites, Node bindings, repository checks, and the complete Python SDK including both portable and TypeScript matrices. The focused `typescript` suite still validates exact execution and its development receipt. c3 and c4 default to their source debug binaries. Use `--c3` and `--c4` to select prebuilt executables.
 
 `check.json` records tool paths, versions, capabilities and missing prerequisites. `run.json` and each `step.json` record commands, source provenance, link modes, finite timeouts, cleanup status and suite outcomes. Cargo summaries, Node TAP summaries and repository JUnit counts are checked. Python keeps its collected-nodeid partition, exactly-once execution, platform skips only through the `platform` marker, package/native hashes and matrix receipt validation. Missing dependencies, unknown skips, filtered tests, crashes, failed builds and unconfirmed cleanup fail validation. Two ignored Rust HTTP child entrypoints are invoked by their parent tests, and the ignored relay slow-reader measurement runs only on demand, see the [development guide](development.md#relay-slow-reader-measurement); all three are named in the local report policy.
 

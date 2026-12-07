@@ -62,7 +62,7 @@ def nested_error_rust_host_binary(tmp_path_factory):
 
 def test_python_consumer_does_not_inherit_nested_pre_dispatch(
     nested_error_rust_host_binary,
-    start_c3_relay,
+    start_c4_relay,
 ):
     assert json.loads(cc.contract.export_descriptor(PortableNoPayload)) == json.loads(
         DESCRIPTOR.read_text(encoding='utf-8')
@@ -73,7 +73,7 @@ def test_python_consumer_does_not_inherit_nested_pre_dispatch(
         with tempfile.TemporaryDirectory(prefix='c2-ne-', dir=None if os.name == 'nt' else '/tmp') as root:
             if os.name != 'nt':
                 cc.endpoint.set_local_endpoint(root=root)
-            relay = start_c3_relay(ipc_root=root)
+            relay = start_c4_relay(ipc_root=root)
             relay_url = relay.url
             try:
                 process = subprocess.Popen(

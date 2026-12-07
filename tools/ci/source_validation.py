@@ -364,8 +364,11 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
     target_platform = target_platform or source_platform()
     if target_platform not in {"linux", "macos", "windows"}:
         raise ValueError(f"Unsupported source platform: {target_platform}")
-    executable = "c3.exe" if target_platform == "windows" else "c3"
+    suffix = ".exe" if target_platform == "windows" else ""
+    executable = f"c3{suffix}"
     retained_cli = output / "cli" / executable
+    conduit_executable = f"c4{suffix}"
+    retained_conduit = output / "conduit" / conduit_executable
     attestor = ROOT / "core/target/debug" / ("c2-route-scope-attestor.exe" if target_platform == "windows" else "c2-route-scope-attestor")
     venv_python = ROOT / ".venv" / ("Scripts/python.exe" if target_platform == "windows" else "bin/python")
     def cargo(name: str, manifest: str, *arguments: str) -> Gate:
@@ -427,16 +430,29 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
          ("cli-test",)),
         ("cli-smoke", [python, "-c",
                        "import subprocess,sys; [subprocess.run([sys.argv[1],*args],check=True) for args in "
-                       "[ ['--version'], ['--help'], ['relay','--help'], ['registry','--help'] ]]", str(retained_cli)], ("cli-artifact",)),
-        cargo("rust-sdk-test", "sdk/rust/Cargo.toml", "--all-features"),
+                       "[ ['--version'], ['--help'], ['contract','--help'], ['endpoint','--help'], ['registry','--help'] ]]", str(retained_cli)], ("cli-artifact",)),
+        ("conduit-build", ["cargo", "build", "--locked", "--manifest-path", "conduit/Cargo.toml", "--bins"], ()),
+        ("conduit-test", ["cargo", "test", "--locked", "--manifest-path", "conduit/Cargo.toml"], ("conduit-build",)),
+        ("conduit-artifact", [python, "-c",
+                              "from pathlib import Path; import shutil, sys; "
+                              "target = Path(sys.argv[2]); target.parent.mkdir(parents=True, exist_ok=True); "
+                              "shutil.copy2(sys.argv[1], target)",
+                              str(ROOT / "core/target/debug" / conduit_executable), str(retained_conduit)],
+         ("conduit-test",)),
+        ("conduit-smoke", [python, "-c",
+                            "import subprocess,sys; [subprocess.run([sys.argv[1],*args],check=True) for args in "
+                            "[ ['--version'], ['--help'], ['relay','--help'], ['bridge','--help'] ]]",
+                            str(retained_conduit)], ("conduit-artifact",)),
+        ("rust-sdk-test", ["cargo", "test", "--locked", "--manifest-path", "sdk/rust/Cargo.toml", "--all-features"],
+         ("conduit-artifact",)),
         ("fastdb-wheel-build", ["uv", "run", "--isolated", "--no-project", "--python", python, "--with", "pip", "python", "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(output / "wheels/fastdb"), "fastdb4py==0.4.0"], ()),
         ("python-wheel-build", ["uv", "build", "--wheel", "--python", python, "--out-dir", str(output / "wheels/c-two"), "--no-create-gitignore", "sdk/python"], ()),
         ("wheel-consumer", [python, str(ROOT / "tools/ci/windows_wheel_smoke.py"),
                                     "--fastdb-wheel", str(output / "wheels/fastdb"),
                                     "--c-two-wheel", str(output / "wheels/c-two"),
-                                    "--c3", str(retained_cli),
+                                    "--c4", str(retained_conduit),
                                     "--receipt", str(output / "installed-wheel-full-receipt.v1.json")],
-         ("fastdb-wheel-build", "python-wheel-build", "cli-artifact")),
+         ("fastdb-wheel-build", "python-wheel-build", "conduit-artifact")),
         ("windows-standard-user-consumer", ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File",
                                              str(ROOT / "tools/ci/windows_standard_user.ps1"),
                                              "-PythonExecutable", python,
@@ -444,9 +460,9 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
                                              "-Helper", str(ROOT / "tools/ci/windows_wheel_smoke.py"),
                                              "-FastdbWheel", str(output / "wheels/fastdb"),
                                              "-CTwoWheel", str(output / "wheels/c-two"),
-                                             "-C3", str(retained_cli),
+                                             "-C4", str(retained_conduit),
                                              "-Receipt", str(output / "installed-wheel-standard-user-full-receipt.v1.json")],
-         ("wheel-consumer",)),
+         ("wheel-consumer", "conduit-artifact")),
         ("python-build", ["uv", "sync", "--locked", "--python", python], ()),
         ("python-native-test", [str(venv_python), "tools/dev/test_native.py"], ("python-build",)),
         ("source-harness-tests", ["uv", "run", "--no-sync", "pytest",
@@ -468,13 +484,13 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
         ("typescript-packages", [python, str(ROOT / "tools/ci/source_prerequisites.py"), "packages", "--output", str(output / "npm")],
          ("fastdb-npm-build", "c2-mem-node-tests", "c2-mem-node-package")),
         ("python-suite", [python, str(ROOT / "tools/dev/test_python.py"),
-                          "--python", str(venv_python), "--c3", str(retained_cli),
+                          "--python", str(venv_python), "--c3", str(retained_cli), "--c4", str(retained_conduit),
                           "--route-scope-attestor", str(attestor),
                           "--workers", "2", "--output", str(output / "python-suite"),
                           "--fastdb-package", str(output / "npm/fastdb4ts.tgz"),
                           "--c2-mem-package", str(output / "npm/c2-mem-ffi.tgz"),
                           "--typescript-package", str(output / "npm/typescript.tgz")],
-         ("python-build", "fastdb-npm-build", "c2-mem-node-tests", "cli-artifact", "python310-install", "typescript-packages", "route-scope-attestor-build")),
+         ("python-build", "fastdb-npm-build", "c2-mem-node-tests", "cli-artifact", "conduit-artifact", "python310-install", "typescript-packages", "route-scope-attestor-build")),
     ]
     if target_platform != "windows":
         selected = [gate for gate in selected if gate[0] != "windows-standard-user-consumer"]
@@ -483,22 +499,22 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
         if not (target_platform == "windows" and platform.machine().lower() in {"arm64", "aarch64"}):
             selected.append(
                 ("java-validation", [python, str(ROOT / "tools/ci/test_java.py"),
-                                     "--python", str(venv_python), "--c3", str(retained_cli),
+                                     "--python", str(venv_python), "--c3", str(retained_cli), "--c4", str(retained_conduit),
                                      "--output", str(output / "java-validation")],
-                 ("python-build", "cli-artifact", "rust-sdk-test"))
+                 ("python-build", "cli-artifact", "conduit-artifact", "rust-sdk-test"))
             )
         if target_platform == "linux" and platform.machine().lower() in {"x86_64", "amd64"}:
             python310 = output / ".venv-py310" / "bin/python"
             selected.extend([
                 ("python310-build", ["uv", "sync", "--locked", "--python", "3.10"], ("python310-install",)),
                 ("python310-suite", [python, str(ROOT / "tools/dev/test_python.py"),
-                                     "--python", str(python310), "--c3", str(retained_cli),
+                                     "--python", str(python310), "--c3", str(retained_cli), "--c4", str(retained_conduit),
                                      "--route-scope-attestor", str(attestor),
                                      "--ordinary-only", "--workers", "2", "--output", str(output / "python310-suite"),
                                      "--fastdb-package", str(output / "npm/fastdb4ts.tgz"),
                                      "--c2-mem-package", str(output / "npm/c2-mem-ffi.tgz"),
                                      "--typescript-package", str(output / "npm/typescript.tgz")],
-                 ("python310-build", "fastdb-npm-build", "c2-mem-node-tests", "cli-artifact", "typescript-packages", "route-scope-attestor-build")),
+                 ("python310-build", "fastdb-npm-build", "c2-mem-node-tests", "cli-artifact", "conduit-artifact", "typescript-packages", "route-scope-attestor-build")),
             ])
     if scope == PYTHON_SCOPE:
         omitted = {"fastdb-rust-test", "core-check", "core-test", "rust-sdk-test",
@@ -552,14 +568,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     # All workspaces share dependencies. Consumers use a retained CLI so
     # later Cargo invocations cannot silently change the tested bytes.
     environment["CARGO_TARGET_DIR"] = str(ROOT / "core/target")
-    executable = "c3.exe" if source_platform() == "windows" else "c3"
+    suffix = ".exe" if source_platform() == "windows" else ""
+    executable = f"c3{suffix}"
     retained_cli = output / "cli" / executable
+    conduit_executable = f"c4{suffix}"
+    retained_conduit = output / "conduit" / conduit_executable
     environment.update({
         "C2_ENV_FILE": "", "C2_RELAY_ANCHOR_ADDRESS": "", "PYTHONUTF8": "1",
         # All consumers use the retained CLI; the Python executor creates
         # and validates its own complete matrix receipts under python-suite/.
         "C2_PORTABLE_MATRIX_C3_BIN": str(retained_cli),
         "CTWO_TEST_C3_BIN": str(retained_cli),
+        "CTWO_TEST_C4_BIN": str(retained_conduit),
+        "C2_PORTABLE_MATRIX_C4_BIN": str(retained_conduit),
     })
     sources = {}
     for name, path, expected in (

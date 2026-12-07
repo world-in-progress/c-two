@@ -14,7 +14,7 @@ Rust Core 按 **显式代码或 CLI 覆盖 > 进程环境变量 > `.env` > 默�
 | --- | --- | --- |
 | `C2_ENV_FILE` | 当前目录的 `.env` | 进程环境或 Rust `ConfigSources` |
 | `C2_RELAY_ANCHOR_ADDRESS` | 未设置，仅直接 IPC | `cc.set_relay_anchor(address)` / `Runtime.set_relay_anchor`（传 `None` 清除代码覆盖，空白字符串抛 `ValueError`），Rust `RuntimeOptions` / `HostOptions` |
-| `C2_IPC_ROOT` | Unix `/tmp/c2-v3-<uidhex>` | `cc.endpoint.set_local_endpoint(root=...)`、Rust `LocalEndpointOptions`、c3 `--ipc-root`。Windows 使用命名管道。 |
+| `C2_IPC_ROOT` | Unix `/tmp/c2-v3-<uidhex>` | `cc.endpoint.set_local_endpoint(root=...)`、Rust `LocalEndpointOptions`、c4 relay `--ipc-root`。Windows 使用命名管道。 |
 | `C2_MEMORY_BUDGET_BYTES` | 每个已激活的域 16 GiB | `memory_budget_bytes`、`--memory-budget-bytes` |
 | `C2_FILE_SPILL_BUDGET_BYTES` | 每个已激活的域 16 GiB | `file_spill_budget_bytes`、`--file-spill-budget-bytes`。0 禁用文件溢出；用于分片一元重组与 relay 主题 hub（不用于客户端流/主题接收与 Host 主题历史）。 |
 | `C2_CALL_MAX_OUTSTANDING` | `M == 0` 时为 0，其余为 `max(64, floor(M / 65536))` | `max_outstanding_calls`、`--call-max-outstanding` |
@@ -22,28 +22,28 @@ Rust Core 按 **显式代码或 CLI 覆盖 > 进程环境变量 > `.env` > 默�
 | `C2_MAX_EXECUTION_WORKERS` | 主机并行度限制在 4–64，取不到时按 4 计算 | Host 的 `max_execution_workers`。显式值须至少为 1，可以超过 64。 |
 | `C2_OUTCOME_MAX_ENTRIES` | 4096 | Host 的 `outcome_max_entries`，至少为 1。限制所有注册中已结算的调用结局总条数。 |
 | `C2_OUTCOME_MAX_RETAINED_BYTES` | `min(64 MiB, server.M / 4)` | Host 的 `outcome_max_retained_bytes`，范围为 0 到 `server.M`。设为 0 时仅保留元数据。 |
-| `C2_RELAY_BIND` | `127.0.0.1:8080` | `c3 relay --bind` / `-b` |
-| `C2_RELAY_EDGE_BIND` | 未设置 | `c3 relay --edge-bind` |
-| `C2_RELAY_EDGE_MAX_CONNECTIONS` | 512 | `c3 relay --edge-max-connections` |
-| `C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS` | 128 | `c3 relay --edge-max-concurrent-streams` |
-| `C2_RELAY_EDGE_IDLE_TIMEOUT_SECS` | 60 | `c3 relay --edge-idle-timeout-secs` |
-| `C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS` | 30 | `c3 relay --request-body-idle-timeout-secs` |
+| `C2_RELAY_BIND` | `127.0.0.1:8080` | `c4 relay --bind` / `-b` |
+| `C2_RELAY_EDGE_BIND` | 未设置 | `c4 relay --edge-bind` |
+| `C2_RELAY_EDGE_MAX_CONNECTIONS` | 512 | `c4 relay --edge-max-connections` |
+| `C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS` | 128 | `c4 relay --edge-max-concurrent-streams` |
+| `C2_RELAY_EDGE_IDLE_TIMEOUT_SECS` | 60 | `c4 relay --edge-idle-timeout-secs` |
+| `C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS` | 30 | `c4 relay --request-body-idle-timeout-secs` |
 | `C2_RELAY_TLS_CERT`, `C2_RELAY_TLS_KEY` | 未设置 | `--tls-cert`, `--tls-key` |
 | `C2_RELAY_TLS_AUTO` | `false` | `--tls-auto` |
 | `C2_RELAY_TLS_SAN` | 空 | `--tls-san` |
-| `C2_RELAY_STATE_DIR` | `~/.c3-relay` | `--state-dir` |
+| `C2_RELAY_STATE_DIR` | `~/.c4-relay` | `--state-dir` |
 | `C2_RELAY_INSECURE_PLAINTEXT` | `false` | `--insecure-plaintext` |
-| `C2_RELAY_ID` | 自动生成 | `c3 relay --relay-id` |
-| `C2_RELAY_ADVERTISE_URL` | 由实际监听地址和承载推导 | `c3 relay --advertise-url` |
-| `C2_RELAY_SEEDS` | 空 | `c3 relay --seeds` / `-s`，逗号分隔的回环 HTTP URL 或 iroh seed 地址 |
-| `C2_RELAY_BRIDGE` | 未设置 | `c3 relay --bridge`，私有 HTTPS 跳板 URL |
-| `C2_RELAY_BRIDGE_TOKEN` | 未设置 | `c3 relay --bridge-token`，使用跳板时必填 |
-| `C2_RELAY_CLUSTER_SECRET` | 未设置 | `c3 relay --cluster-secret`，启用 iroh 时必填 |
-| `C2_BRIDGE_BIND` | `0.0.0.0:8443` | `c3 bridge --bind`，HTTPS 监听地址 |
-| `C2_BRIDGE_QUIC_BIND` | `0.0.0.0:7842` | `c3 bridge --quic-bind`，设为 `off` 关闭 QUIC 地址发现 |
-| `C2_BRIDGE_TLS_CERT`, `C2_BRIDGE_TLS_KEY` | 自动生成自签证书 | `c3 bridge --tls-cert`、`--tls-key`，显式证书和私钥必须成对提供 |
-| `C2_BRIDGE_STATE_DIR` | `~/.c3-bridge` | `c3 bridge --state-dir` |
-| `C2_BRIDGE_TOKEN` | 自动生成并持久化 | `c3 bridge --token`，可打印且无空白的 ASCII |
+| `C2_RELAY_ID` | 自动生成 | `c4 relay --relay-id` |
+| `C2_RELAY_ADVERTISE_URL` | 由实际监听地址和承载推导 | `c4 relay --advertise-url` |
+| `C2_RELAY_SEEDS` | 空 | `c4 relay --seeds` / `-s`，逗号分隔的回环 HTTP URL 或 iroh seed 地址 |
+| `C2_RELAY_BRIDGE` | 未设置 | `c4 relay --bridge`，私有 HTTPS 跳板 URL |
+| `C2_RELAY_BRIDGE_TOKEN` | 未设置 | `c4 relay --bridge-token`，使用跳板时必填 |
+| `C2_RELAY_CLUSTER_SECRET` | 未设置 | `c4 relay --cluster-secret`，启用 iroh 时必填 |
+| `C2_BRIDGE_BIND` | `0.0.0.0:8443` | `c4 bridge --bind`，HTTPS 监听地址 |
+| `C2_BRIDGE_QUIC_BIND` | `0.0.0.0:7842` | `c4 bridge --quic-bind`，设为 `off` 关闭 QUIC 地址发现 |
+| `C2_BRIDGE_TLS_CERT`, `C2_BRIDGE_TLS_KEY` | 自动生成自签证书 | `c4 bridge --tls-cert`、`--tls-key`，显式证书和私钥必须成对提供 |
+| `C2_BRIDGE_STATE_DIR` | `~/.c4-bridge` | `c4 bridge --state-dir` |
+| `C2_BRIDGE_TOKEN` | 自动生成并持久化 | `c4 bridge --token`，可打印且无空白的 ASCII |
 | `C2_RELAY_USE_PROXY` | `false` | 允许 relay 流量使用进程 HTTP 代理设置。Rust `HostOptions::with_relay_use_proxy` 可以覆盖。 |
 
 `M == 0` 时，该域拒绝正字节内存预约及全部新业务调用，包括空调用与空流。同时显式配置正数 `N` 会报配置错误。`M > 0` 时，显式 `N`（含 0）优先于推导值。关闭业务准入后，拒绝、释放和关闭排空仍可继续。见[内存策略](memory-policy.md)。
@@ -66,19 +66,19 @@ Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`
 
 用 `cc.set_server(startup_timeout=...)`（单位为秒）或 Rust `HostOptions::with_startup_timeout` 设置原生启动等待。默认五秒。Python 参数须为有限非负秒数，0 立即到期。就绪及随后的直接 IPC ping 共用这段预算。配置与契约校验在等待前执行，超时后的清理使用自己的关闭预算。启动超时投影为 `CoreError.lifecycle_kind == 'startup_timeout'`，并提供 `startup_stage`（`readiness` 或 `responsiveness`）和 `timeout_seconds`。见 [Runtime 生命周期](runtime-lifecycle.md#startup-and-readiness)。
 
-## Relay 与 c3
+## Relay 与 bridge
 
-独立 relay 启动时解析一个 `relay` 域。内存、文件溢出和调用槽覆盖业务转发及其上游 IPC 存储，跨物理连接和重连共用。`c3 relay --dry-run` 校验并显示有效的 `M`、`F`、`N` 和请求体空闲超时，无需启动监听。配置了公网边缘面时也显示边缘限制。`--upstream`（`-u`）仅通过 CLI 指定路由及上游身份。见 [c3 relay](../../cli/README.md#relay)。
+独立 relay 启动时解析一个 `relay` 域。内存、文件溢出和调用槽覆盖业务转发及其上游 IPC 存储，跨物理连接和重连共用。`c4 relay --dry-run` 校验并显示有效的 `M`、`F`、`N` 和请求体空闲超时，无需启动监听。配置了公网边缘面时也显示边缘限制。`--upstream`（`-u`）仅通过 CLI 指定路由及上游身份。见 [c4 relay](../../conduit/README.md#relay)。
 
 本机控制入口仅接受回环地址。可选的业务边缘入口接受发现和 RPC。边缘默认在非回环地址启用持久化自签 TLS，在回环地址使用明文。显式证书和私钥必须成对设置。显式证书、`--tls-auto` 和 `--insecure-plaintext` 互斥。SAN 用于自动证书。状态目录保存自动证书和 iroh 端点私钥。
 
 `--edge-bind` 入口支持传输层 TLS、契约校验、容量限制与流控，不内置调用者身份认证。面向公网部署时，使用具备调用者鉴权的反向代理，限制对边缘入口的直接访问，并按需配置 Host 的 `admission_hook`。反向代理通过 `x-c2-meta-*` 头向该钩子传递可信身份元数据时，必须先剥离或覆写调用方自带的 `x-c2-meta-*` 头。回环控制入口（`--bind`）信任整个本机网络命名空间。在共享多用户主机上，使用操作系统网络命名空间、容器或独立主机隔离控制入口。见 [ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)。
 
-`c3 bridge` 通过 HTTPS 提供节点会合与密文转发，默认在 UDP 7842 提供 QUIC 地址发现。它在私有状态目录中保存自动生成的证书 `bridge-cert.pem`、私钥 `bridge-key.pem` 和 `bridge-token`。启动时输出跳板 URL、证书指纹和私有 `bridge-token` 的路径，或提示正在使用显式配置的 token。Dry-run 仅显示凭据的设置状态，且不创建文件或监听套接字。见 [c3 bridge](../../cli/README.md#bridge)。
+`c4 bridge` 通过 HTTPS 提供节点会合与密文转发，默认在 UDP 7842 提供 QUIC 地址发现。它在私有状态目录中保存自动生成的证书 `bridge-cert.pem`、私钥 `bridge-key.pem` 和 `bridge-token`。启动时输出跳板 URL、证书指纹和私有 `bridge-token` 的路径，或提示正在使用显式配置的 token。Dry-run 仅显示凭据的设置状态，且不创建文件或监听套接字。见 [c4 bridge](../../conduit/README.md#bridge)。
 
 `bridge_token` 是私密的跳板准入凭据。轮换时，停止跳板并删除自动生成的 token 文件，或更新显式 token 配置。重启跳板后，更新并重启使用它的 relay。`cluster_secret` 保留在 relay 上供相互认证。用密码学随机数生成器生成至少 32 个可打印且无空白的 ASCII 字符，取值须与跳板 token 不同。要撤销失陷 relay 的访问，轮换 `cluster_secret`，用新密钥重启仍参与组网的 relay，且不要将密钥交给失陷节点。`force-leave` 清理不可达成员状态并断开与该成员的连接。持有当前密钥的节点仍可重新加入。
 
-跳板 URL 形如 `https://host:8443?pin=<64-lower-hex>&quic=off`。自动生成的证书使用叶证书 DER 的 SHA-256 指纹校验，省略 `pin` 时按 WebPKI 验证。省略 `quic` 时采用 7842，或填写其他端口或 `off`。配置跳板、集群密钥或 `iroh://` seed 会启用 iroh。无跳板的 seed 必须附加 `@<ip:port>`。Relay 在 `~/.c3-relay` 或指定状态目录下持久化 `mesh-key.ed25519`，未显式指定 relay ID 时从端点身份派生。通过 iroh 的控制请求与数据请求使用独立的 QUIC 连接。Relay 保留 HTTPS 探测，并关闭明文 HTTP captive portal 检查。跨机 relay 经 iroh 加入 Mesh 11 并交换路由。使用同一跳板时，可用启动时输出的 `iroh://<endpoint-id>` 作为 seed。直连时使用 `iroh://<endpoint-id>@<ip:port>`，其中地址必须可达。HTTP seed 用于回环组网。SDK 配置 HTTP(S) relay 锚点。发现响应返回 `proxy_via_anchor: true` 时，SDK 沿用该 URL 和 TLS 信任配置，由锚点转发到持有路由的 relay。见 [ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)。
+跳板 URL 形如 `https://host:8443?pin=<64-lower-hex>&quic=off`。自动生成的证书使用叶证书 DER 的 SHA-256 指纹校验，省略 `pin` 时按 WebPKI 验证。省略 `quic` 时采用 7842，或填写其他端口或 `off`。配置跳板、集群密钥或 `iroh://` seed 会启用 iroh。无跳板的 seed 必须附加 `@<ip:port>`。Relay 在 `~/.c4-relay` 或指定状态目录下持久化 `mesh-key.ed25519`，未显式指定 relay ID 时从端点身份派生。通过 iroh 的控制请求与数据请求使用独立的 QUIC 连接。Relay 保留 HTTPS 探测，并关闭明文 HTTP captive portal 检查。跨机 relay 经 iroh 加入 Mesh 11 并交换路由。使用同一跳板时，可用启动时输出的 `iroh://<endpoint-id>` 作为 seed。直连时使用 `iroh://<endpoint-id>@<ip:port>`，其中地址必须可达。HTTP seed 用于回环组网。SDK 配置 HTTP(S) relay 锚点。发现响应返回 `proxy_via_anchor: true` 时，SDK 沿用该 URL 和 TLS 信任配置，由锚点转发到持有路由的 relay。见 [ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)。
 
 角色内存预算足够容纳编解码工作区时，iroh mesh 数据使用有界 zstd 流，无需另设压缩配置。小于 4 KiB 的一元请求与响应使用原始编码。本地客户端与回环 mesh 流量保持原始字节。见[契约与路由](contracts-and-routing.md)。
 
@@ -113,7 +113,7 @@ Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`
 
 | 平台 | 端点 | 位置配置 |
 | --- | --- | --- |
-| Unix | 配置目录内的 UDS | 代码 `cc.endpoint.set_local_endpoint(root=...)`、环境 `C2_IPC_ROOT`、c3 `--ipc-root`，默认 `/tmp/c2-v3-<uidhex>` |
+| Unix | 配置目录内的 UDS | 代码 `cc.endpoint.set_local_endpoint(root=...)`、环境 `C2_IPC_ROOT`、c4 relay `--ipc-root`，默认 `/tmp/c2-v3-<uidhex>` |
 | Windows | 当前用户 TokenUser SID 下的 Named Pipe | 自动选择；Unix root 配置不适用 |
 
 Unix root 是最终端点目录，实际 socket 位于 `<root>/<32 字符标识>`。自定义目录由应用预建，允许 `0755`：当前用户持有目录，具备读、写、遍历权限，组和其他用户没有写权限。默认目录由 C-Two 创建为 `0700`。Socket 在开始监听前设置并核实为 `0600`。路径允许中文和空格，绑定、连接与探测通过目录句柄定位短名称，目录长度受文件系统限制。C-Two 只管理自身端点、租约及协调文件，不修改已有目录权限、不递归创建父目录、不删除应用目录或无关文件。

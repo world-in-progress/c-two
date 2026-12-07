@@ -1,4 +1,4 @@
-"""Relay QPS benchmark - measures requests/second through an external c3 relay.
+"""Relay QPS benchmark - measures requests/second through an external c4 relay.
 
 Uses `hey` (Go HTTP benchmark tool) for accurate measurements.
 Starts the CRM in-process, requires an already-running standalone relay, then
@@ -6,8 +6,8 @@ invokes hey as subprocess.
 
 Start the relay first from a source checkout:
 
-    python tools/dev/c3_tool.py --build --link
-    c3 relay --bind 127.0.0.1:<port>
+    python tools/dev/c4_tool.py --build --link
+    c4 relay --bind 127.0.0.1:<port>
 
 Outputs: QPS=<number>
 """

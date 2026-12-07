@@ -140,7 +140,7 @@ fn relay_domain_environment_ignores_retired_settings() {
 
 #[test]
 fn relay_rejects_invalid_upstream_format() {
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     cmd.args(["relay", "--upstream", "grid-ipc://server", "--dry-run"])
         .assert()
         .failure()
@@ -149,7 +149,7 @@ fn relay_rejects_invalid_upstream_format() {
 
 #[test]
 fn relay_rejects_ambiguous_upstream_without_server_id() {
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     cmd.args(["relay", "--upstream", "grid=ipc://server", "--dry-run"])
         .assert()
         .failure()
@@ -158,7 +158,7 @@ fn relay_rejects_ambiguous_upstream_without_server_id() {
 
 #[test]
 fn relay_rejects_invalid_upstream_server_id() {
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     cmd.args([
         "relay",
         "--upstream",
@@ -174,7 +174,7 @@ fn relay_rejects_invalid_upstream_server_id() {
 
 #[test]
 fn relay_dry_run_accepts_valid_configuration() {
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     cmd.args([
         "relay",
         "--bind",
@@ -209,7 +209,7 @@ fn relay_dry_run_loads_default_env_file() {
     )
     .unwrap();
 
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     cmd.current_dir(tempdir.path())
         .env_remove("C2_RELAY_BIND")
         .env_remove("C2_ENV_FILE")
@@ -221,7 +221,7 @@ fn relay_dry_run_loads_default_env_file() {
 
 #[test]
 fn relay_help_hides_skip_ipc_validation() {
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     cmd.args(["relay", "--help"])
         .assert()
         .success()
@@ -230,7 +230,7 @@ fn relay_help_hides_skip_ipc_validation() {
 
 #[test]
 fn relay_rejects_skip_ipc_validation_even_when_hidden() {
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     cmd.env("C2_ENV_FILE", "")
         .args(["relay", "--skip-ipc-validation", "--dry-run"])
         .assert()
@@ -243,7 +243,7 @@ fn relay_dry_run_respects_custom_env_file() {
     let env_file = tempdir.path().join("relay.env");
     std::fs::write(&env_file, "C2_RELAY_BIND=127.0.0.1:9292\n").unwrap();
 
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     cmd.current_dir(tempdir.path())
         .env_remove("C2_RELAY_BIND")
         .env("C2_ENV_FILE", &env_file)
@@ -258,7 +258,7 @@ fn relay_dry_run_loads_proxy_policy_from_env_file() {
     let tempdir = tempfile::tempdir().unwrap();
     std::fs::write(tempdir.path().join(".env"), "C2_RELAY_USE_PROXY=1\n").unwrap();
 
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     cmd.current_dir(tempdir.path())
         .env_remove("C2_RELAY_USE_PROXY")
         .env_remove("C2_ENV_FILE")
@@ -277,7 +277,7 @@ fn relay_process_env_overrides_env_file() {
     )
     .unwrap();
 
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     cmd.current_dir(tempdir.path())
         .env("C2_RELAY_BIND", "127.0.0.1:9393")
         .env_remove("C2_ENV_FILE")
@@ -289,7 +289,7 @@ fn relay_process_env_overrides_env_file() {
 
 #[test]
 fn relay_cli_flag_overrides_process_env() {
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     cmd.env("C2_RELAY_BIND", "127.0.0.1:9393")
         .env("C2_ENV_FILE", "")
         .args(["relay", "--bind", "127.0.0.1:9494", "--dry-run"])
@@ -300,7 +300,7 @@ fn relay_cli_flag_overrides_process_env() {
 
 // Each command owns its environment; no process-global mutation races parallel tests.
 fn isolated_relay_command() -> Command {
-    let mut cmd = Command::cargo_bin("c3").unwrap();
+    let mut cmd = Command::cargo_bin("c4").unwrap();
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("C2_") {
             cmd.env_remove(key);
@@ -357,11 +357,11 @@ fn relay_default_context_matches_platform_authority() {
 #[test]
 fn relay_root_cli_overrides_env_and_env_overrides_dotenv() {
     let alpha = tempfile::Builder::new()
-        .prefix("c3r-")
+        .prefix("c4r-")
         .tempdir_in("/tmp")
         .unwrap();
     let beta = tempfile::Builder::new()
-        .prefix("c3r-")
+        .prefix("c4r-")
         .tempdir_in("/tmp")
         .unwrap();
     let env_file = alpha.path().join("relay.env");
@@ -415,7 +415,7 @@ fn relay_invalid_root_is_rejected_before_listening_and_dry_run_creates_nothing()
         .stderr(predicate::str::contains("local endpoint root option"))
         .stderr(predicate::str::contains("failed to start relay").not());
     let root = tempfile::Builder::new()
-        .prefix("c3r-")
+        .prefix("c4r-")
         .tempdir_in("/tmp")
         .unwrap();
     let missing = root.path().join("missing");

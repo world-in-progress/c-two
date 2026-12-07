@@ -58,13 +58,13 @@ def test_same_process_stream_and_hold_follow_local_reregistration(tmp_path):
 
 
 def test_same_process_proxy_promotes_to_relay_and_keeps_remote_target(
-    tmp_path, monkeypatch, start_c3_relay,
+    tmp_path, monkeypatch, start_c4_relay,
 ):
     if os.name != 'nt':
         root = tmp_path / 'ipc'
         root.mkdir()
         monkeypatch.setenv('C2_IPC_ROOT', str(root))
-    relay = start_c3_relay()
+    relay = start_c4_relay()
     local = cc.Runtime()
     remote = cc.Runtime()
     if os.name != 'nt':
@@ -102,7 +102,7 @@ def test_same_process_proxy_promotes_to_relay_and_keeps_remote_target(
 @pytest.mark.parametrize('transport', ['ipc', 'http'])
 @pytest.mark.parametrize('finite', [False, True])
 def test_native_stream_then_unary_preserves_input_and_terminal(
-    monkeypatch, tmp_path, start_c3_relay, transport, finite,
+    monkeypatch, tmp_path, start_c4_relay, transport, finite,
 ):
     monkeypatch.delenv('C2_RELAY_ANCHOR_ADDRESS', raising=False)
     runtime = cc.Runtime()
@@ -111,7 +111,7 @@ def test_native_stream_then_unary_preserves_input_and_terminal(
     resource = Resource()
     proxy = view = stream = None
     try:
-        relay = start_c3_relay() if transport == 'http' else None
+        relay = start_c4_relay() if transport == 'http' else None
         if relay is not None:
             runtime.set_relay_anchor(relay.url)
         runtime.register(Values, resource, name='values')

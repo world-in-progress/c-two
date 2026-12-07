@@ -843,13 +843,16 @@ def test_route_table_direct_mutations_validate_tombstones_and_private_identity()
     _rust_function(source, 'valid_server_instance_id')
     http_lib = root / "core" / "transport" / "c2-http" / "src" / "lib.rs"
     _rust_function(http_lib.read_text(encoding="utf-8"), "valid_relay_url")
-    address_source = (route_table.parent / 'types.rs').read_text(encoding='utf-8')
+    address_source = http_lib.with_name('peer_wire.rs').read_text(encoding='utf-8')
     address_validation = _rust_compact(_rust_function(address_source, 'is_valid'))
-    assert 'http_url.as_deref().is_none_or(c2_http::valid_relay_url)' in address_validation
-    assert 'bridge_url.as_deref().is_none_or(c2_http::valid_relay_url)' in address_validation
+    assert 'http_url.as_deref().is_none_or(crate::valid_relay_url)' in address_validation
+    assert 'bridge_url.as_deref().is_none_or(crate::valid_relay_url)' in address_validation
     assert 'self.valid_tombstone(&tombstone)' in compact
-    assert 'entry.address.is_valid()' in compact
-    assert 'address.is_valid()' in _rust_compact(_rust_function(source, 'record_peer_join'))
+    assert 'valid_mesh_peer_address(&entry.address)' in compact
+    assert 'valid_mesh_peer_address(&address)' in _rust_compact(_rust_function(source, 'record_peer_join'))
+    mesh_types = route_table.with_name('types.rs').read_text(encoding='utf-8')
+    assert 'address.is_valid()' in _rust_function(mesh_types, 'valid_mesh_peer_address')
+    assert 'iroh::EndpointId::from_str' in _rust_function(mesh_types, 'endpoint_id')
     assert 'letremoved=self.routes.get(&key).cloned();' in compact
     assert 'if!self.apply_tombstone(tombstone)' in compact
     # A guard elsewhere in this module cannot excuse an unchecked mutation.
@@ -889,7 +892,7 @@ def test_relay_control_client_is_not_exposed_to_python_native():
 
 def test_relay_skip_ipc_validation_is_not_a_production_surface():
     root = Path(__file__).resolve().parents[4]
-    cli_relay = (root / "cli" / "src" / "relay.rs").read_text(encoding="utf-8")
+    conduit_relay = (root / "conduit" / "src" / "relay.rs").read_text(encoding="utf-8")
     relay_config = (
         root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "config.rs"
     ).read_text(encoding="utf-8")
@@ -903,7 +906,7 @@ def test_relay_skip_ipc_validation_is_not_a_production_surface():
         root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "server.rs"
     ).read_text(encoding="utf-8").split("\n#[cfg(test)]\nmod tests")[0]
 
-    production_sources = "\n".join([cli_relay, relay_config, resolver, router, server])
+    production_sources = "\n".join([conduit_relay, relay_config, resolver, router, server])
     forbidden = [
         "skip_ipc_validation",
         "skip-ipc-validation",

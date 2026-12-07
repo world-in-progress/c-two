@@ -3,7 +3,7 @@
 Measures P50 round-trip latency for echo across three transport modes:
   - Thread-local: same process, zero serialization
   - IPC: full serialize + SHM + UDS
-  - Relay: HTTP -> external c3 relay -> IPC -> CRM -> reverse
+  - Relay: HTTP -> external c4 relay -> IPC -> CRM -> reverse
 
 Two payload types compared:
   - bytes: identity fast path (skips pickle)

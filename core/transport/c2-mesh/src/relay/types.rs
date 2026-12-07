@@ -1,93 +1,54 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
+use std::str::FromStr;
 use std::time::Instant;
+
+use c2_http::peer_wire::MAX_DIRECT_ADDRS;
+pub use c2_http::{
+    IrohPeerAddr, PeerAddress, PeerConnectionDiagnostics, PeerConnectionLane, PeerConnectionSide,
+    PeerPathDiagnostics, PeerPathKind,
+};
+use serde::{Deserialize, Serialize};
 
 use crate::relay::peer::PROTOCOL_VERSION;
 
-const MAX_DIRECT_ADDRS: usize = 16;
-
-/// An authenticated mesh endpoint and its advertised connection hints.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IrohPeerAddr {
-    pub endpoint_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bridge_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub direct_addrs: Vec<String>,
+pub(crate) fn peer_address_from_iroh(
+    endpoint: iroh::EndpointAddr,
+    bridge_url: Option<String>,
+) -> PeerAddress {
+    PeerAddress {
+        http_url: None,
+        iroh: Some(IrohPeerAddr {
+            endpoint_id: hex::encode(endpoint.id.as_bytes()),
+            bridge_url,
+            direct_addrs: endpoint
+                .ip_addrs()
+                .filter(|addr| is_dialable_direct_addr(addr))
+                .take(MAX_DIRECT_ADDRS)
+                .map(ToString::to_string)
+                .collect(),
+        }),
+    }
 }
 
-/// The address advertised for a relay in the mesh.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PeerAddress {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub http_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iroh: Option<IrohPeerAddr>,
+pub(crate) trait MeshPeerAddress {
+    fn to_iroh_endpoint_addr(
+        &self,
+        fallback_bridge_url: Option<&str>,
+    ) -> Option<iroh::EndpointAddr>;
+    fn same_identity(&self, other: &Self) -> bool;
+    fn endpoint_id(&self) -> Option<iroh::EndpointId>;
+    fn endpoint_id_str(&self) -> Option<&str>;
 }
 
-impl PeerAddress {
-    pub fn http(url: impl Into<String>) -> Self {
-        Self {
-            http_url: Some(url.into()),
-            iroh: None,
-        }
-    }
-
-    pub(crate) fn iroh(endpoint: iroh::EndpointAddr, bridge_url: Option<String>) -> Self {
-        Self {
-            http_url: None,
-            iroh: Some(IrohPeerAddr {
-                endpoint_id: hex::encode(endpoint.id.as_bytes()),
-                bridge_url,
-                direct_addrs: endpoint
-                    .ip_addrs()
-                    .filter(|addr| is_dialable_direct_addr(addr))
-                    .take(MAX_DIRECT_ADDRS)
-                    .map(ToString::to_string)
-                    .collect(),
-            }),
-        }
-    }
-
-    pub fn is_valid(&self) -> bool {
-        (self.http_url.is_some() || self.iroh.is_some())
-            && self
-                .http_url
-                .as_deref()
-                .is_none_or(c2_http::valid_relay_url)
-            && self.iroh.as_ref().is_none_or(|address| {
-                address.endpoint_id().is_some()
-                    && address
-                        .bridge_url
-                        .as_deref()
-                        .is_none_or(c2_http::valid_relay_url)
-                    && address.direct_addrs.len() <= MAX_DIRECT_ADDRS
-                    && address
-                        .direct_addrs
-                        .iter()
-                        .all(|value| value.parse::<SocketAddr>().is_ok())
-            })
-    }
-
-    pub fn display_target(&self) -> String {
-        self.http_url.clone().unwrap_or_else(|| {
-            format!(
-                "iroh://{}",
-                self.endpoint_id_str().expect("validated peer address")
-            )
-        })
-    }
-
-    pub fn to_iroh_endpoint_addr(
+impl MeshPeerAddress for PeerAddress {
+    fn to_iroh_endpoint_addr(
         &self,
         fallback_bridge_url: Option<&str>,
     ) -> Option<iroh::EndpointAddr> {
         let address = self.iroh.as_ref()?;
-        let mut endpoint = iroh::EndpointAddr::new(address.endpoint_id()?);
+        let mut endpoint = iroh::EndpointAddr::new(self.endpoint_id()?);
         if let Some(bridge) = address.bridge_url.as_deref().or(fallback_bridge_url) {
             endpoint = endpoint.with_relay_url(bridge.parse().ok()?);
         }
@@ -97,28 +58,27 @@ impl PeerAddress {
         Some(endpoint)
     }
 
-    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+    fn same_identity(&self, other: &Self) -> bool {
         self.http_url == other.http_url && self.endpoint_id_str() == other.endpoint_id_str()
     }
 
-    pub(crate) fn endpoint_id(&self) -> Option<iroh::EndpointId> {
-        self.iroh.as_ref()?.endpoint_id()
+    fn endpoint_id(&self) -> Option<iroh::EndpointId> {
+        let endpoint_id = self.endpoint_id_str()?;
+        if !valid_route_digest_hash(endpoint_id) {
+            return None;
+        }
+        iroh::EndpointId::from_str(endpoint_id).ok()
     }
 
-    pub(crate) fn endpoint_id_str(&self) -> Option<&str> {
+    fn endpoint_id_str(&self) -> Option<&str> {
         self.iroh
             .as_ref()
             .map(|address| address.endpoint_id.as_str())
     }
 }
 
-impl IrohPeerAddr {
-    fn endpoint_id(&self) -> Option<iroh::EndpointId> {
-        if !valid_route_digest_hash(&self.endpoint_id) {
-            return None;
-        }
-        self.endpoint_id.parse().ok()
-    }
+pub(crate) fn valid_mesh_peer_address(address: &PeerAddress) -> bool {
+    address.is_valid() && (address.iroh.is_none() || address.endpoint_id().is_some())
 }
 
 fn is_dialable_direct_addr(addr: &SocketAddr) -> bool {
@@ -341,100 +301,6 @@ pub struct PeerSnapshot {
     pub status: PeerStatus,
 }
 
-/// Logical mesh lane of an active iroh connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PeerConnectionLane {
-    Control,
-    Data,
-}
-
-impl PeerConnectionLane {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Control => "control",
-            Self::Data => "data",
-        }
-    }
-}
-
-/// Whether this relay initiated or accepted an active iroh connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PeerConnectionSide {
-    Initiator,
-    Responder,
-}
-
-impl PeerConnectionSide {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Initiator => "initiator",
-            Self::Responder => "responder",
-        }
-    }
-}
-
-/// Selected transport path category for an active iroh connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PeerPathKind {
-    DirectIpv4,
-    DirectIpv6,
-    Bridge,
-    Other,
-}
-
-impl PeerPathKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::DirectIpv4 => "direct_ipv4",
-            Self::DirectIpv6 => "direct_ipv6",
-            Self::Bridge => "bridge",
-            Self::Other => "other",
-        }
-    }
-}
-
-fn deserialize_non_negative_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = f64::deserialize(deserializer)?;
-    if !value.is_finite() || value < 0.0 {
-        return Err(serde::de::Error::custom(
-            "expected finite non-negative number",
-        ));
-    }
-    Ok(value)
-}
-
-/// Selected path statistics sampled from a live iroh connection.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PeerPathDiagnostics {
-    pub path_id: u32,
-    pub kind: PeerPathKind,
-    #[serde(deserialize_with = "deserialize_non_negative_f64")]
-    pub rtt_ms: f64,
-    pub cwnd_bytes: u64,
-    pub current_mtu: u16,
-    pub sent_packets: u64,
-    pub lost_packets: u64,
-    pub sent_bytes: u64,
-}
-
-/// Read-only diagnostics for one live admitted iroh connection to a peer.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PeerConnectionDiagnostics {
-    pub lane: PeerConnectionLane,
-    pub connection_id: usize,
-    pub side: PeerConnectionSide,
-    #[serde(default)]
-    pub selected_path: Option<PeerPathDiagnostics>,
-}
-
 /// Local-only `/_peers` view combining mesh membership with live transport diagnostics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -618,7 +484,7 @@ impl TryFrom<FullSyncEnvelope> for ValidatedFullSync {
         let mut seen_peers = HashSet::new();
         for peer in &envelope.snapshot.peers {
             if !valid_wire_relay_id(&peer.relay_id)
-                || !peer.address.is_valid()
+                || !valid_mesh_peer_address(&peer.address)
                 || !seen_peers.insert(peer.relay_id.as_str())
             {
                 return Err(FullSyncValidationError::InvalidPeer {
@@ -677,7 +543,7 @@ impl TryFrom<FullSyncEnvelope> for ValidatedFullSync {
 fn valid_full_sync_route(route: &FullSyncRoute) -> bool {
     crate::relay::route_table::valid_route_name(&route.name)
         && valid_wire_relay_id(&route.relay_id)
-        && route.address.is_valid()
+        && valid_mesh_peer_address(&route.address)
         && crate::relay::route_table::valid_crm_tag(&route.crm_ns, &route.crm_name, &route.crm_ver)
         && c2_contract::validate_contract_hash("abi_hash", &route.abi_hash).is_ok()
         && c2_contract::validate_contract_hash("signature_hash", &route.signature_hash).is_ok()
@@ -803,7 +669,7 @@ mod tests {
     #[test]
     fn mesh_address_validates_hints_and_rejects_unknown_fields() {
         let endpoint = iroh::SecretKey::from_bytes(&[11; 32]).public();
-        let address = PeerAddress::iroh(
+        let address = peer_address_from_iroh(
             iroh::EndpointAddr::new(endpoint)
                 .with_ip_addr("[::]:7878".parse().unwrap())
                 .with_ip_addr("127.0.0.1:7879".parse().unwrap()),
@@ -873,7 +739,7 @@ mod tests {
     fn route_digest_and_registration_identity_ignore_iroh_hints() {
         let endpoint = iroh::SecretKey::from_bytes(&[12; 32]).public();
         let mut entry = local_route("grid");
-        entry.address = PeerAddress::iroh(iroh::EndpointAddr::new(endpoint), None);
+        entry.address = peer_address_from_iroh(iroh::EndpointAddr::new(endpoint), None);
         entry.locality = Locality::Peer;
         entry.route_uid = None;
         entry.server_id = None;

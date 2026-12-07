@@ -82,7 +82,7 @@ cc.set_server(
 ### Standalone relay
 
 ```bash
-c3 relay --memory-budget-bytes 134217728 --file-spill-budget-bytes 268435456 --call-max-outstanding 128
+c4 relay --memory-budget-bytes 134217728 --file-spill-budget-bytes 268435456 --call-max-outstanding 128
 ```
 
 A forward with a known input length reserves bounded upload and download windows in one admission step. A local IPC upload tries to allocate its SHM block after the first copy window contains real input. If SHM allocation is unavailable, those bytes become the start of the inline or chunked upload. An incomplete unpublished upload releases its block. Unknown-length uploads charge each received segment and keep both directions able to make progress. The entry reservation supplies a `ReusableWindow` for the response. Each slice keeps its portion of the window until its `Bytes` owner releases it, and the next slice can reuse that space without taking a fresh reservation from the shared domain. This applies to multi-chunk unary responses and stream items. The full window reservation returns to `M` once the response and its outstanding slices release it. This allows download to progress while the forward still owns the upstream response. [Relay forwarding](contracts-and-routing.md#relay-payload-forwarding)
