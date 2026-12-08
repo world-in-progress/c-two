@@ -172,13 +172,16 @@ def test_admission_and_metadata_on_every_call_surface(runtimes, start_c4_relay, 
             assert refused.value.message == 'blocked'
             assert refused.value.details['policy'] == 'trace'
             assert refused.value.details.get('call_id') != 'forged'
-        # Relay stream opening consumes the HTTP 200. The denial must arrive
-        # as the first stream record, before any resource item was produced.
-        opened = blocked.steps() if transport in ('relay', 'mesh') else None
+        # Direct transports reject on open; relay/mesh may reject either on
+        # open (early NotExecuted before HTTP 200) or on the first stream
+        # record after HTTP 200. Either way no resource item is produced.
         with pytest.raises(error.AdmissionDenied) as refused:
-            with (opened if opened is not None else blocked.steps()) as stream:
+            with blocked.steps() as stream:
                 next(stream)
         assert refused.value.transport_phase == 'pre_dispatch'
+        assert refused.value.message == 'blocked'
+        assert refused.value.details['policy'] == 'trace'
+        assert refused.value.details.get('call_id') != 'forged'
         with view.client.subscribe('state', start='next', timeout=None) as other:
             assert registration.publisher('state').publish(42) == 2
             assert next(first).value == next(other).value == 42

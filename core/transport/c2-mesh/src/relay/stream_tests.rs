@@ -795,8 +795,11 @@ async fn call_metadata_reaches_host_admission_over_live_relay() {
     use c2_wire::rpc::WireCallOutcome;
 
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (release_after_200_tx, release_after_200_rx) = std::sync::mpsc::channel::<()>();
+    let release_after_200 = Arc::new(parking_lot::Mutex::new(Some(release_after_200_rx)));
     let hook = {
         let seen = seen.clone();
+        let release_after_200 = release_after_200.clone();
         Arc::new(move |context: &AdmissionContext<'_>| {
             assert_eq!(context.route_name(), "portable");
             assert_eq!(context.transport(), AdmissionTransport::Ipc);
@@ -807,10 +810,15 @@ async fn call_metadata_reaches_host_admission_over_live_relay() {
                 context.call_id().map(str::to_owned),
                 context.metadata().clone(),
             ));
-            if context.metadata().get("trace.id") == Some("blocked") {
-                AdmissionDecision::deny("Host admission rejected this call")
-            } else {
-                AdmissionDecision::allow()
+            match context.metadata().get("trace.id") {
+                Some("blocked") => AdmissionDecision::deny("Host admission rejected this call"),
+                Some("blocked-after-200") => {
+                    if let Some(rx) = release_after_200.lock().take() {
+                        let _ = rx.recv_timeout(WAIT);
+                    }
+                    AdmissionDecision::deny("Host admission rejected after 200")
+                }
+                _ => AdmissionDecision::allow(),
             }
         })
     };
@@ -923,9 +931,11 @@ async fn call_metadata_reaches_host_admission_over_live_relay() {
     );
     drop(occupied);
 
-    // The same route also produces a denial once HTTP 200 and its stream token
-    // have been sent. The result must explicitly confirm no item ran.
-    let mut stream = bounded(client.stream_controlled_async(
+    // A server-stream admission denial may surface either before HTTP 200 (if
+    // the Host rejects before forwarding upload finishes) or as the first
+    // stream record after HTTP 200. Either way it must be pre-dispatch and
+    // confirm no item ran.
+    match bounded(client.stream_controlled_async(
         "echo",
         Arc::new([1u32.to_le_bytes(), 64u32.to_le_bytes()].concat()),
         budget.try_reserve_memory(1).unwrap(),
@@ -935,20 +945,61 @@ async fn call_metadata_reaches_host_admission_over_live_relay() {
         &blocked,
     ))
     .await
+    {
+        Ok(mut stream) => {
+            let error = bounded(stream.recv()).await.unwrap_err();
+            let HttpError::LocalCallRejected(error) = error else {
+                panic!("expected NotExecuted admission denial");
+            };
+            assert_eq!(error.code, ErrorCode::AdmissionDenied);
+            assert_eq!(error.details["dispatch_phase"], "pre_dispatch");
+            let terminal = bounded(stream.completion()).await.unwrap();
+            assert_eq!(terminal.status, HttpStreamStatus::NotExecuted);
+            assert_eq!(terminal.error.unwrap().code, ErrorCode::AdmissionDenied);
+            drop(stream);
+        }
+        Err(denied) => {
+            assert_eq!(denied.phase(), HttpCallPhase::PreDispatch);
+            let HttpError::ResponseError(403, body) = denied.source_error() else {
+                panic!("expected HTTP 403 admission denial, got {denied:?}");
+            };
+            let error = c2_http::decode_control_error(403, body).unwrap();
+            assert_eq!(error.code, ErrorCode::AdmissionDenied);
+            assert_eq!(error.message, "Host admission rejected this call");
+        }
+    }
+    assert_eq!(fixture.observed.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.observed.produced.load(Ordering::SeqCst), 0);
+
+    // Deterministically cover the HTTP 200 + first-stream-record denial path
+    // by pausing the Host admission hook until the client holds the 200 stream.
+    let blocked_after_200 = metadata("blocked-after-200");
+    let mut delayed_stream = bounded(client.stream_controlled_async(
+        "echo",
+        Arc::new([1u32.to_le_bytes(), 64u32.to_le_bytes()].concat()),
+        budget.try_reserve_memory(1).unwrap(),
+        Box::new(()),
+        HttpStreamCancellation::new(),
+        &control,
+        &blocked_after_200,
+    ))
+    .await
     .unwrap();
-    let error = bounded(stream.recv()).await.unwrap_err();
+    release_after_200_tx.send(()).unwrap();
+    let error = bounded(delayed_stream.recv()).await.unwrap_err();
     let HttpError::LocalCallRejected(error) = error else {
-        panic!("expected NotExecuted admission denial");
+        panic!("expected NotExecuted admission denial after HTTP 200");
     };
     assert_eq!(error.code, ErrorCode::AdmissionDenied);
+    assert_eq!(error.message, "Host admission rejected after 200");
     assert_eq!(error.details["dispatch_phase"], "pre_dispatch");
-    let terminal = bounded(stream.completion()).await.unwrap();
+    let terminal = bounded(delayed_stream.completion()).await.unwrap();
     assert_eq!(terminal.status, HttpStreamStatus::NotExecuted);
     assert_eq!(terminal.error.unwrap().code, ErrorCode::AdmissionDenied);
     assert_eq!(fixture.observed.opened.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.observed.produced.load(Ordering::SeqCst), 0);
+    drop(delayed_stream);
 
-    drop(stream);
     let allowed_stream = metadata("stream");
     let mut stream = bounded(client.stream_controlled_async(
         "echo",
@@ -1029,6 +1080,13 @@ async fn call_metadata_reaches_host_admission_over_live_relay() {
                 Some(AccessLevel::Write),
                 None,
                 blocked
+            ),
+            (
+                AdmissionOperation::ServerStream,
+                Some("echo".into()),
+                Some(AccessLevel::Write),
+                None,
+                blocked_after_200
             ),
             (
                 AdmissionOperation::ServerStream,
@@ -2358,20 +2416,33 @@ async fn mismatched_http_call_modes_are_not_executed_and_keep_upstream() {
     let response = bounded(fixture.method_request("ping", true).body(Vec::new()).send())
         .await
         .unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["content-type"], stream_wire::MEDIA_TYPE);
-    let body = bounded(response.bytes()).await.unwrap();
-    let (kind, len) = stream_wire::decode_header(body[..9].try_into().unwrap()).unwrap();
-    assert_eq!(kind, HttpStreamRecordKind::CallEnd);
-    assert_eq!(
-        len as usize,
-        body.len() - 9,
-        "one terminal and no other records"
-    );
-    let terminal = stream_wire::decode_terminal(&body[9..]).unwrap();
-    assert_eq!(terminal.status, HttpStreamStatus::NotExecuted);
-    assert_eq!(terminal.complete_items, None);
-    assert_eq!(terminal.error.unwrap().code, ErrorCode::UnsupportedCallMode);
+    // Forwarding a zero-byte stream OPEN may observe the Host's early
+    // NotExecuted(UnsupportedCallMode) before HTTP 200 (returning 406) or
+    // deliver it as the first stream record after HTTP 200.
+    match response.status().as_u16() {
+        200 => {
+            assert_eq!(response.headers()["content-type"], stream_wire::MEDIA_TYPE);
+            let body = bounded(response.bytes()).await.unwrap();
+            let (kind, len) = stream_wire::decode_header(body[..9].try_into().unwrap()).unwrap();
+            assert_eq!(kind, HttpStreamRecordKind::CallEnd);
+            assert_eq!(
+                len as usize,
+                body.len() - 9,
+                "one terminal and no other records"
+            );
+            let terminal = stream_wire::decode_terminal(&body[9..]).unwrap();
+            assert_eq!(terminal.status, HttpStreamStatus::NotExecuted);
+            assert_eq!(terminal.complete_items, None);
+            assert_eq!(terminal.error.unwrap().code, ErrorCode::UnsupportedCallMode);
+        }
+        406 => {
+            let error: serde_json::Value =
+                serde_json::from_slice(&bounded(response.bytes()).await.unwrap()).unwrap();
+            assert_eq!(error["code"], 716);
+            assert_eq!(error["details"]["dispatch_phase"], "pre_dispatch");
+        }
+        status => panic!("expected HTTP 200 stream refusal or HTTP 406 early refusal, got {status}"),
+    }
     assert_eq!(fixture.observed.unary_calls.load(Ordering::SeqCst), before);
     let response = bounded(
         fixture
@@ -2431,7 +2502,7 @@ async fn mismatched_http_call_modes_are_not_executed_and_keep_upstream() {
     assert_eq!(envelope["code"], 716);
     assert_eq!(fixture.observed.opened.load(Ordering::SeqCst), 0);
     let before = fixture.observed.unary_calls.load(Ordering::SeqCst);
-    let mut stream = bounded(client.stream_controlled_async(
+    match bounded(client.stream_controlled_async(
         "ping",
         Arc::new(Vec::<u8>::new()),
         budget.try_reserve_memory(1).unwrap(),
@@ -2441,17 +2512,34 @@ async fn mismatched_http_call_modes_are_not_executed_and_keep_upstream() {
         &CallMetadata::empty(),
     ))
     .await
-    .unwrap();
-    let error = bounded(stream.recv()).await.unwrap_err();
-    let HttpError::LocalCallRejected(error) = error else {
-        panic!("expected NotExecuted")
-    };
-    assert_eq!(error.code, ErrorCode::UnsupportedCallMode);
-    assert_eq!(error.details["transport_phase"], "pre_dispatch");
-    assert_eq!(error.details["dispatch_phase"], "pre_dispatch");
-    let terminal = bounded(stream.completion()).await.unwrap();
-    assert_eq!(terminal.status, HttpStreamStatus::NotExecuted);
-    assert_eq!(terminal.error.unwrap().code, ErrorCode::UnsupportedCallMode);
+    {
+        Ok(mut stream) => {
+            let error = bounded(stream.recv()).await.unwrap_err();
+            let HttpError::LocalCallRejected(error) = error else {
+                panic!("expected NotExecuted")
+            };
+            assert_eq!(error.code, ErrorCode::UnsupportedCallMode);
+            assert_eq!(error.details["transport_phase"], "pre_dispatch");
+            assert_eq!(error.details["dispatch_phase"], "pre_dispatch");
+            let terminal = bounded(stream.completion()).await.unwrap();
+            assert_eq!(terminal.status, HttpStreamStatus::NotExecuted);
+            assert_eq!(terminal.error.unwrap().code, ErrorCode::UnsupportedCallMode);
+            drop(stream);
+        }
+        Err(error) => {
+            assert_eq!(error.phase(), HttpCallPhase::PreDispatch);
+            assert!(error.is_retry_safe());
+            let (status, envelope) = match error.source_error() {
+                HttpError::ServerError(status, body) => (*status, body.as_bytes()),
+                HttpError::ResponseError(status, body) => (*status, body.as_ref()),
+                other => panic!("expected HTTP 406 error envelope: {other:?}"),
+            };
+            assert_eq!(status, 406);
+            let envelope: serde_json::Value = serde_json::from_slice(envelope).unwrap();
+            assert_eq!(envelope["code"], 716);
+            assert_eq!(envelope["details"]["dispatch_phase"], "pre_dispatch");
+        }
+    }
     assert_eq!(fixture.observed.unary_calls.load(Ordering::SeqCst), before);
     assert_eq!(
         bounded(client.call_controlled_async(
@@ -2465,7 +2553,6 @@ async fn mismatched_http_call_modes_are_not_executed_and_keep_upstream() {
         .as_ref(),
         b"pong"
     );
-    drop(stream);
     drop(client);
     let (lease, _, _) = bounded(fixture.state.acquire_upstream_for_route(&fixture.entry))
         .await

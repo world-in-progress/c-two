@@ -2217,7 +2217,11 @@ async fn distinct_route_lookups_share_host_with_one_control_reply_slot() {
             if index == 0 {
                 result.unwrap();
             } else {
-                assert!(matches!(result, Err(IpcError::RouteNotFound(name)) if name == expected.route_name));
+                assert!(
+                    matches!(&result, Err(IpcError::RouteNotFound(name)) if name == &expected.route_name),
+                    "expected RouteNotFound({}), got {result:?}",
+                    expected.route_name,
+                );
             }
         }
     });

@@ -967,7 +967,7 @@ pub(super) async fn control(
             "control admission capacity exhausted",
         )
     };
-    let Ok(control_permit) = server.query_replies.clone().try_acquire_owned() else {
+    let Ok(control_permit) = writer.try_acquire_after_handoff(&server.query_replies) else {
         reply(writer, id, operation.encode_error(id, capacity()), None).await;
         return;
     };
