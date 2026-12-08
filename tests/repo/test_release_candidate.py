@@ -147,7 +147,11 @@ def good_members() -> dict[str, bytes]:
             b"[package]\nname = 'c2-core'\n\n"
             b"[dependencies]\n"
             b"c2-contract = { path = '../../foundation/c2-contract' }\n"
-            b"c2-mem = { workspace = true }\n"
+            b"c2-mem = { workspace = true }\n\n"
+            b"[dev-dependencies]\n"
+            # Transitive dev-only crates (like c2-mesh) are neither resolved
+            # by Cargo when building the root package nor bundled by maturin.
+            b"c2-mesh = { path = '../../transport/c2-mesh', features = ['test-support'] }\n"
         ),
         "c_two-0.6.0/c-two/core/runtime/c2-core/src/lib.rs": b"pub fn core() {}\n",
         "c_two-0.6.0/fastdb/bindings/rust/Cargo.toml": (
@@ -190,8 +194,9 @@ def test_inspect_sdist_accepts_the_reachable_maturin_closure(rc, tmp_path):
     assert report["manifest_path"] == "c-two/sdk/python/native/Cargo.toml"
     embedded = {entry["directory"] for entry in report["path_dependencies"]}
     assert embedded == REACHABLE_CRATES - {"c_two-0.6.0/c-two/sdk/python/native"}
-    # Pruned members and unused workspace dependency paths never appear.
+    # Pruned members, unused workspace paths, and transitive dev-dependencies never appear.
     assert not any("c2-mem-ffi" in directory for directory in embedded)
+    assert not any("c2-mesh" in directory for directory in embedded)
     assert report["workspace_roots"] == ["c_two-0.6.0/c-two/core/Cargo.toml",
                                          "c_two-0.6.0/fastdb/bindings/rust/Cargo.toml"]
     assert report["cargo_manifests"] == len(REACHABLE_CRATES)
@@ -235,6 +240,26 @@ def test_inspect_sdist_fails_when_an_inherited_workspace_path_is_missing(rc, tmp
     report = rc.inspect_sdist(build_sdist(tmp_path, members))
     assert report["status"] == "failed"
     assert any("c2-mem" in missing for missing in report["missing"])
+
+
+def test_inspect_sdist_still_requires_root_dev_and_transitive_build_dependencies(rc, tmp_path):
+    missing_root_dev = good_members()
+    missing_root_dev["c_two-0.6.0/c-two/sdk/python/native/Cargo.toml"] += (
+        b"\n[dev-dependencies]\n"
+        b"missing-root-dev = { path = '../../../core/transport/missing-root-dev' }\n"
+    )
+    report = rc.inspect_sdist(build_sdist(tmp_path, missing_root_dev))
+    assert report["status"] == "failed"
+    assert any("missing-root-dev" in missing for missing in report["missing"])
+
+    missing_transitive_build = good_members()
+    missing_transitive_build["c_two-0.6.0/c-two/core/runtime/c2-core/Cargo.toml"] += (
+        b"\n[build-dependencies]\n"
+        b"missing-build = { path = '../../foundation/missing-build' }\n"
+    )
+    report = rc.inspect_sdist(build_sdist(tmp_path, missing_transitive_build))
+    assert report["status"] == "failed"
+    assert any("missing-build" in missing for missing in report["missing"])
 
 
 def test_inspect_sdist_rejects_paths_escaping_the_archive(rc, tmp_path):
