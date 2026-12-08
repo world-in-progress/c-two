@@ -20,10 +20,7 @@ fn c4_version_prints_package_version() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(
-            "c4 0.1.0-rc.1
-",
-        );
+        .stdout(concat!("c4 ", env!("CARGO_PKG_VERSION"), "\n"));
 }
 
 #[test]
