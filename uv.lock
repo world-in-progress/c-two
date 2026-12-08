@@ -43,7 +43,7 @@ wheels = [
 
 [[package]]
 name = "c-two"
-version = "0.13.0rc4"
+version = "0.13.0rc5"
 source = { editable = "sdk/python" }
 
 [package.optional-dependencies]
