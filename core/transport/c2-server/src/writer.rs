@@ -8,8 +8,9 @@ use std::task::Poll;
 use c2_local::LocalWriteHalf;
 use c2_wire::connection::{ConnectionError, WriteBatch, WriteRequest};
 use std::time::Duration;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use parking_lot::Mutex;
+use tokio::io::AsyncWrite;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::connection::{Connection, PhysicalRetirement, WriteGuard};
@@ -81,7 +82,7 @@ struct Submission {
     item: Option<ItemFrame>,
     // Nonblocking replies retain drain ownership after their dispatcher returns.
     _flight: WriteGuard,
-    _pending: Option<OwnedSemaphorePermit>,
+    pending: Option<OwnedSemaphorePermit>,
 }
 
 struct ItemFrame {
@@ -114,6 +115,10 @@ pub(crate) struct ConnectionWriter {
     /// One pending overflow reply per connection. The reader applies
     /// backpressure if the peer keeps writing without reading replies.
     control_overflow: Arc<Semaphore>,
+    /// Synchronizes the brief handoff between a non-blocking `poll_write`
+    /// handing a control reply's final bytes to the OS and releasing its
+    /// pending budget slot. Never held across `.await`.
+    write_handoff: Arc<Mutex<()>>,
     pub(crate) conn: Arc<Connection>,
 }
 
@@ -141,7 +146,7 @@ impl QueuedReplyPermit {
                 shared_item: None,
                 item: None,
                 _flight: self.flight,
-                _pending: Some(self.pending),
+                pending: Some(self.pending),
             })
             .map_err(|_| broken_pipe())
     }
@@ -150,16 +155,27 @@ impl QueuedReplyPermit {
 impl ConnectionWriter {
     #[cfg(test)]
     pub(crate) fn spawn_test_stream<W: AsyncWrite + Unpin + Send + 'static>(
+        stream: W,
+        conn: Arc<Connection>,
+    ) -> (Arc<Self>, JoinHandle<()>) {
+        Self::spawn_test_stream_with_capacity(stream, conn, 1024)
+    }
+
+    #[cfg(test)]
+    fn spawn_test_stream_with_capacity<W: AsyncWrite + Unpin + Send + 'static>(
         mut stream: W,
         conn: Arc<Connection>,
+        control_reply_capacity: usize,
     ) -> (Arc<Self>, JoinHandle<()>) {
         let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let (controls, control_receiver) = mpsc::unbounded_channel();
+        let write_handoff = Arc::new(Mutex::new(()));
         let writer = Arc::new(Self {
             queue,
             controls,
-            control_budget: Arc::new(Semaphore::new(1024)),
+            control_budget: Arc::new(Semaphore::new(control_reply_capacity)),
             control_overflow: Arc::new(Semaphore::new(1)),
+            write_handoff: Arc::clone(&write_handoff),
             conn: conn.clone(),
         });
         let task = tokio::spawn(async move {
@@ -169,6 +185,7 @@ impl ConnectionWriter {
                 receiver,
                 control_receiver,
                 Duration::from_secs(30),
+                write_handoff,
             )
             .await;
         });
@@ -183,6 +200,7 @@ impl ConnectionWriter {
     ) -> (Arc<Self>, JoinHandle<()>) {
         let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let (controls, control_receiver) = mpsc::unbounded_channel();
+        let write_handoff = Arc::new(Mutex::new(()));
         let writer = Arc::new(Self {
             queue,
             controls,
@@ -190,6 +208,7 @@ impl ConnectionWriter {
             // ends only this connection with `reply_pending_capacity`.
             control_budget: Arc::new(Semaphore::new(control_reply_capacity)),
             control_overflow: Arc::new(Semaphore::new(1)),
+            write_handoff: Arc::clone(&write_handoff),
             conn: conn.clone(),
         });
         // Keep the physical retirement owner until the write half has gone.
@@ -209,6 +228,7 @@ impl ConnectionWriter {
                 receiver,
                 control_receiver,
                 write_timeout,
+                write_handoff,
             )
             .await;
         });
@@ -401,11 +421,27 @@ impl ConnectionWriter {
                     wait_for_flush: call_record,
                 }),
                 _flight: WriteGuard::new(&self.conn),
-                _pending: None,
+                pending: None,
             })
             .await
             .map_err(|_| broken_pipe())?;
         receipt.await.map_err(|_| broken_pipe())?
+    }
+
+    /// Acquire a non-blocking control/query slot, synchronizing once with an
+    /// active final `poll_write` handoff on the cold path before reporting
+    /// saturation. Never waits for a blocked OS write or flush.
+    pub(crate) fn try_acquire_after_handoff(
+        &self,
+        budget: &Arc<Semaphore>,
+    ) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+        budget.clone().try_acquire_owned().or_else(|error| match error {
+            TryAcquireError::NoPermits => {
+                drop(self.write_handoff.lock());
+                budget.clone().try_acquire_owned()
+            }
+            TryAcquireError::Closed => Err(error),
+        })
     }
 
     /// The receive loop only enqueues; it never waits for a blocked OS write.
@@ -420,9 +456,7 @@ impl ConnectionWriter {
         deactivate_on_full: bool,
     ) -> io::Result<QueuedReplyPermit> {
         let pending = self
-            .control_budget
-            .clone()
-            .try_acquire_owned()
+            .try_acquire_after_handoff(&self.control_budget)
             .map_err(|_| {
                 // This is the configured pending budget, not the writer's
                 // implementation queue. Preserve accepted calls and keep
@@ -491,7 +525,7 @@ impl ConnectionWriter {
     /// Semantically invalid metadata is a call-specific error. Even a full
     /// control queue must not deactivate the connection on this path.
     pub(crate) async fn queue_recoverable_refusal(&self, bytes: Vec<u8>) -> io::Result<()> {
-        let pending = match self.control_budget.clone().try_acquire_owned() {
+        let pending = match self.try_acquire_after_handoff(&self.control_budget) {
             Ok(permit) => permit,
             Err(_) => self.acquire_overflow().await?,
         };
@@ -524,6 +558,7 @@ async fn run<W: AsyncWrite + Unpin>(
     mut receiver: mpsc::Receiver<Submission>,
     mut controls: mpsc::UnboundedReceiver<Submission>,
     write_timeout: Duration,
+    write_handoff: Arc<Mutex<()>>,
 ) {
     let mut queue_closed = false;
     let mut controls_closed = false;
@@ -539,7 +574,8 @@ async fn run<W: AsyncWrite + Unpin>(
         if prefer_business && !queue_closed {
             match receiver.try_recv() {
                 Ok(submission) => {
-                    process_submission(stream, &conn, submission, write_timeout).await;
+                    process_submission(stream, &conn, submission, write_timeout, &write_handoff)
+                        .await;
                     prefer_business = false;
                     served = true;
                 }
@@ -550,7 +586,8 @@ async fn run<W: AsyncWrite + Unpin>(
         if !served && !controls_closed {
             match controls.try_recv() {
                 Ok(submission) => {
-                    process_submission(stream, &conn, submission, write_timeout).await;
+                    process_submission(stream, &conn, submission, write_timeout, &write_handoff)
+                        .await;
                     prefer_business = true;
                     served = true;
                 }
@@ -561,7 +598,8 @@ async fn run<W: AsyncWrite + Unpin>(
         if !served && !queue_closed {
             match receiver.try_recv() {
                 Ok(submission) => {
-                    process_submission(stream, &conn, submission, write_timeout).await;
+                    process_submission(stream, &conn, submission, write_timeout, &write_handoff)
+                        .await;
                     prefer_business = false;
                     served = true;
                 }
@@ -576,7 +614,7 @@ async fn run<W: AsyncWrite + Unpin>(
         if conn.handshake_done() {
             match conn.core.begin_write(WriteRequest::Releases) {
                 Ok(Some(batch)) => {
-                    if write_batch(stream, &conn, batch, None, write_timeout)
+                    if write_batch(stream, &conn, batch, None, write_timeout, None)
                         .await
                         .is_err()
                     {
@@ -605,7 +643,14 @@ async fn run<W: AsyncWrite + Unpin>(
             next = controls.recv(), if !controls_closed => {
                 match next {
                     Some(submission) => {
-                        process_submission(stream, &conn, submission, write_timeout).await;
+                        process_submission(
+                            stream,
+                            &conn,
+                            submission,
+                            write_timeout,
+                            &write_handoff,
+                        )
+                        .await;
                         prefer_business = true;
                     }
                     None => controls_closed = true,
@@ -614,7 +659,14 @@ async fn run<W: AsyncWrite + Unpin>(
             next = receiver.recv(), if !queue_closed => {
                 match next {
                     Some(submission) => {
-                        process_submission(stream, &conn, submission, write_timeout).await;
+                        process_submission(
+                            stream,
+                            &conn,
+                            submission,
+                            write_timeout,
+                            &write_handoff,
+                        )
+                        .await;
                         prefer_business = false;
                     }
                     None => queue_closed = true,
@@ -629,6 +681,7 @@ async fn process_submission<W: AsyncWrite + Unpin>(
     conn: &Connection,
     mut submission: Submission,
     write_timeout: Duration,
+    write_handoff: &Mutex<()>,
 ) {
     if submission
         .reply
@@ -643,7 +696,7 @@ async fn process_submission<W: AsyncWrite + Unpin>(
         match prepare_response_write(conn, request_id, prepared, kind) {
             Ok(PreparedResponseWrite::Owned(prepared)) => Ok(WriteReturn::Prepared(prepared)),
             Ok(PreparedResponseWrite::Published(batch)) => {
-                drive_write(stream, conn, batch, &mut submission.reply, write_timeout)
+                drive_write(stream, conn, batch, &mut submission.reply, write_timeout, None)
                     .await
                     .map(|_| WriteReturn::None)
             }
@@ -653,7 +706,7 @@ async fn process_submission<W: AsyncWrite + Unpin>(
         match prepare_shared_item_write(conn, request_id, loan, kind) {
             Ok(SharedItemWrite::Owned(loan)) => Ok(WriteReturn::SharedLoan(loan)),
             Ok(SharedItemWrite::Published(batch)) => {
-                drive_write(stream, conn, batch, &mut submission.reply, write_timeout)
+                drive_write(stream, conn, batch, &mut submission.reply, write_timeout, None)
                     .await
                     .map(|_| WriteReturn::None)
             }
@@ -682,6 +735,7 @@ async fn process_submission<W: AsyncWrite + Unpin>(
                 batch,
                 Some((&mut submission.bytes, &mut submission.reply)),
                 write_timeout,
+                Some((&mut submission.pending, write_handoff)),
             )
             .await
             .map(|_| WriteReturn::None),
@@ -950,6 +1004,33 @@ async fn write_item_batch<W: AsyncWrite + Unpin>(
     }
 }
 
+type PendingHandoff<'a> = (&'a mut Option<OwnedSemaphorePermit>, &'a Mutex<()>);
+
+fn poll_write_once<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    cx: &mut std::task::Context<'_>,
+    bytes: &[u8],
+    pending_handoff: &mut Option<PendingHandoff<'_>>,
+) -> Poll<io::Result<usize>> {
+    let guard = pending_handoff
+        .as_ref()
+        .filter(|(slot, _)| slot.is_some())
+        .map(|(_, lock)| lock.lock());
+    let poll = Pin::new(stream).poll_write(cx, bytes);
+    if let Poll::Ready(Ok(count)) = &poll
+        && *count > 0
+        && *count >= bytes.len()
+        && let Some((slot, _)) = pending_handoff.as_mut()
+    {
+        // All bytes of this reply have been handed to the OS. Release the
+        // control-budget slot before unlocking `write_handoff` so a peer that
+        // reacts immediately to these bytes cannot race ahead of slot release.
+        drop(slot.take());
+    }
+    drop(guard);
+    poll
+}
+
 /// One deadline-bounded write attempt. The first poll is nonblocking: a ready
 /// kernel socket completes without registering any timer, and only a real
 /// `Pending` (kernel send backpressure) races the remaining write against the
@@ -962,9 +1043,10 @@ async fn write_deadlined<W: AsyncWrite + Unpin>(
     bytes: &[u8],
     deadline: tokio::time::Instant,
     timed_out: &mut bool,
+    mut pending_handoff: Option<PendingHandoff<'_>>,
 ) -> io::Result<usize> {
     let immediate = std::future::poll_fn(|cx| {
-        Poll::Ready(match Pin::new(&mut *stream).poll_write(cx, bytes) {
+        Poll::Ready(match poll_write_once(stream, cx, bytes, &mut pending_handoff) {
             Poll::Ready(result) => Some(result),
             Poll::Pending => None,
         })
@@ -973,7 +1055,9 @@ async fn write_deadlined<W: AsyncWrite + Unpin>(
     match immediate {
         Some(result) => result,
         None => {
-            let mut write = Box::pin(AsyncWriteExt::write(stream, bytes));
+            let mut write = Box::pin(std::future::poll_fn(|cx| {
+                poll_write_once(stream, cx, bytes, &mut pending_handoff)
+            }));
             if *timed_out {
                 write.await
             } else {
@@ -1008,7 +1092,9 @@ async fn flush_deadlined<W: AsyncWrite + Unpin>(
     match immediate {
         Some(result) => result,
         None => {
-            let mut flush = Box::pin(AsyncWriteExt::flush(stream));
+            let mut flush = Box::pin(std::future::poll_fn(|cx| {
+                Pin::new(&mut *stream).poll_flush(cx)
+            }));
             if timed_out {
                 flush.await
             } else {
@@ -1041,6 +1127,7 @@ async fn write_segment<W: AsyncWrite + Unpin>(
             &bytes[written..],
             deadline,
             timed_out,
+            None,
         )
         .await?;
         if count == 0 {
@@ -1060,6 +1147,7 @@ async fn write_batch<W: AsyncWrite + Unpin>(
     batch: WriteBatch,
     mut frame: Option<(&mut Vec<u8>, &mut WriteReceipt)>,
     write_timeout: Duration,
+    pending_handoff: Option<PendingHandoff<'_>>,
 ) -> io::Result<()> {
     let mut write = assemble_write(conn, batch, frame.as_mut().map(|(bytes, _)| &mut **bytes))
         .inspect_err(|_| {
@@ -1074,7 +1162,7 @@ async fn write_batch<W: AsyncWrite + Unpin>(
         .as_mut()
         .map(|(_, receipt)| &mut **receipt)
         .unwrap_or(&mut no_reply);
-    drive_write(stream, conn, write, receipt, write_timeout).await
+    drive_write(stream, conn, write, receipt, write_timeout, pending_handoff).await
 }
 
 async fn drive_write<W: AsyncWrite + Unpin>(
@@ -1083,6 +1171,7 @@ async fn drive_write<W: AsyncWrite + Unpin>(
     write: PendingWrite,
     receipt: &mut WriteReceipt,
     write_timeout: Duration,
+    mut pending_handoff: Option<PendingHandoff<'_>>,
 ) -> io::Result<()> {
     let PendingWrite {
         mut batch,
@@ -1094,6 +1183,9 @@ async fn drive_write<W: AsyncWrite + Unpin>(
     let mut written = 0;
     let mut completed = 0;
     while written < bytes.len() {
+        let handoff = pending_handoff
+            .as_mut()
+            .map(|(slot, lock)| (&mut **slot, *lock));
         let count = match write_deadlined(
             stream,
             conn,
@@ -1101,6 +1193,7 @@ async fn drive_write<W: AsyncWrite + Unpin>(
             &bytes[written..],
             deadline,
             &mut timed_out,
+            handoff,
         )
         .await
         {
@@ -1352,6 +1445,7 @@ mod tests {
                 batch,
                 Some((&mut business, &mut no_reply)),
                 Duration::from_secs(30),
+                None,
             ),
             client.read_exact(&mut received),
         );
@@ -1490,6 +1584,7 @@ mod tests {
                     batch,
                     Some((&mut business, &mut reply)),
                     Duration::from_millis(45),
+                    None,
                 )
                 .await
             }
@@ -1514,5 +1609,281 @@ mod tests {
             "timeout must not replace, replay, or split the co-submission"
         );
         assert!(conn.try_close());
+    }
+
+    #[tokio::test]
+    async fn control_slot_releases_after_bytes_written_before_flush() {
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let sink = FirstFlushGate {
+            bytes: bytes.clone(),
+            entered: Some(entered_tx),
+            release: release_rx,
+            first_flush: false,
+            released: false,
+        };
+        let conn = Arc::new(Connection::new(45));
+        conn.set_handshake_done(true).unwrap();
+        let (writer, driver) =
+            ConnectionWriter::spawn_test_stream_with_capacity(sink, conn.clone(), 1);
+        let first = encode_frame(1, c2_wire::flags::FLAG_RESPONSE | c2_wire::flags::FLAG_CTRL, b"r1");
+        let second = encode_frame(2, c2_wire::flags::FLAG_RESPONSE | c2_wire::flags::FLAG_CTRL, b"r2");
+
+        writer.queue_control(first.clone()).unwrap();
+        // Reply 1's bytes are already delivered to the OS stream, while flush
+        // is still pending (as with Windows Named Pipe overlapped completion).
+        entered_rx.await.unwrap();
+        assert_eq!(*bytes.lock().unwrap(), first);
+
+        // A strictly sequential client that already read Reply 1 can send
+        // Request 2 before flush completes; reserving the sole slot must
+        // succeed instead of deactivating the connection.
+        writer
+            .queue_control(second.clone())
+            .expect("second sequential control reply must not fail while first only awaits flush");
+        assert!(!conn.is_deactivated());
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bytes.lock().unwrap().len() < first.len() + second.len() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*bytes.lock().unwrap(), [first, second].concat());
+        conn.end(c2_local::ConnectionEndReason::LocalClose, "test_done");
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_flush_pending_still_caps_backlog_at_capacity() {
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let sink = FirstFlushGate {
+            bytes: bytes.clone(),
+            entered: Some(entered_tx),
+            release: release_rx,
+            first_flush: false,
+            released: false,
+        };
+        let conn = Arc::new(Connection::new(48));
+        conn.set_handshake_done(true).unwrap();
+        let (writer, driver) =
+            ConnectionWriter::spawn_test_stream_with_capacity(sink, conn.clone(), 1);
+        let first =
+            encode_frame(1, c2_wire::flags::FLAG_RESPONSE | c2_wire::flags::FLAG_CTRL, b"r1");
+        let second =
+            encode_frame(2, c2_wire::flags::FLAG_RESPONSE | c2_wire::flags::FLAG_CTRL, b"r2");
+        let third =
+            encode_frame(3, c2_wire::flags::FLAG_RESPONSE | c2_wire::flags::FLAG_CTRL, b"r3");
+
+        writer.queue_control(first.clone()).unwrap();
+        entered_rx.await.unwrap();
+        // While Reply 1 awaits flush, Reply 2 takes the single queued control slot.
+        writer.queue_control(second.clone()).unwrap();
+        assert!(!conn.is_deactivated());
+        // A third control reply exceeds Q_ctrl = 1 and must deactivate the connection.
+        let err = writer.queue_control(third).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert!(conn.is_deactivated());
+
+        release_tx.send(()).unwrap();
+        driver.await.unwrap();
+        assert_eq!(*bytes.lock().unwrap(), [first, second].concat());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_slot_waits_for_active_final_write_handoff() {
+        struct MidWriteGate {
+            bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+            exposed: Option<oneshot::Sender<()>>,
+            release: Option<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl AsyncWrite for MidWriteGate {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<io::Result<usize>> {
+                self.bytes.lock().unwrap().extend_from_slice(buf);
+                if let Some(exposed) = self.exposed.take() {
+                    let _ = exposed.send(());
+                    // Hold inside `poll_write` until the test confirms a
+                    // concurrent control reservation has observed `NoPermits`
+                    // and is waiting on `write_handoff`.
+                    if let Some(release) = self.release.take() {
+                        release
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("mid-write gate released");
+                    }
+                }
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (exposed_tx, exposed_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sink = MidWriteGate {
+            bytes: bytes.clone(),
+            exposed: Some(exposed_tx),
+            release: Some(release_rx),
+        };
+        let conn = Arc::new(Connection::new(46));
+        conn.set_handshake_done(true).unwrap();
+        let (writer, driver) =
+            ConnectionWriter::spawn_test_stream_with_capacity(sink, conn.clone(), 1);
+        let first =
+            encode_frame(1, c2_wire::flags::FLAG_RESPONSE | c2_wire::flags::FLAG_CTRL, b"r1");
+        let second =
+            encode_frame(2, c2_wire::flags::FLAG_RESPONSE | c2_wire::flags::FLAG_CTRL, b"r2");
+
+        writer.queue_control(first.clone()).unwrap();
+        exposed_rx.await.unwrap();
+        assert_eq!(writer.control_budget.available_permits(), 0);
+
+        // Spawn the competing sequential reservation on a dedicated OS thread
+        // so it blocks on `write_handoff` without occupying the Tokio pool.
+        let (observed_empty_tx, observed_empty_rx) = oneshot::channel();
+        let (done_tx, mut done_rx) = oneshot::channel();
+        let competitor = std::thread::spawn({
+            let writer = writer.clone();
+            let second = second.clone();
+            move || {
+                assert!(matches!(
+                    writer.control_budget.clone().try_acquire_owned(),
+                    Err(TryAcquireError::NoPermits)
+                ));
+                let _ = observed_empty_tx.send(());
+                let result = writer.queue_control(second);
+                let _ = done_tx.send(result);
+            }
+        });
+        observed_empty_rx.await.unwrap();
+        // Give the competitor thread time to enter `queue_control`: without
+        // `write_handoff`, it would fail immediately with `OutOfMemory` here.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            done_rx.try_recv().is_err(),
+            "reservation must block on active write_handoff rather than failing early"
+        );
+        release_tx.send(()).unwrap();
+        done_rx
+            .await
+            .unwrap()
+            .expect("second sequential control reply must wait for active final write handoff");
+        competitor.join().unwrap();
+        assert!(!conn.is_deactivated());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bytes.lock().unwrap().len() < first.len() + second.len() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*bytes.lock().unwrap(), [first, second].concat());
+        conn.end(c2_local::ConnectionEndReason::LocalClose, "test_done");
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_control_write_still_exhausts_budget_and_deactivates() {
+        struct BlockedWriteGate {
+            bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+            entered: Option<oneshot::Sender<()>>,
+            release: oneshot::Receiver<()>,
+            released: bool,
+        }
+
+        impl AsyncWrite for BlockedWriteGate {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<io::Result<usize>> {
+                if !self.released {
+                    if let Some(entered) = self.entered.take() {
+                        // Partial write leaves the frame incomplete, then blocks.
+                        let half = (buf.len() / 2).max(1).min(buf.len() - 1);
+                        self.bytes.lock().unwrap().extend_from_slice(&buf[..half]);
+                        let _ = entered.send(());
+                        return std::task::Poll::Ready(Ok(half));
+                    }
+                    match std::pin::Pin::new(&mut self.release).poll(cx) {
+                        std::task::Poll::Ready(Ok(())) => self.released = true,
+                        std::task::Poll::Ready(Err(_)) => {
+                            return std::task::Poll::Ready(Err(io::Error::other(
+                                "write gate closed",
+                            )));
+                        }
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                    }
+                }
+                self.bytes.lock().unwrap().extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let sink = BlockedWriteGate {
+            bytes: bytes.clone(),
+            entered: Some(entered_tx),
+            release: release_rx,
+            released: false,
+        };
+        let conn = Arc::new(Connection::new(47));
+        conn.set_handshake_done(true).unwrap();
+        let (writer, driver) =
+            ConnectionWriter::spawn_test_stream_with_capacity(sink, conn.clone(), 1);
+        let first =
+            encode_frame(1, c2_wire::flags::FLAG_RESPONSE | c2_wire::flags::FLAG_CTRL, b"r1");
+        let second =
+            encode_frame(2, c2_wire::flags::FLAG_RESPONSE | c2_wire::flags::FLAG_CTRL, b"r2");
+
+        writer.queue_control(first.clone()).unwrap();
+        entered_rx.await.unwrap();
+        // Reply 1 only wrote a prefix and is blocked on backpressure.
+        let err = writer.queue_control(second).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert!(conn.is_deactivated());
+
+        release_tx.send(()).unwrap();
+        driver.await.unwrap();
+        assert_eq!(*bytes.lock().unwrap(), first);
     }
 }

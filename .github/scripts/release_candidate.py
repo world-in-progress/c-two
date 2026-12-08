@@ -11,12 +11,14 @@ Subcommands:
     Validate the actual member tree of the built sdist: required members, the
     rewritten in-archive maturin manifest, and the closure of path edges that
     are actually reachable from it. Maturin rewrites registry dependencies it
-    had to patch into in-archive path dependencies and prunes workspace
-    members the root crate cannot reach, so the inspector follows reachable
-    dependency and ``workspace = true`` inheritance edges from the maturin
-    ``manifest-path`` crate instead of requiring every manifest in the archive
-    to be self-contained. Path escapes and missing reachable Rust sources are
-    still rejected.
+    had to patch into in-archive path dependencies, prunes workspace members
+    the root crate cannot reach, and omits transitive ``dev-dependencies``
+    (matching Cargo's resolver, which checks ``dev-dependencies`` only on the
+    root package). The inspector follows those reachable dependency and
+    ``workspace = true`` inheritance edges from the maturin ``manifest-path``
+    crate instead of requiring every manifest in the archive to be
+    self-contained. Path escapes and missing reachable Rust sources are still
+    rejected.
 ``manifest``
     Aggregate the immutable, source-bound candidate manifest: every retained
     artifact with its SHA-256, the exact expected CLI/wheel/sdist matrix,
@@ -39,7 +41,11 @@ from pathlib import Path, PurePosixPath
 
 MANIFEST_SCHEMA = "c-two.release-candidate.v1"
 SDIST_REPORT_SCHEMA = "c-two.release-candidate.sdist-inspection.v1"
-DEPENDENCY_TABLES = ("dependencies", "build-dependencies", "dev-dependencies")
+# Cargo resolves dev-dependencies only for the root package being built;
+# transitive path dependencies' dev-dependencies (such as c2-core -> c2-mesh)
+# are neither resolved by Cargo nor bundled by maturin sdist.
+DEPENDENCY_TABLES = ("dependencies", "build-dependencies")
+ROOT_DEPENDENCY_TABLES = ("dependencies", "build-dependencies", "dev-dependencies")
 # Host-provided installers are retained once under their canonical release
 # names; both the repository names and the canonical names classify as the
 # installer asset kind, never as CLI executables or product packages.
@@ -257,8 +263,11 @@ def command_verify(options: argparse.Namespace) -> int:
     return 0
 
 
-def _dependency_specs(document: dict) -> list[tuple[str, dict]]:
-    """Yield ``(dependency name, spec)`` from every dependency table.
+def _dependency_specs(
+    document: dict,
+    tables: tuple[str, ...] = DEPENDENCY_TABLES,
+) -> list[tuple[str, dict]]:
+    """Yield ``(dependency name, spec)`` from the requested dependency tables.
 
     Covers plain and ``[target.<cfg>.…]`` tables so target-gated path
     dependencies (for example Windows-only crates) are followed too.
@@ -268,7 +277,7 @@ def _dependency_specs(document: dict) -> list[tuple[str, dict]]:
     documents.extend(target for target in document.get("target", {}).values()
                      if isinstance(target, dict))
     for source in documents:
-        for table in DEPENDENCY_TABLES:
+        for table in tables:
             for name, value in source.get(table, {}).items():
                 if isinstance(value, dict):
                     specs.append((name, value))
@@ -397,15 +406,17 @@ def inspect_sdist(archive: Path) -> dict:
             workspace_manifest = workspace[0] if workspace else None
             workspace_document = workspace[1] if workspace else None
 
+            tables = ROOT_DEPENDENCY_TABLES if cargo == manifest_member else DEPENDENCY_TABLES
+            specs = _dependency_specs(document, tables)
             edges: list[tuple[str, str, PurePosixPath]] = [
                 (dependency, spec["path"], base)
-                for dependency, spec in _dependency_specs(document)
+                for dependency, spec in specs
                 if "path" in spec
             ]
             if workspace_document is not None:
                 workspace_directory = PurePosixPath(workspace_manifest).parent
                 workspace_dependencies = workspace_document.get("workspace", {}).get("dependencies", {})
-                for dependency, spec in _dependency_specs(document):
+                for dependency, spec in specs:
                     inherited = workspace_dependencies.get(dependency)
                     if spec.get("workspace") is True and isinstance(inherited, dict) and "path" in inherited:
                         edges.append((dependency, inherited["path"], workspace_directory))

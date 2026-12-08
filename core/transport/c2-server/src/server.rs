@@ -3615,7 +3615,7 @@ async fn handle_rpc_record(
                             &rpc::WireAdmitTopicResult::Error(error),
                         )
                     };
-                    let permit = server.query_replies.clone().try_acquire_owned().ok();
+                    let permit = writer.try_acquire_after_handoff(&server.query_replies).ok();
                     ipc_admission::reply(writer, id, frame, permit).await;
                 }
                 return;
