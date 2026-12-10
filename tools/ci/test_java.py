@@ -187,7 +187,7 @@ def build_rust_peer(work, output, env, timeout):
         '[package]\nname = "c2-java-interop-peer"\nversion = "0.0.0"\nedition = "2024"\n'
         '[dependencies]\n'
         f'c-two = {{ path = {json.dumps((ROOT / "sdk/rust").as_posix(), ensure_ascii=False)} }}\n'
-        'fastdb = "=0.4.0"\nsha2 = "=0.11.0"\n',
+        'fastdb = "=0.4.0"\nsha2 = "0.11"\n',
         encoding="utf-8",
     )
     shutil.copyfile(ROOT / "sdk/rust/Cargo.lock", work / "Cargo.lock")
