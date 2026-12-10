@@ -645,3 +645,39 @@ async fn successful_call_end_and_later_failure_wait_for_final_owned_copy() {
     drop(response);
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submit_owned_releases_payload_reservation_before_receipt_resolves() {
+    let harness = Harness::start().await;
+    let budget = memory_budget(8);
+    for _ in 0..64 {
+        let mut stream = harness
+            .client
+            .forward_stream_bound_sized_phased(
+                &harness.binding,
+                "echo",
+                8,
+                futures_util::stream::iter([Ok::<Vec<u8>, std::io::Error>(vec![0_u8; 8])]),
+                budget.try_reserve_memory(8).unwrap(),
+                &EMPTY_METADATA,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, stream.wait_uploaded())
+            .await
+            .unwrap()
+            .unwrap();
+        // Once upload completes, the writer must have already released its
+        // payload owner before delivering the submit receipt.
+        assert_eq!(budget.snapshot().memory.used_bytes, 0);
+        stream
+            .cancellation()
+            .cancel(rpc::CancelCause::Consumer)
+            .unwrap();
+        let _ = tokio::time::timeout(WAIT, stream.completion())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    harness.stop().await;
+}

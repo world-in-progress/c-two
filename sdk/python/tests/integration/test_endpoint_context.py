@@ -79,6 +79,7 @@ def test_server_credential_does_not_wait_for_the_namespace_gate() -> None:
             from pathlib import Path
             import subprocess
             import sys
+            import tempfile
             from c_two.transport.registry import _get_default_runtime
 
             class Resource:
@@ -109,6 +110,10 @@ def test_server_credential_does_not_wait_for_the_namespace_gate() -> None:
                 assert (held['status'], held['io_kind'], held['retryable']) == (
                     'io-error', 'WouldBlock', True,
                 ), held
+                with tempfile.TemporaryDirectory(prefix='c2-peer-', dir='/tmp') as other_root:
+                    other_ctx = cc.endpoint.local_endpoint_context(root=other_root)
+                    unrelated = cc.endpoint.inspect_endpoint(address, context=other_ctx)
+                    assert unrelated['status'] == 'absent', unrelated
                 # The holder cannot release until the own-listener query returns.
                 assert cc.endpoint.server_credential().to_json() == credential.to_json()
                 _, stderr = holder.communicate('release\\n', timeout=5)

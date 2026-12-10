@@ -13,6 +13,7 @@ executable coverage instead of disappearing from the suite.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import copy
 import gc
 import json
@@ -20,7 +21,6 @@ import os
 import sys
 import tempfile
 import threading
-import time
 import uuid
 from pathlib import Path
 
@@ -46,9 +46,18 @@ IS_WINDOWS = sys.platform == 'win32'
 
 #: A well-formed managed-v2 credential document. Managed-v2 is a Unix
 #: filesystem namespace, so this document is only meaningful on POSIX.
-def _unix_document(address: str) -> str:
-    root = cc.endpoint.local_endpoint_context().root if not IS_WINDOWS else '/tmp/c2-unix'
-    namespace = cc.endpoint.local_endpoint_context(root=root).namespace_id if not IS_WINDOWS else '0' * 64
+def _unix_document(
+    address: str,
+    *,
+    context: cc.endpoint.LocalEndpointContext | None = None,
+) -> str:
+    if IS_WINDOWS:
+        root = '/tmp/c2-unix'
+        namespace = '0' * 64
+    else:
+        resolved = context if context is not None else cc.endpoint.local_endpoint_context()
+        root = resolved.root
+        namespace = resolved.namespace_id
     return json.dumps({
         'schemaVersion': 4, 'address': address, 'protocol': 'managed-v2', 'platform': 'unix',
         'incarnation': '00112233445566778899aabbccddeeff',
@@ -62,50 +71,44 @@ MANAGED_V2_DOCUMENT = _unix_document('ipc://unit-managed-endpoint')
 
 @pytest.fixture(scope='module', autouse=True)
 def native_namespace():
-    """A real isolated bind prepares the namespace that read-only sweeps open."""
-    session = _native.RuntimeSession(
-        server_id=f'sweep-prepare-{uuid.uuid4().hex}',
-        use_process_relay_anchor=False,
+    """A real isolated bind prepares a private module namespace for maintenance checks."""
+    directory = (
+        nullcontext(None)
+        if IS_WINDOWS
+        else tempfile.TemporaryDirectory(prefix='c2-em-', dir='/tmp')
     )
-    bridge = session.ensure_server_bridge()
-    address = session.server_address
-    context = session.local_endpoint_context()
-    assert address is not None
-
-    def inspect():
-        deadline = time.monotonic() + 1.0
-        while True:
+    with directory as root:
+        session = _native.RuntimeSession(
+            server_id=f'sweep-prepare-{uuid.uuid4().hex}',
+            use_process_relay_anchor=False,
+        )
+        if root is not None:
+            session.set_local_endpoint(root=root)
+        bridge = session.ensure_server_bridge()
+        address = session.server_address
+        context = session.local_endpoint_context()
+        assert address is not None
+        credential = None
+        try:
+            assert session.server_credential is None
+            bridge.start()
+            credential = session.server_credential
+            assert type(credential) is cc.endpoint.EndpointCredential
+        finally:
+            outcome = session.shutdown(timeout_seconds=5.0)
+            assert outcome['completed'] and outcome['runtime_barrier_error'] is None, outcome
+            assert session.server_credential is None
             observed = cc.endpoint.inspect_endpoint(address, context=context)
-            if observed['io_kind'] != 'WouldBlock' or time.monotonic() >= deadline:
-                return observed
-            time.sleep(0.01)
-
-    credential = None
-    try:
-        assert session.server_credential is None
-        bridge.start()
-        credential = session.server_credential
-        assert type(credential) is cc.endpoint.EndpointCredential
-    finally:
-        outcome = session.shutdown(timeout_seconds=5.0)
-        assert outcome['completed'] and outcome['runtime_barrier_error'] is None, outcome
-        assert session.server_credential is None
-        if IS_WINDOWS:
-            observed = inspect()
-            assert (observed['status'], observed['reason']) == (
-                'not-applicable', 'kernel-managed',
-            ), observed
-        else:
-            if credential is not None:
-                deadline = time.monotonic() + 1.0
-                while True:
+            if IS_WINDOWS:
+                assert (observed['status'], observed['reason']) == (
+                    'not-applicable', 'kernel-managed',
+                ), observed
+            else:
+                if credential is not None:
                     reaped = cc.endpoint.reap_endpoint(address, credential, context=context)
-                    if reaped['status'] != 'busy' or time.monotonic() >= deadline:
-                        break
-                    time.sleep(0.05)
-                assert reaped['status'] in {'reaped', 'already-absent'}, reaped
-            assert inspect()['status'] == 'absent'
-    yield
+                    assert reaped['status'] in {'reaped', 'already-absent'}, reaped
+                assert observed['status'] == 'absent', observed
+        yield context
 
 
 @pytest.fixture
@@ -116,14 +119,22 @@ def empty_sweep_context(tmp_path):
     return cc.endpoint.local_endpoint_context(root=str(tmp_path))
 
 
-def _native_document(address: str = 'ipc://unit-native-endpoint') -> str:
+def _native_document(
+    address: str = 'ipc://unit-native-endpoint',
+    *,
+    context: cc.endpoint.LocalEndpointContext | None = None,
+) -> str:
     if not IS_WINDOWS:
-        return _unix_document(address)
+        return _unix_document(address, context=context)
     return json.dumps({'schemaVersion': 1, 'address': address, 'protocol': 'named-pipe', 'platform': 'windows'}, separators=(',', ':'))
 
 
-def _native_credential(address: str = 'ipc://unit-native-endpoint') -> cc.endpoint.EndpointCredential:
-    return cc.endpoint.EndpointCredential.from_json(_native_document(address))
+def _native_credential(
+    address: str = 'ipc://unit-native-endpoint',
+    *,
+    context: cc.endpoint.LocalEndpointContext | None = None,
+) -> cc.endpoint.EndpointCredential:
+    return cc.endpoint.EndpointCredential.from_json(_native_document(address, context=context))
 
 
 def test_credential_is_an_opaque_native_value() -> None:
@@ -285,9 +296,13 @@ def test_windows_kernel_managed_credential_parses_without_unix_fields() -> None:
             )
 
 
-def test_inspect_preserves_platform_and_io_status_fields(tmp_path: Path) -> None:
+def test_inspect_preserves_platform_and_io_status_fields(
+    tmp_path: Path,
+    native_namespace: cc.endpoint.LocalEndpointContext,
+) -> None:
     result = cc.endpoint.inspect_endpoint(
-        'ipc://unit-absent-endpoint'
+        'ipc://unit-absent-endpoint',
+        context=native_namespace,
     )
     if IS_WINDOWS:
         # A named pipe is a kernel namespace: the honest observation is that
@@ -348,8 +363,10 @@ def test_reap_never_removes_from_the_wrong_root() -> None:
     assert result['status'] == 'stale-target'
 
 
-def test_reap_of_an_unbound_endpoint_is_platform_honest() -> None:
-    credential = _native_credential('ipc://unit-unbound-endpoint')
+def test_reap_of_an_unbound_endpoint_is_platform_honest(
+    native_namespace: cc.endpoint.LocalEndpointContext,
+) -> None:
+    credential = _native_credential('ipc://unit-unbound-endpoint', context=native_namespace)
     result = cc.endpoint.reap_endpoint('ipc://unit-unbound-endpoint', credential)
     assert set(result) == {
         'status',
@@ -452,8 +469,9 @@ def _assert_new_incarnation_preserved() -> None:
 
 def test_reap_uses_the_recorded_context_not_the_process_default(
     monkeypatch: pytest.MonkeyPatch,
+    native_namespace: cc.endpoint.LocalEndpointContext,
 ) -> None:
-    credential = _native_credential('ipc://unit-recorded-context')
+    credential = _native_credential('ipc://unit-recorded-context', context=native_namespace)
     # A malformed process root must not reinterpret the captured credential.
     monkeypatch.setenv('C2_IPC_ROOT', 'invalid-relative-root')
     result = cc.endpoint.reap_endpoint(credential.address, credential)
@@ -467,11 +485,13 @@ def test_reap_uses_the_recorded_context_not_the_process_default(
 class TestSweepLease:
     """The process lease is owned by Rust and allows exactly one sweep."""
 
-    def test_one_sweep_at_a_time(self) -> None:
-        first = cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES)
+    def test_one_sweep_at_a_time(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        first = cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace)
         try:
             with pytest.raises(RuntimeError) as excinfo:
-                cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES)
+                cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace)
             assert 'already active' in str(excinfo.value)
         finally:
             first.close()
@@ -502,21 +522,27 @@ class TestSweepLease:
         with pytest.raises(ValueError, match='sweep is closed'):
             second.next_batch(max_entries=False)
 
-    def test_context_manager_releases_the_lease(self) -> None:
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+    def test_context_manager_releases_the_lease(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             assert sweep.closed is False
         assert sweep.closed is True
         # The lease is free again after the context exits.
-        cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES).close()
+        cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace).close()
 
-    def test_dropping_an_abandoned_sweep_releases_the_lease(self) -> None:
-        abandoned = cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES)
+    def test_dropping_an_abandoned_sweep_releases_the_lease(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        abandoned = cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace)
         # Dropping without close is the abandoned path; the native Drop impl
         # must still release the process lease.
         del abandoned
-        cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES).close()
+        cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace).close()
 
-    def test_lease_admits_exactly_one_sweep_under_concurrent_open(self) -> None:
+    def test_lease_admits_exactly_one_sweep_under_concurrent_open(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
         # The lease is one atomic compare-exchange, so two concurrent openers
         # cannot both win. The loser sees the same RuntimeError as the
         # sequential case, and the winner still owns one usable iterator.
@@ -524,7 +550,9 @@ class TestSweepLease:
 
         def open_sweep() -> None:
             try:
-                outcomes.append(cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES))
+                outcomes.append(
+                    cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace)
+                )
             except RuntimeError as error:
                 outcomes.append(error)
 
@@ -550,74 +578,105 @@ class TestSweepLease:
 class TestSweepBudget:
     """Budgets are validated in Rust before any `Duration` arithmetic."""
 
-    def test_zero_entries_is_rejected(self) -> None:
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+    def test_zero_entries_is_rejected(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             with pytest.raises(ValueError):
                 sweep.next_batch(max_entries=0)
 
-    def test_entries_above_the_ceiling_are_rejected(self) -> None:
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+    def test_entries_above_the_ceiling_are_rejected(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             with pytest.raises(ValueError):
                 sweep.next_batch(max_entries=MAX_SWEEP_ENTRIES + 1)
 
-    def test_zero_milliseconds_is_rejected(self) -> None:
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+    def test_zero_milliseconds_is_rejected(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             with pytest.raises(ValueError):
                 sweep.next_batch(max_ms=0)
 
-    def test_milliseconds_above_the_ceiling_are_rejected(self) -> None:
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+    def test_milliseconds_above_the_ceiling_are_rejected(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             with pytest.raises(ValueError):
                 sweep.next_batch(max_ms=MAX_SWEEP_MS + 1)
 
-    def test_non_integer_budgets_are_rejected(self) -> None:
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+    def test_non_integer_budgets_are_rejected(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             with pytest.raises(TypeError):
                 sweep.next_batch(max_entries=1.5)  # type: ignore[arg-type]
             with pytest.raises(TypeError):
                 sweep.next_batch(max_ms='10')  # type: ignore[arg-type]
 
-    def test_boolean_budget_is_rejected_as_a_non_integer(self) -> None:
+    def test_boolean_budget_is_rejected_as_a_non_integer(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
         # `bool` is an `int` subclass; a sweep budget is not a flag.
         with pytest.raises(TypeError):
-            cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, max_entries=True)  # type: ignore[arg-type]
+            cc.endpoint.sweep_endpoints(
+                addresses=SWEEP_ADDRESSES, max_entries=True, context=native_namespace
+            )  # type: ignore[arg-type]
 
-    def test_huge_budget_cannot_panic_or_overflow_native_duration(self) -> None:
+    def test_huge_budget_cannot_panic_or_overflow_native_duration(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
         # Values far beyond `u64` milliseconds would overflow a `Duration`
         # multiplication in a naive implementation. The Rust gate bounds the
         # budget before any arithmetic, so this is a clean ValueError.
         with pytest.raises(ValueError):
-            cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, max_ms=10**19)
+            cc.endpoint.sweep_endpoints(
+                addresses=SWEEP_ADDRESSES, max_ms=10**19, context=native_namespace
+            )
         with pytest.raises(ValueError):
-            cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, max_entries=10**19)
+            cc.endpoint.sweep_endpoints(
+                addresses=SWEEP_ADDRESSES, max_entries=10**19, context=native_namespace
+            )
 
     @pytest.mark.parametrize('value', [2**32, 2**64, 2**70, 10**40])
     def test_out_of_range_budget_never_reaches_native_duration_arithmetic(
-        self, value: int
+        self, value: int, native_namespace: cc.endpoint.LocalEndpointContext
     ) -> None:
         # Regression: a value larger than the native integer width used to be
         # accepted at open time and only surface later (or overflow). It must
         # be a clean ValueError at open time for both budget fields.
         with pytest.raises(ValueError):
-            cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, max_ms=value)
+            cc.endpoint.sweep_endpoints(
+                addresses=SWEEP_ADDRESSES, max_ms=value, context=native_namespace
+            )
         with pytest.raises(ValueError):
-            cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, max_entries=value)
+            cc.endpoint.sweep_endpoints(
+                addresses=SWEEP_ADDRESSES, max_entries=value, context=native_namespace
+            )
 
-    def test_boundary_budgets_are_accepted(self) -> None:
+    def test_boundary_budgets_are_accepted(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
         # The inclusive ceilings are legal; only values beyond them are not.
         with cc.endpoint.sweep_endpoints(
-            addresses=SWEEP_ADDRESSES, max_entries=MAX_SWEEP_ENTRIES, max_ms=MAX_SWEEP_MS
+            addresses=SWEEP_ADDRESSES,
+            max_entries=MAX_SWEEP_ENTRIES,
+            max_ms=MAX_SWEEP_MS,
+            context=native_namespace,
         ) as sweep:
             batch = sweep.next_batch(
                 max_entries=MAX_SWEEP_ENTRIES, max_ms=MAX_SWEEP_MS
             )
         assert batch['entries_visited'] >= 0
 
-    def test_batch_budget_is_bounded_even_when_open_allows_it(self) -> None:
+    def test_batch_budget_is_bounded_even_when_open_allows_it(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
         # Every batch re-enters the native gate, and the override may differ
         # from the budget validated at open time. There is no Python pre-check
         # to bypass, so the ValueError can only be the native rejection.
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             with pytest.raises(ValueError):
                 sweep.next_batch(max_ms=2**64)
             with pytest.raises(ValueError):
@@ -633,13 +692,13 @@ class TestSweepBudget:
         ],
     )
     def test_native_gate_rejects_out_of_range_values_without_the_python_precheck(
-        self, kwargs: dict[str, int]
+        self, kwargs: dict[str, int], native_namespace: cc.endpoint.LocalEndpointContext
     ) -> None:
         # The Rust gate is now the only budget authority, so the old "bypass
         # the Python precheck" path is every path. A ValueError here proves the
         # native gate rejects the value, and a rejected budget must leave both
         # the iterator and the process lease intact.
-        sweep = _native.PyEndpointSweep(addresses=SWEEP_ADDRESSES)
+        sweep = _native.PyEndpointSweep(addresses=SWEEP_ADDRESSES, context=native_namespace)
         try:
             with pytest.raises(ValueError):
                 sweep.next_batch(**kwargs)
@@ -650,13 +709,13 @@ class TestSweepBudget:
 
     @pytest.mark.parametrize('kwargs', [{'max_entries': 2**32}, {'max_ms': 2**64}])
     def test_native_gate_rejects_values_beyond_the_budget_integer_width(
-        self, kwargs: dict[str, int]
+        self, kwargs: dict[str, int], native_namespace: cc.endpoint.LocalEndpointContext
     ) -> None:
         # Every integer is parsed by the native gate itself, so a value far
         # beyond the widest exact parse is still one clean ValueError instead
         # of an interpreter-level conversion error. The property under test is
         # that the rejection is a clean exception, never a panic or a clamp.
-        sweep = _native.PyEndpointSweep(addresses=SWEEP_ADDRESSES)
+        sweep = _native.PyEndpointSweep(addresses=SWEEP_ADDRESSES, context=native_namespace)
         try:
             with pytest.raises(ValueError):
                 sweep.next_batch(**kwargs)
@@ -664,27 +723,38 @@ class TestSweepBudget:
         finally:
             sweep.close()
 
-    def test_negative_budget_is_rejected(self) -> None:
+    def test_negative_budget_is_rejected(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
         with pytest.raises(ValueError):
-            cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, max_entries=-1)
+            cc.endpoint.sweep_endpoints(
+                addresses=SWEEP_ADDRESSES, max_entries=-1, context=native_namespace
+            )
 
-    def test_open_validates_every_budget_before_taking_the_process_lease(self) -> None:
+    def test_open_validates_every_budget_before_taking_the_process_lease(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
         # Both dimensions are validated by the native constructor before it
         # takes the process lease or opens the iterator, so a rejected open
         # cannot leave the lease held or wedge the next sweep.
         with pytest.raises(ValueError):
-            cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, max_entries=0)
+            cc.endpoint.sweep_endpoints(
+                addresses=SWEEP_ADDRESSES, max_entries=0, context=native_namespace
+            )
         with pytest.raises(TypeError):
-            cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, max_ms=True)
-        cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES).close()
+            cc.endpoint.sweep_endpoints(
+                addresses=SWEEP_ADDRESSES, max_ms=True, context=native_namespace
+            )
+        cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace).close()
 
     def test_rejected_batch_override_keeps_the_iterator_and_stored_default(
         self,
+        native_namespace: cc.endpoint.LocalEndpointContext,
     ) -> None:
         # An explicit override is validated by the same native gate that
         # validated the stored default. Rejection must not close the sweep or
         # lose the default, so a bare next_batch still advances batch 1.
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             with pytest.raises(ValueError):
                 sweep.next_batch(max_entries=MAX_SWEEP_ENTRIES + 1)
             with pytest.raises(TypeError):
@@ -714,8 +784,10 @@ class TestSweepBatches:
         'namespace_changed',
     }
 
-    def test_first_batch_reports_the_full_counter_set(self) -> None:
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+    def test_first_batch_reports_the_full_counter_set(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             batch = sweep.next_batch()
         assert set(batch) == self.EXPECTED_KEYS
         assert batch['batch'] == 1
@@ -724,30 +796,57 @@ class TestSweepBatches:
         assert isinstance(batch['round_interrupted'], bool)
         assert isinstance(batch['namespace_changed'], bool)
 
-    def test_batch_index_advances(self) -> None:
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
-            first = sweep.next_batch()
-            assert first['batch'] == 1
-            if not (first['round_complete'] or first['round_interrupted']):
-                second = sweep.next_batch()
+    def test_batch_index_advances(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        if IS_WINDOWS:
+            with cc.endpoint.sweep_endpoints(
+                addresses=SWEEP_ADDRESSES, context=native_namespace
+            ) as sweep:
+                first = sweep.next_batch()
+                assert first['batch'] == 1
+                assert first['round_complete'] is True
+            return
+        with tempfile.TemporaryDirectory(prefix='c2-batch-', dir='/tmp') as root:
+            (Path(root) / 'entry-a').write_text('', encoding='utf-8')
+            (Path(root) / 'entry-b').write_text('', encoding='utf-8')
+            context = cc.endpoint.local_endpoint_context(root=root)
+            with cc.endpoint.sweep_endpoints(
+                addresses=SWEEP_ADDRESSES, max_entries=1, context=context
+            ) as sweep:
+                first = sweep.next_batch(max_entries=1)
+                assert first['batch'] == 1
+                assert first['entries_visited'] == 1
+                assert first['round_complete'] is False
+                second = sweep.next_batch(max_entries=1)
                 assert second['batch'] == 2
-                assert second['entries_visited'] > 0
+                assert second['entries_visited'] == 1
+                third = sweep.next_batch(max_entries=1)
+                assert third['batch'] == 3
+                assert third['entries_visited'] == 0
+                assert third['round_complete'] is True
 
-    def test_budget_is_consumed_per_batch_not_dropped(self) -> None:
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+    def test_budget_is_consumed_per_batch_not_dropped(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             batch = sweep.next_batch(max_entries=1, max_ms=1)
         # A single-entry budget can never exceed one visited entry.
         assert batch['entries_visited'] <= 1
 
-    def test_round_never_claims_completion_while_interrupted(self) -> None:
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+    def test_round_never_claims_completion_while_interrupted(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             batch = sweep.next_batch()
         if batch['round_interrupted']:
             assert batch['round_complete'] is False
 
-    def test_windows_sweep_reports_not_applicable(self) -> None:
+    def test_windows_sweep_reports_not_applicable(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
         # The Windows branch must produce an executable observation, not a skip.
-        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+        with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
             batch = sweep.next_batch()
         if IS_WINDOWS:
             assert batch['not_applicable'] >= 1
@@ -758,9 +857,11 @@ class TestSweepBatches:
             assert batch['entries_visited'] >= 0
             assert batch['not_applicable'] >= 0
 
-    def test_repeated_sweeps_do_not_leak_the_lease(self) -> None:
+    def test_repeated_sweeps_do_not_leak_the_lease(
+        self, native_namespace: cc.endpoint.LocalEndpointContext
+    ) -> None:
         for _ in range(3):
-            with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES) as sweep:
+            with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace) as sweep:
                 sweep.next_batch(max_entries=1, max_ms=1)
 
 
@@ -812,15 +913,20 @@ def test_no_liveness_status_is_fabricated_for_kernel_managed_platforms() -> None
 
 
 @pytest.mark.parametrize('addresses', [['http://wrong'], ['/tmp/forged.sock']])
-def test_sweep_address_scope_rejects_before_taking_the_lease(addresses: list[str]) -> None:
+def test_sweep_address_scope_rejects_before_taking_the_lease(
+    addresses: list[str],
+    native_namespace: cc.endpoint.LocalEndpointContext,
+) -> None:
     with pytest.raises(ValueError):
-        cc.endpoint.sweep_endpoints(addresses=addresses)
-    with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES):
+        cc.endpoint.sweep_endpoints(addresses=addresses, context=native_namespace)
+    with cc.endpoint.sweep_endpoints(addresses=SWEEP_ADDRESSES, context=native_namespace):
         pass
 
 
-def test_empty_sweep_scope_never_inspects_endpoints() -> None:
-    with cc.endpoint.sweep_endpoints(addresses=[]) as sweep:
+def test_empty_sweep_scope_never_inspects_endpoints(
+    native_namespace: cc.endpoint.LocalEndpointContext,
+) -> None:
+    with cc.endpoint.sweep_endpoints(addresses=[], context=native_namespace) as sweep:
         for _ in range(10000):
             batch = sweep.next_batch(max_entries=MAX_SWEEP_ENTRIES)
             assert batch['endpoints_examined'] == 0

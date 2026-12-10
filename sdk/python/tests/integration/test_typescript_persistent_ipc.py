@@ -227,9 +227,12 @@ def _reject(result: dict[str, Any], text: str | None = None) -> None:
 
 
 def test_generated_node_persistent_dynamic_acquire_and_identity_fences(
-    persistent_node_project: tuple[Path, str], unique_ipc_address: str,
+    persistent_node_project: tuple[Path, str],
+    unique_ipc_address: str,
+    node_gate_root: str | None,
 ) -> None:
     server = local_server(unique_ipc_address)
+    endpoint_context = server._runtime_session.local_endpoint_context()
     builder = CountingResource()
     manager = PublishingManager(server, builder)
     server.register_crm(Manager, manager, name="manager")
@@ -237,7 +240,9 @@ def test_generated_node_persistent_dynamic_acquire_and_identity_fences(
     native_identity = dict(server._runtime_session.ensure_server())
     node: PersistentNode | None = None
     try:
-        node = PersistentNode(persistent_node_project, unique_ipc_address)
+        node = PersistentNode(
+            persistent_node_project, unique_ipc_address, ipc_root=node_gate_root,
+        )
         first = _ok(node.request("call"))
         assert manager.calls == 1 and first["connects"] == 1
         late = _ok(node.request("call", "builder"))
@@ -291,7 +296,7 @@ def test_generated_node_persistent_dynamic_acquire_and_identity_fences(
                 node.stop()
         finally:
             assert server.shutdown()["completed"]
-    inspection = cc.endpoint.inspect_endpoint(unique_ipc_address)
+    inspection = cc.endpoint.inspect_endpoint(unique_ipc_address, context=endpoint_context)
     assert inspection["status"] in ("absent", "not-applicable"), inspection
 
 

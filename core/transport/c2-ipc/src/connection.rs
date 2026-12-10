@@ -63,7 +63,7 @@ struct Submission {
     bytes: Vec<u8>,
     // The queue and writer own the actual frame even when its submit waiter
     // ends before publication. Keep its payload charge with those bytes.
-    _payload_owner: Option<Arc<MemoryReservation>>,
+    payload_owner: Option<Arc<MemoryReservation>>,
     request: Arc<Mutex<Option<WriteRequest>>>,
     state: Arc<Mutex<SendState>>,
     policy: Option<IpcCallControl>,
@@ -303,7 +303,7 @@ impl ClientConnection {
                 };
                 return Some(Submission {
                     bytes,
-                    _payload_owner: None,
+                    payload_owner: None,
                     request: Arc::new(Mutex::new(Some(WriteRequest::CallContinuation(frame)))),
                     state,
                     policy: None,
@@ -683,7 +683,7 @@ impl ClientConnection {
         }
         permit.send(Submission {
             bytes,
-            _payload_owner: payload_owner,
+            payload_owner,
             request,
             state: state.clone(),
             policy,
@@ -785,7 +785,7 @@ fn run(
                         .disconnect_bytes
                         .take()
                         .expect("one DISCONNECT per connection");
-                    if let Ok(batch) = prepare(batch, frame, &conn) {
+                    if let Ok(batch) = prepare(batch, frame, None, &conn) {
                         let _ = write_batch(stream, &conn, batch, &mut None).await;
                     }
                 }
@@ -797,7 +797,7 @@ fn run(
             }
             match conn.core.begin_write(WriteRequest::Releases) {
                 Ok(Some(batch)) => {
-                    match prepare(batch, Vec::new(), &conn) {
+                    match prepare(batch, Vec::new(), None, &conn) {
                         Ok(batch) => {
                             let _ = write_batch(stream, &conn, batch, &mut None).await;
                         }
@@ -902,7 +902,12 @@ async fn process(stream: &mut LocalWriteHalf, conn: &ClientConnection, mut submi
                         }
                     };
                     submission.bytes[4..12].copy_from_slice(&rid.to_le_bytes());
-                    let batch = prepare(batch, submission.bytes, conn)?;
+                    let batch = prepare(
+                        batch,
+                        submission.bytes,
+                        submission.payload_owner.take(),
+                        conn,
+                    )?;
                     state.started = true;
                     Ok(batch)
                 })()
@@ -927,8 +932,14 @@ async fn process(stream: &mut LocalWriteHalf, conn: &ClientConnection, mut submi
             };
             write_batch(stream, conn, batch, &mut submission.reply).await
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            drop(submission.payload_owner.take());
+            Err(error)
+        }
     };
+    // Release any remaining payload charge before notifying the submit waiter,
+    // so callers observing a completed upload also observe refunded budget.
+    drop(submission.payload_owner.take());
     if let Some(reply) = submission.reply {
         let _ = reply.send(result);
     }
@@ -938,6 +949,7 @@ struct PreparedWrite {
     batch: WriteBatch,
     prefix: Vec<u8>,
     bytes: Vec<u8>,
+    payload_owner: Option<Arc<MemoryReservation>>,
     #[cfg(any(test, feature = "test-support"))]
     frame_start: usize,
     #[cfg(any(test, feature = "test-support"))]
@@ -947,6 +959,7 @@ struct PreparedWrite {
 fn prepare(
     mut batch: WriteBatch,
     frame: Vec<u8>,
+    payload_owner: Option<Arc<MemoryReservation>>,
     conn: &ClientConnection,
 ) -> Result<PreparedWrite, IpcError> {
     let prefix = batch.release_bytes().to_vec();
@@ -961,6 +974,7 @@ fn prepare(
         batch,
         prefix,
         bytes: frame,
+        payload_owner,
         #[cfg(any(test, feature = "test-support"))]
         frame_start,
         #[cfg(any(test, feature = "test-support"))]
@@ -1022,6 +1036,8 @@ async fn write_batch<W: AsyncWrite + Unpin>(
         match result {
             Ok(count) => written += count,
             Err(error) => {
+                drop(std::mem::take(&mut write.bytes));
+                drop(write.payload_owner.take());
                 report_io(conn, receipt, "write", &error);
                 write.batch.write_failed();
                 return Err(error.into());
@@ -1057,6 +1073,8 @@ async fn write_batch<W: AsyncWrite + Unpin>(
             Ok(())
         }
         Err(error) => {
+            drop(std::mem::take(&mut write.bytes));
+            drop(write.payload_owner.take());
             report_io(conn, receipt, "flush", &error);
             write.batch.write_failed();
             Err(error.into())

@@ -136,6 +136,7 @@ pub(crate) fn stream_response(
     let (token, cancellation) = match state.forwarding.register_stream() {
         Ok(registered) => registered,
         Err(error) => {
+            drop(download);
             state.forwarding.spawn_driver(async move {
                 let _ = stream.cancellation().cancel(CancelCause::Consumer);
                 let _ = stream.completion().await;
@@ -279,29 +280,42 @@ async fn drive_stream(
                         break 'body;
                     }
                     cause = cancellation.requested(), if !observed_cancel => {
+                        // `requests.recv()` could have polled `Pending` earlier
+                        // in this same select iteration before `PullBody::drop`
+                        // closed the channel and recorded `Consumer`. Re-check
+                        // so an abandoned body always drops `pull`,
+                        // `pending_data`, and `window` before cancelling upstream.
+                        if requests.is_closed() {
+                            break 'body;
+                        }
                         observed_cancel = true;
                         observed_consumer = cause == CancelCause::Consumer;
-                        let _ = upstream_cancel.cancel(cause);
                         if cause == CancelCause::Consumer && !data_open {
                             drop(pull);
                             window.take();
+                            let _ = upstream_cancel.cancel(cause);
                             break match stream.completion().await {
                                 Ok(terminal) => terminal_frame(terminal, &mut window),
                                 Err(error) => failure_frame(error, &mut window),
                             };
                         }
+                        let _ = upstream_cancel.cancel(cause);
                     }
                     _ = cancellation.wait_consumer_requested(), if observed_cancel && !observed_consumer => {
+                        if requests.is_closed() {
+                            break 'body;
+                        }
                         observed_consumer = true;
-                        let _ = upstream_cancel.cancel(CancelCause::Consumer);
                         if !data_open {
                             drop(pull);
                             window.take();
+                            let _ = upstream_cancel.cancel(CancelCause::Consumer);
                             break match stream.completion().await {
                                 Ok(terminal) => terminal_frame(terminal, &mut window),
                                 Err(error) => failure_frame(error, &mut window),
                             };
                         }
+                        let _ = upstream_cancel.cancel(CancelCause::Consumer);
                     }
                     result = &mut pull => break result,
                 }

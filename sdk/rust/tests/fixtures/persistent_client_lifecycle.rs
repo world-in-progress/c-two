@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -678,19 +678,23 @@ impl Fixture {
             self.path,
             self.outgoing_ids()
         );
-        let accepted = self.accepted_events();
-        let opened = accepted
-            .iter()
-            .filter(|event| matches!(event, ConnectionEvent::Opened(_)))
-            .count();
-        let closed = accepted
-            .iter()
-            .filter(|event| matches!(event, ConnectionEvent::Closed(_)))
-            .count();
-        assert_eq!(
-            opened, closed,
-            "accepted physical carriers must all retire: {accepted:?}"
-        );
+        // The Host shutdown receipt fences listener closure and business drain,
+        // while accepted connections publish their physical close separately
+        // once their final `PhysicalRetirement` drops. Wait boundedly until
+        // every accepted `(side, connection_id)` has published `Closed`.
+        let (opened, closed) = {
+            let mut accepted = self.accepted.lock().unwrap();
+            wait_all_connections_closed(
+                &mut accepted,
+                &self.server_events,
+                WAIT,
+                &format!(
+                    "accepted physical carriers ({:?}, host={:?})",
+                    self.path,
+                    self.host.lifecycle_snapshot()
+                ),
+            )
+        };
         println!(
             "C2_PERSISTENT_SERVER_CONNECTIONS path={:?} opened={opened} closed={closed}",
             self.path
@@ -719,6 +723,82 @@ impl Drop for Fixture {
             }
         }
     }
+}
+
+pub fn wait_all_connections_closed(
+    events: &mut Vec<ConnectionEvent>,
+    source: &ConnectionEvents,
+    timeout: Duration,
+    label: &str,
+) -> (usize, usize) {
+    events.extend(drain_events(source));
+    let mut opened: BTreeMap<(&'static str, u64), c_two::observe::ConnectionObservation> =
+        BTreeMap::new();
+    let mut closed: BTreeSet<(&'static str, u64)> = BTreeSet::new();
+    let record = |event: &ConnectionEvent,
+                  opened: &mut BTreeMap<
+        (&'static str, u64),
+        c_two::observe::ConnectionObservation,
+    >,
+                  closed: &mut BTreeSet<(&'static str, u64)>| {
+        match event {
+            ConnectionEvent::Opened(observation) => {
+                let key = (observation.side().as_str(), observation.connection_id());
+                let previous = opened.insert(key, observation.clone());
+                assert!(previous.is_none(), "{label}: duplicate Opened for {key:?}");
+            }
+            ConnectionEvent::Closed(record) => {
+                let key = (record.side().as_str(), record.connection_id());
+                assert!(
+                    closed.insert(key),
+                    "{label}: duplicate Closed for {key:?}"
+                );
+            }
+        }
+    };
+    for event in events.iter() {
+        record(event, &mut opened, &mut closed);
+    }
+    let deadline = Instant::now() + timeout;
+    while opened.keys().any(|key| !closed.contains(key)) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let missing: Vec<_> = opened
+                .iter()
+                .filter(|(key, _)| !closed.contains(*key))
+                .map(|(key, obs)| (*key, obs.snapshot()))
+                .collect();
+            panic!(
+                "{label}: physical carriers did not all close within {timeout:?}: missing={missing:?}, events={events:?}"
+            );
+        }
+        match c2_core::recv_connection_event(source, Some(remaining)).unwrap() {
+            Some(c2_core::ConnectionEventWait::Event(event)) => {
+                record(&event, &mut opened, &mut closed);
+                events.push(event);
+            }
+            other => {
+                let missing: Vec<_> = opened
+                    .iter()
+                    .filter(|(key, _)| !closed.contains(*key))
+                    .map(|(key, obs)| (*key, obs.snapshot()))
+                    .collect();
+                panic!(
+                    "{label}: physical carriers did not all close within {timeout:?}: missing={missing:?}, receive={other:?}, events={events:?}"
+                );
+            }
+        }
+    }
+    let unmatched_closed: Vec<_> = closed
+        .iter()
+        .filter(|key| !opened.contains_key(*key))
+        .copied()
+        .collect();
+    assert!(
+        unmatched_closed.is_empty(),
+        "{label}: Closed without matching Opened: {unmatched_closed:?}, events={events:?}"
+    );
+    (opened.len(), closed.len())
 }
 
 pub fn drain_events(events: &ConnectionEvents) -> Vec<ConnectionEvent> {
@@ -1162,33 +1242,14 @@ pub fn run_resource_process() {
         "{outcome:?}"
     );
     assert!(host.lifecycle_snapshot().finished);
-    events.extend(drain_events(&connections));
-    let mut opened = events
-        .iter()
-        .filter(|event| matches!(event, ConnectionEvent::Opened(_)))
-        .count();
-    let mut closed = events
-        .iter()
-        .filter(|event| matches!(event, ConnectionEvent::Closed(_)))
-        .count();
     // The Host receipt fences listener closure and business drain. Physical
     // retirement publishes separately through the connection event source.
-    let deadline = Instant::now() + WAIT;
-    while closed < opened {
-        match c2_core::recv_connection_event(
-            &connections,
-            Some(deadline.saturating_duration_since(Instant::now())),
-        )
-        .unwrap()
-        {
-            Some(c2_core::ConnectionEventWait::Event(ConnectionEvent::Opened(_))) => opened += 1,
-            Some(c2_core::ConnectionEventWait::Event(ConnectionEvent::Closed(_))) => closed += 1,
-            other => panic!(
-                "resource process carriers did not all close within {WAIT:?}: opened={opened}, closed={closed}, receive={other:?}"
-            ),
-        }
-    }
-    assert_eq!(opened, closed, "resource process carriers must all close");
+    let (opened, closed) = wait_all_connections_closed(
+        &mut events,
+        &connections,
+        WAIT,
+        "resource process carriers",
+    );
     process_event(
         serde_json::json!({"kind":"stopped", "finished":true, "physical_opened":opened, "physical_closed":closed, "opens":probe.opens.load(Ordering::SeqCst), "finishes":probe.finishes.load(Ordering::SeqCst)}),
     );
