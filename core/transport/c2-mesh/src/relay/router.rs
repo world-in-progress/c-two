@@ -3301,9 +3301,10 @@ async fn forward_call(
 
     enum ForwardedResponse {
         Unary(c2_ipc::ResponseData),
-        Stream(c2_ipc::IpcForwardStream),
+        Stream(StreamUploadOutcome),
     }
     let width = usize::try_from(download.bytes()).expect("local copy window is addressable");
+    let mut download = Some(download);
     let phase_and_source = |error: c2_ipc::IpcCallError| (error.phase(), error.into_source());
     let call_result = match mode {
         ForwardMode::Stream => match client
@@ -3317,7 +3318,7 @@ async fn forward_call(
             )
             .await
         {
-            Ok(stream) => finish_stream_upload(stream, &cancelled, &shutdown)
+            Ok(stream) => finish_stream_upload(stream, &mut download, &cancelled, &shutdown)
                 .await
                 .map(ForwardedResponse::Stream)
                 .map_err(phase_and_source),
@@ -3354,7 +3355,10 @@ async fn forward_call(
             let response = super::streaming::unary_response(
                 result,
                 StatusCode::OK,
-                download.into_reusable_window(),
+                download
+                    .take()
+                    .expect("unused unary download window")
+                    .into_reusable_window(),
                 permit,
                 lease,
                 state.forwarding.track_body(),
@@ -3362,23 +3366,32 @@ async fn forward_call(
             );
             encode_unary_response(response, &budget, compress_response, &route_name)
         }
-        Ok(ForwardedResponse::Stream(stream)) => match super::streaming::stream_response(
-            state.clone(),
-            stream,
-            lease,
-            permit,
-            download.into_reusable_window(),
-            width,
-        ) {
-            Ok(response) => {
-                encode_stream_response(response, &budget, compress_response, &route_name)
+        Ok(ForwardedResponse::Stream(StreamUploadOutcome::Abandoned)) => {
+            drop(download);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(ForwardedResponse::Stream(StreamUploadOutcome::Ready(stream))) => {
+            match super::streaming::stream_response(
+                state.clone(),
+                stream,
+                lease,
+                permit,
+                download
+                    .take()
+                    .expect("unused stream download window")
+                    .into_reusable_window(),
+                width,
+            ) {
+                Ok(response) => {
+                    encode_stream_response(response, &budget, compress_response, &route_name)
+                }
+                Err(error) => phased_resource_unavailable_response(
+                    &route_name,
+                    format!("cannot create call cancellation token: {error}"),
+                    "dispatch_uncertain",
+                ),
             }
-            Err(error) => phased_resource_unavailable_response(
-                &route_name,
-                format!("cannot create call cancellation token: {error}"),
-                "dispatch_uncertain",
-            ),
-        },
+        }
         Err((phase, error)) => {
             #[cfg(test)]
             if matches!(&error, c2_ipc::IpcError::Io(source) if source.to_string().contains("request body stream error"))
@@ -3422,7 +3435,10 @@ async fn forward_call(
                 c2_ipc::IpcError::CrmError(err_bytes) => super::streaming::unary_response(
                     c2_ipc::ResponseData::Inline(err_bytes),
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    download.into_reusable_window(),
+                    download
+                        .take()
+                        .expect("unused error download window")
+                        .into_reusable_window(),
                     permit,
                     lease,
                     state.forwarding.track_body(),
@@ -3577,22 +3593,31 @@ fn encode_stream_response(
     Response::from_parts(parts, body)
 }
 
-async fn finish_stream_upload(
+pub(super) enum StreamUploadOutcome {
+    Ready(c2_ipc::IpcForwardStream),
+    Abandoned,
+}
+
+pub(super) async fn finish_stream_upload(
     mut stream: c2_ipc::IpcForwardStream,
+    download: &mut Option<MemoryReservation>,
     cancelled: &CancellationToken,
     shutdown: &CancellationToken,
-) -> Result<c2_ipc::IpcForwardStream, c2_ipc::IpcCallError> {
+) -> Result<StreamUploadOutcome, c2_ipc::IpcCallError> {
     let control = stream.cancellation();
+    let mut cancellation_sent = false;
     let uploaded = {
         let upload = stream.wait_uploaded();
         tokio::pin!(upload);
-        let mut cancellation_sent = false;
         let mut shutdown_sent = false;
         loop {
             tokio::select! {
                 biased;
                 _ = cancelled.cancelled(), if !cancellation_sent => {
                     cancellation_sent = true;
+                    // Downstream waiter is gone; refund the unused download
+                    // window before cancelling and awaiting blocked cleanup.
+                    drop(download.take());
                     let _ = control.cancel(c2_wire::rpc::CancelCause::Consumer);
                 }
                 _ = shutdown.cancelled(), if !shutdown_sent => {
@@ -3604,8 +3629,28 @@ async fn finish_stream_upload(
         }
     };
     match uploaded {
-        Ok(()) => Ok(stream),
+        Ok(()) if cancellation_sent => {
+            drop(download.take());
+            let _ = control.cancel(c2_wire::rpc::CancelCause::Consumer);
+            let _ = stream.completion().await;
+            Ok(StreamUploadOutcome::Abandoned)
+        }
+        Ok(()) => Ok(StreamUploadOutcome::Ready(stream)),
+        Err(error)
+            if cancellation_sent
+                && matches!(
+                    error.source_error(),
+                    c2_ipc::IpcError::LocalCallRejected(local)
+                        if local.code == c2_error::ErrorCode::CallCancelled
+                ) =>
+        {
+            drop(download.take());
+            let _ = control.cancel(c2_wire::rpc::CancelCause::Consumer);
+            let _ = stream.completion().await;
+            Ok(StreamUploadOutcome::Abandoned)
+        }
         Err(error) => {
+            drop(download.take());
             let _ = control.cancel(c2_wire::rpc::CancelCause::Consumer);
             let _ = stream.completion().await;
             Err(error)

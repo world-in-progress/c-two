@@ -2254,7 +2254,12 @@ async fn abandoned_mid_poll_refunds_window_before_blocked_cleanup() {
     drop(body);
     drop(release_progress_tx);
     progress_holder.join().unwrap();
-    gate.entered.wait();
+    let entered_gate = gate.clone();
+    bounded(tokio::task::spawn_blocking(move || {
+        entered_gate.entered.wait();
+    }))
+    .await
+    .unwrap();
     assert_eq!(fixture.observed.finished.load(Ordering::SeqCst), 0);
     assert_eq!(
         fixture
@@ -2749,4 +2754,94 @@ async fn relay_unary_upstream_has_one_open_one_call_end_no_credit() {
     assert_eq!(frames[0].0, false);
     assert_eq!(frames[0].2, RpcRecordKind::Open);
     assert_eq!(frames[1], (true, frames[0].1, RpcRecordKind::CallEnd));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abandoned_before_stream_headers_refunds_download_window_during_blocked_cleanup() {
+    use tokio_util::sync::CancellationToken;
+
+    let fixture = Fixture::start(16 * 1024).await;
+    let gate = Arc::new(FinishGate {
+        entered: std::sync::Barrier::new(2),
+        release: std::sync::Barrier::new(2),
+    });
+    let progress_locked = Arc::new(std::sync::Barrier::new(2));
+    let (release_progress_tx, release_progress_rx) = std::sync::mpsc::channel::<()>();
+    let observed_for_progress = fixture.observed.clone();
+    let progress_locked_thread = progress_locked.clone();
+    let progress_holder = std::thread::spawn(move || {
+        let _guard = observed_for_progress.progress_gate.lock();
+        progress_locked_thread.wait();
+        let _ = release_progress_rx.recv();
+    });
+    progress_locked.wait();
+
+    let mut client = IpcClient::with_endpoint(fixture.server.local_endpoint().clone()).unwrap();
+    bounded(client.connect()).await.unwrap();
+    let expected = c2_contract::ExpectedRouteContract {
+        route_name: fixture.entry.name.clone(),
+        crm_ns: fixture.entry.crm_ns.clone(),
+        crm_name: fixture.entry.crm_name.clone(),
+        crm_ver: fixture.entry.crm_ver.clone(),
+        abi_hash: fixture.entry.abi_hash.clone(),
+        signature_hash: fixture.entry.signature_hash.clone(),
+    };
+    let binding = bounded(client.acquire_route(&expected)).await.unwrap();
+    let budget = fixture.state.forwarding.budget().clone();
+    let upload = budget.try_reserve_memory(8).unwrap();
+    let download_bytes = download_window(fixture.budget_bytes, 8);
+    let mut download = Some(budget.try_reserve_memory(download_bytes).unwrap());
+    let stream = bounded(client.forward_stream_bound_sized_phased(
+        &binding,
+        "echo",
+        8,
+        futures::stream::iter([Ok::<Vec<u8>, std::io::Error>(
+            [2_u32.to_le_bytes(), 8192_u32.to_le_bytes()].concat(),
+        )]),
+        upload,
+        &CallMetadata::empty(),
+    ))
+    .await
+    .unwrap();
+    bounded(async {
+        while fixture.observed.opened.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    *fixture.observed.finish_gate.lock() = Some(gate.clone());
+    let release = ReleaseFinish(gate.clone());
+    let cancelled = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    cancelled.cancel();
+
+    let finish_task = tokio::spawn(async move {
+        let outcome =
+            super::router::finish_stream_upload(stream, &mut download, &cancelled, &shutdown).await;
+        assert!(
+            matches!(outcome, Ok(super::router::StreamUploadOutcome::Abandoned)),
+            "cancelled pre-header stream must report Abandoned"
+        );
+        assert!(download.is_none());
+    });
+    drop(release_progress_tx);
+    progress_holder.join().unwrap();
+    let entered_gate = gate.clone();
+    bounded(tokio::task::spawn_blocking(move || {
+        entered_gate.entered.wait();
+    }))
+    .await
+    .unwrap();
+    assert_eq!(fixture.observed.finished.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        budget.snapshot().memory.used_bytes,
+        0,
+        "pre-header abandonment must refund both upload and download windows before blocked cleanup"
+    );
+    drop(release);
+    bounded(finish_task).await.unwrap();
+    assert_eq!(fixture.observed.finished.load(Ordering::SeqCst), 1);
+    assert_eq!(budget.snapshot().memory.used_bytes, 0);
+    client.close_shared().await;
+    fixture.stop().await;
 }
