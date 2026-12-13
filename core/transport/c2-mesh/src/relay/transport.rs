@@ -24,7 +24,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-use super::iroh_transport::AuthenticatedIrohPeer;
+use super::iroh_transport::{AuthenticatedIrohPeer, JoinCleanup, RETIRE_CONTROL};
 use super::stream_control::ResponseStreamControl;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -616,10 +616,12 @@ impl IrohQuicBiStream {
         recv: RecvStream,
         app: Router,
         peer: AuthenticatedIrohPeer,
+        data: bool,
     ) {
         let control = Arc::<ResponseStreamControl>::default();
         let mut io = Self::new(send, recv, Some(control.clone()));
         let peer_stopped = io.send.stopped();
+        let reset = std::sync::OnceLock::new();
         enum StreamEnd {
             Evicted,
             PeerStopped,
@@ -627,6 +629,7 @@ impl IrohQuicBiStream {
         }
         let run = {
             let request_control = control.clone();
+            let reset = &reset;
             let service =
                 hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
                     let mut request = request.map(Body::new);
@@ -635,7 +638,19 @@ impl IrohQuicBiStream {
                     extensions.insert(ListenerSurface::IrohMesh);
                     extensions.insert(TransportKind::IrohHttp1);
                     extensions.insert(request_control.clone());
-                    app.clone().oneshot(request)
+                    let response = app.clone().oneshot(request);
+                    async move {
+                        let mut response = response.await?;
+                        if let Some(cleanup) =
+                            response.extensions_mut().remove::<Arc<JoinCleanup>>()
+                        {
+                            response
+                                .headers_mut()
+                                .insert(RETIRE_CONTROL, http::HeaderValue::from_static("1"));
+                            let _ = reset.set(cleanup);
+                        }
+                        Ok::<_, std::convert::Infallible>(response)
+                    }
                 });
             // Response production may be asleep waiting on a Body. Wake and
             // reset the send half even if Hyper is not polling socket writes.
@@ -649,20 +664,30 @@ impl IrohQuicBiStream {
                 _ = peer_stopped => StreamEnd::PeerStopped,
             }
         };
-        match run {
+        let sent = match run {
             StreamEnd::Evicted => {
                 io.evict();
+                false
             }
-            StreamEnd::Http(Ok(())) => {
-                let _ = io.finish_send();
+            StreamEnd::Http(Ok(())) => io.finish_send().is_ok(),
+            StreamEnd::Http(Err(_)) => {
+                tracing::debug!("iroh HTTP stream ended");
+                false
             }
-            StreamEnd::Http(Err(error)) => {
-                tracing::debug!(%error, "iroh HTTP stream ended");
-            }
-            StreamEnd::PeerStopped => {}
-        }
+            StreamEnd::PeerStopped => false,
+        };
         // Send the response FIN before stopping any unread request bytes.
         let _ = io.recv.stop(VarInt::from_u32(0));
+        if let Some(cleanup) = reset.into_inner() {
+            if sent {
+                let _ = tokio::time::timeout(Duration::from_secs(2), io.send.stopped()).await;
+            }
+            cleanup.after_reply().await;
+        } else if data && sent {
+            // An accepted data stream owns the connection until the reply is
+            // acknowledged or the peer stops it. Never cut off a buffered reply.
+            let _ = io.send.stopped().await;
+        }
     }
 
     fn evict(&mut self) -> io::Error {

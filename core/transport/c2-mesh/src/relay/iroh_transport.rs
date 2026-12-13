@@ -1,5 +1,9 @@
 //! End-to-end mesh connections over direct QUIC or a private iroh bridge.
 
+mod session;
+pub(super) use session::JoinCleanup;
+use session::{AdmittedConnection, ConnectionUse, PeerSession};
+
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -80,13 +84,32 @@ pub struct AuthenticatedIrohPeer {
     pub connection_id: usize,
 }
 
-type LaneCell = Arc<tokio::sync::Mutex<Option<Connection>>>;
-type ActiveConnections = HashMap<EndpointId, HashMap<usize, WeakConnectionHandle>>;
+// This HTTP response-only hint lets the joining side stop reusing its
+// control lane before the QUIC close arrives. The Mesh 11 envelopes are
+// unchanged. A peer that ignores it still receives a complete join response.
+pub(super) const RETIRE_CONTROL: &str = "x-c2-mesh-retire-control";
+
+#[derive(Default)]
+struct Lane {
+    dial: Arc<tokio::sync::Mutex<()>>,
+    cached: Option<Connection>,
+    joined: bool,
+}
+
+type ActiveConnections = HashMap<EndpointId, HashMap<usize, AdmittedConnection>>;
 
 pub struct IrohMeshTransport {
     endpoint: Arc<Endpoint>,
     auth: Arc<MeshAuth>,
-    lanes: Mutex<HashMap<(EndpointId, MeshLane), LaneCell>>,
+    #[cfg(test)]
+    pause_dial: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<Connection>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    #[cfg(test)]
+    close_before_open: Mutex<Option<usize>>,
 }
 
 #[derive(Default)]
@@ -104,6 +127,7 @@ pub(super) struct PreparedIrohRequest {
     sender: SendRequest<Body>,
     request: Request<Body>,
     driver: AbortOnDropHandle<()>,
+    join_lane: Option<Box<(Arc<MeshAuth>, Connection)>>,
 }
 
 impl PreparedIrohRequest {
@@ -120,6 +144,12 @@ impl PreparedIrohRequest {
                     PeerRequestError::after_dispatch(error.error())
                 }
             })?;
+            if let Some(join) = self.join_lane
+                && response.status() == http::StatusCode::OK
+            {
+                let (auth, conn) = *join;
+                auth.join_accepted(&conn, response.headers().contains_key(RETIRE_CONTROL));
+            }
             Ok(response.map(|body| {
                 Body::new(MeshResponseBody {
                     body,
@@ -193,7 +223,10 @@ impl IrohMeshTransport {
         Ok(Self {
             endpoint,
             auth,
-            lanes: Mutex::default(),
+            #[cfg(test)]
+            pause_dial: Mutex::default(),
+            #[cfg(test)]
+            close_before_open: Mutex::default(),
         })
     }
 
@@ -216,12 +249,14 @@ impl IrohMeshTransport {
             .remove(&endpoint_id)
             .into_iter()
             .flat_map(HashMap::into_values)
-            .filter_map(|conn| conn.upgrade())
+            .filter_map(|conn| conn.handle.upgrade())
             .collect();
         self.auth.attempts.lock().remove(&endpoint_id);
-        let mut lanes = self.lanes.lock();
-        lanes.remove(&(endpoint_id, MeshLane::Control));
-        lanes.remove(&(endpoint_id, MeshLane::Data));
+        if let Some(session) = state.sessions.remove(&endpoint_id) {
+            session.superseded.cancel();
+        }
+        state.lanes.remove(&(endpoint_id, MeshLane::Control));
+        state.lanes.remove(&(endpoint_id, MeshLane::Data));
         RevokedPeerConnections(connections)
     }
 
@@ -246,7 +281,7 @@ impl IrohMeshTransport {
             state
                 .connections
                 .get(&endpoint_id)
-                .map(|conns| conns.values().cloned().collect())
+                .map(|conns| conns.values().map(|entry| entry.handle.clone()).collect())
                 .unwrap_or_default()
         };
         let mut diagnostics = Vec::with_capacity(handles.len());
@@ -309,23 +344,76 @@ impl IrohMeshTransport {
         &self,
         lane: MeshLane,
         addr: &EndpointAddr,
-    ) -> Result<Connection, MeshError> {
-        let cell = self
-            .lanes
-            .lock()
-            .entry((addr.id, lane))
-            .or_default()
-            .clone();
-        let mut current = cell.lock().await;
-        if let Some(conn) = current.take() {
-            if conn.close_reason().is_none() {
-                *current = Some(conn.clone());
-                return Ok(conn);
+    ) -> Result<ConnectionUse, MeshError> {
+        let key = (addr.id, lane);
+        let (generation, superseded, resetting, dial) = {
+            let mut state = self.auth.state.lock();
+            let session = state.sessions.entry(addr.id).or_default();
+            (
+                session.generation,
+                session.superseded.clone(),
+                session.resetting.clone(),
+                state.lanes.entry(key).or_default().dial.clone(),
+            )
+        };
+        let stale = "mesh connection superseded before dispatch";
+        let _dial = tokio::select! {
+            biased;
+            _ = superseded.cancelled() => return Err(stale.into()),
+            guard = async {
+                if let Some(ready) = resetting { ready.cancelled().await; }
+                dial.lock().await
+            } => guard,
+        };
+        {
+            let mut state = self.auth.state.lock();
+            if superseded.is_cancelled() {
+                return Err(stale.into());
+            }
+            let slot = state
+                .lanes
+                .get(&key)
+                .filter(|slot| Arc::ptr_eq(&slot.dial, &dial))
+                .ok_or(stale)?;
+            if let Some(conn) = slot.cached.clone()
+                && conn.close_reason().is_none()
+            {
+                return ConnectionUse::acquire(&self.auth, &mut state, conn, true)
+                    .ok_or_else(|| stale.into());
             }
         }
-        let conn = self.endpoint.connect(addr.clone(), lane.alpn()).await?;
-        *current = Some(conn.clone());
-        Ok(conn)
+        let conn = tokio::select! {
+            biased;
+            _ = superseded.cancelled() => return Err(stale.into()),
+            result = self.endpoint.connect(addr.clone(), lane.alpn()) => result?,
+        };
+        #[cfg(test)]
+        {
+            let pause = self.pause_dial.lock().take();
+            if let Some((entered, resume)) = pause {
+                entered.send(conn.clone()).unwrap();
+                resume.await.unwrap();
+            }
+        }
+        let mut state = self.auth.state.lock();
+        if !state
+            .sessions
+            .get(&addr.id)
+            .is_some_and(|s| s.generation == generation)
+            || !state
+                .lanes
+                .get(&key)
+                .is_some_and(|slot| Arc::ptr_eq(&slot.dial, &dial))
+        {
+            drop(state);
+            conn.close(AUTH_OK, b"superseded mesh dial");
+            return Err(stale.into());
+        }
+        let lease = ConnectionUse::acquire(&self.auth, &mut state, conn, false).ok_or(stale)?;
+        let slot = state.lanes.get_mut(&key).unwrap();
+        slot.cached = Some(lease.conn.clone());
+        slot.joined = false;
+        Ok(lease)
     }
 
     /// Open a lane stream and set up HTTP without submitting the request.
@@ -335,14 +423,34 @@ impl IrohMeshTransport {
         remote_addr: &EndpointAddr,
         mut request: Request<Body>,
     ) -> Result<PreparedIrohRequest, PeerRequestError> {
-        let conn = self
+        let mut conn = self
             .connection(lane, remote_addr)
             .await
             .map_err(PeerRequestError::before_dispatch)?;
-        let (send, recv) = conn
-            .open_bi()
-            .await
-            .map_err(PeerRequestError::before_dispatch)?;
+        #[cfg(test)]
+        if self
+            .close_before_open
+            .lock()
+            .take_if(|id| *id == conn.stable_id())
+            .is_some()
+        {
+            conn.close(AUTH_OK, b"closed before open");
+        }
+        // No HTTP request has been submitted. Only retry a provably closed
+        // cache hit, once, and never evict a concurrently published replacement.
+        let (send, recv) = match conn.open_bi().await {
+            Err(_) if conn.cached && conn.close_reason().is_some() => {
+                self.auth.evict(conn.peer(), lane);
+                conn = self
+                    .connection(lane, remote_addr)
+                    .await
+                    .map_err(PeerRequestError::before_dispatch)?;
+                conn.open_bi()
+                    .await
+                    .map_err(PeerRequestError::before_dispatch)?
+            }
+            result => result.map_err(PeerRequestError::before_dispatch)?,
+        };
         request
             .headers_mut()
             .entry(http::header::HOST)
@@ -352,6 +460,8 @@ impl IrohMeshTransport {
         ))
         .await
         .map_err(PeerRequestError::before_dispatch)?;
+        let join_lane = (lane == MeshLane::Control && request.uri().path() == "/_peer/join")
+            .then(|| Box::new((self.auth.clone(), conn.conn.clone())));
         let driver = AbortOnDropHandle::new(tokio::spawn(async move {
             // Keep the QUIC connection live for the entire response even if
             // the transport removes its cached lane.
@@ -366,6 +476,7 @@ impl IrohMeshTransport {
             sender,
             request,
             driver,
+            join_lane,
         })
     }
 
@@ -403,8 +514,8 @@ impl IrohMeshTransport {
                         };
                         match connection.alpn() {
                             MESH_AUTH_ALPN => auth.serve_auth(&connection).await,
-                            MESH_CTRL_ALPN => serve_connection(connection, control).await,
-                            MESH_DATA_ALPN => serve_connection(connection, data).await,
+                            MESH_CTRL_ALPN => serve_connection(connection, control, auth).await,
+                            MESH_DATA_ALPN => serve_connection(connection, data, auth).await,
                             _ => unreachable!("mesh ALPNs are fixed at bind time"),
                         }
                     });
@@ -413,7 +524,11 @@ impl IrohMeshTransport {
         }
         self.endpoint.close().await;
         connections.join_all().await;
-        self.lanes.lock().clear();
+        let mut state = self.auth.state.lock();
+        for session in state.sessions.values() {
+            session.superseded.cancel();
+        }
+        state.lanes.clear();
     }
 }
 
@@ -472,7 +587,7 @@ impl http_body::Body for MeshResponseBody {
     }
 }
 
-async fn serve_connection(connection: Connection, app: Router) {
+async fn serve_connection(connection: Connection, app: Router, auth: Arc<MeshAuth>) {
     let peer = AuthenticatedIrohPeer {
         endpoint_id: connection.remote_id(),
         connection_id: connection.stable_id(),
@@ -483,7 +598,19 @@ async fn serve_connection(connection: Connection, app: Router) {
             _ = streams.join_next(), if !streams.is_empty() => {}
             stream = connection.accept_bi() => {
                 let Ok((send, recv)) = stream else { break; };
-                streams.spawn(IrohQuicBiStream::serve(send, recv, app.clone(), peer));
+                let lease = if connection.alpn() == MESH_DATA_ALPN {
+                    let Some(lease) = ConnectionUse::acquire(&auth, &mut auth.state.lock(), connection.clone(), false) else {
+                        continue;
+                    };
+                    Some(lease)
+                } else {
+                    None
+                };
+                let app = app.clone();
+                streams.spawn(async move {
+                    IrohQuicBiStream::serve(send, recv, app, peer, lease.is_some()).await;
+                    drop(lease);
+                });
             }
         }
     }
@@ -546,6 +673,8 @@ struct MeshAuth {
 struct MeshAuthState {
     grants: HashMap<EndpointId, Instant>,
     connections: ActiveConnections,
+    sessions: HashMap<EndpointId, PeerSession>,
+    lanes: HashMap<(EndpointId, MeshLane), Lane>,
     in_flight_auth: HashMap<EndpointId, HashSet<u64>>,
     next_auth_id: u64,
 }
@@ -618,6 +747,42 @@ fn responder_proof_delivered(stopped: Result<Option<VarInt>, StoppedError>) -> b
 }
 
 impl MeshAuth {
+    fn join_accepted(&self, conn: &Connection, retiring: bool) {
+        let mut state = self.state.lock();
+        let peer = conn.remote_id();
+        let Some(control) = state.lanes.get_mut(&(peer, MeshLane::Control)) else {
+            return;
+        };
+        if !control
+            .cached
+            .as_ref()
+            .is_some_and(|current| current.stable_id() == conn.stable_id())
+        {
+            return;
+        }
+        if retiring {
+            control.cached = None;
+        }
+        // The receiver retires our old inbound data connection on the first
+        // join on this control connection. Do not open more streams on it
+        // while its existing replies are finishing in the other direction.
+        if !control.joined {
+            control.joined = true;
+            state.lanes.remove(&(peer, MeshLane::Data));
+        }
+    }
+
+    fn evict(&self, peer: AuthenticatedIrohPeer, lane: MeshLane) {
+        if let Some(slot) = self.state.lock().lanes.get_mut(&(peer.endpoint_id, lane))
+            && slot
+                .cached
+                .as_ref()
+                .is_some_and(|conn| conn.stable_id() == peer.connection_id)
+        {
+            slot.cached = None;
+        }
+    }
+
     fn new(secret: &[u8]) -> Self {
         Self {
             endpoint: OnceLock::new(),
@@ -676,7 +841,11 @@ impl MeshAuth {
             .lock()
             .connections
             .get(&peer.endpoint_id)
-            .is_some_and(|connections| connections.contains_key(&peer.connection_id))
+            .is_some_and(|connections| {
+                connections
+                    .get(&peer.connection_id)
+                    .is_some_and(|entry| !entry.retired)
+            })
     }
 
     fn admit(self: &Arc<Self>, conn: &Connection) -> bool {
@@ -692,13 +861,18 @@ impl MeshAuth {
                 .connections
                 .entry(peer)
                 .or_default()
-                .insert(id, handle.clone());
+                .insert(id, AdmittedConnection::new(handle.clone()));
         }
         let auth = Arc::downgrade(self);
         tokio::spawn(async move {
             handle.closed().await;
             if let Some(auth) = auth.upgrade() {
                 let mut state = auth.state.lock();
+                if let Some(session) = state.sessions.get_mut(&peer)
+                    && session.last_join_connection_id == Some(id)
+                {
+                    session.last_join_connection_id = None;
+                }
                 if let std::collections::hash_map::Entry::Occupied(mut entry) =
                     state.connections.entry(peer)
                 {

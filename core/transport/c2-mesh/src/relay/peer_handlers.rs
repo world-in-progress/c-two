@@ -41,6 +41,11 @@ impl FromRequest<Arc<RelayState>> for PeerRequest {
             relay_id: &envelope.sender_relay_id,
             endpoint_id: peer.map(|peer| peer.endpoint_id),
         };
+        if matches!(envelope.message, PeerMessage::DigestExchange { .. })
+            && !state.with_route_table(|table| table.matches_sender(sender, true))
+        {
+            state.join_sync.wait_for_join(sender).await;
+        }
         if !join
             && peer.is_some()
             && !state.with_route_table(|table| table.matches_sender(sender, false))
@@ -163,11 +168,16 @@ pub(super) async fn handle_peer_join(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let mut cleanup = None;
     let joined = state.with_route_table_mut(|table| {
         if peer.is_some_and(|peer| !state.is_peer_connection_active(peer)) {
             return None;
         }
-        Some(table.record_peer_join(relay_id.clone(), address.clone()))
+        let accepted = table.record_peer_join(relay_id.clone(), address.clone());
+        if accepted && let Some(peer) = peer {
+            cleanup = state.peer_client().iroh()?.accept_join(peer);
+        }
+        Some(accepted)
     });
     match joined {
         Some(true) => {}
@@ -175,13 +185,19 @@ pub(super) async fn handle_peer_join(
             tracing::warn!(
                 relay_id = %relay_id,
                 target = %address.display_target(),
-                "rejected peer join: relay_id is already bound to a different endpoint identity (run `c3 registry force-leave` to retire the old peer)"
+                "rejected peer join: relay_id is already bound to a different endpoint identity (retire the unreachable peer with `c3 registry force-leave <relay_id> --relay <local_control_url>` or local `POST /_admin/force-leave`)"
             );
             return StatusCode::FORBIDDEN.into_response();
         }
         None => return StatusCode::FORBIDDEN.into_response(),
     }
-    Json(current_full_sync_envelope(&state)).into_response()
+    let reset = cleanup.and_then(|cleanup| cleanup.close_old());
+    let mut reply = Json(current_full_sync_envelope(&state)).into_response();
+    if let Some(reset) = reset {
+        reply.extensions_mut().insert(reset);
+    }
+    state.join_sync.request(relay_id);
+    reply
 }
 
 /// GET /_peer/sync — return full route table + peer list
