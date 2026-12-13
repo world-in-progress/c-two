@@ -143,8 +143,10 @@ async fn cold_mesh_lane_reauthenticates_after_remote_restart() {
     assert!(a.transport.auth.state.lock().has_valid_grant(b_id));
     assert!(
         !a.transport
-            .lanes
+            .auth
+            .state
             .lock()
+            .lanes
             .contains_key(&(b_id, MeshLane::Control))
     );
     b.done().await;
@@ -1204,7 +1206,14 @@ async fn peer_leave_and_force_leave_revoke_mesh_grants_and_close_connections() {
         assert!(!state.has_peer(peer_id), "{removal}");
         assert!(!mesh.auth.state.lock().has_valid_grant(peer_address.id));
         for lane in [MeshLane::Control, MeshLane::Data] {
-            assert!(!mesh.lanes.lock().contains_key(&(peer_address.id, lane)));
+            assert!(
+                !mesh
+                    .auth
+                    .state
+                    .lock()
+                    .lanes
+                    .contains_key(&(peer_address.id, lane))
+            );
         }
         wait_for_connections(mesh, peer_address.id, 0).await;
         wait_for_connections(&peer.transport, address.id, 0).await;
@@ -1275,8 +1284,10 @@ async fn detached_join_is_refused_and_delayed_close_preserves_a_fresh_join() {
 
         // Retain the old connection and open a new authenticated lane.
         peer.transport
-            .lanes
+            .auth
+            .state
             .lock()
+            .lanes
             .remove(&(address.id, MeshLane::Control));
         assert_eq!(
             mesh_peer_request(&peer, &address, "/_peer/join", &join)
@@ -1784,7 +1795,7 @@ async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_pe
     let outbound_data = bounded(mesh.connection(MeshLane::Data, &peer_addr))
         .await
         .unwrap();
-    wait_for_connections(mesh, peer_addr.id, 3).await;
+    wait_for_connections(mesh, peer_addr.id, 4).await;
 
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let raw: serde_json::Value = bounded(async {
@@ -1801,7 +1812,10 @@ async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_pe
     assert_eq!(views.len(), 1);
     let view = &views[0];
     assert_eq!(view.relay_id, "relay-peer");
-    assert_eq!(view.connections.len(), 3);
+    assert_eq!(view.connections.len(), 4);
+    assert!(view.connections.iter().any(|conn| {
+        conn.lane == PeerConnectionLane::Control && conn.side == PeerConnectionSide::Initiator
+    }));
     assert!(
         view.connections
             .windows(2)
@@ -1848,7 +1862,7 @@ async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_pe
             .unwrap()
     })
     .await;
-    assert_eq!(views_after_close[0].connections.len(), 2);
+    assert_eq!(views_after_close[0].connections.len(), 3);
     assert!(
         views_after_close[0]
             .connections
@@ -1924,3 +1938,6 @@ fn mesh_quic_windows_scale_with_budget_and_stay_bounded() {
         (4 * 1024 * 1024, 32 * 1024 * 1024)
     );
 }
+
+#[path = "rejoin_tests.rs"]
+mod rejoin_tests;

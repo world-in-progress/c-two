@@ -88,6 +88,7 @@ type TestPause = (
 );
 
 pub struct RelayState {
+    pub(super) join_sync: super::background::JoinSync,
     route_table: RwLock<RouteTable>,
     conn_pool: ConnectionPool,
     upstream_controls: RwLock<UpstreamControls>,
@@ -273,6 +274,7 @@ impl RelayState {
             .is_ok_and(|default| default == endpoint_context);
         Self {
             route_table: RwLock::new(RouteTable::new(config.relay_id.clone())),
+            join_sync: Default::default(),
             conn_pool: ConnectionPool::with_owner_lease_duration(Some(owner_idle_timeout)),
             upstream_controls: RwLock::new(UpstreamControls::default()),
             #[cfg(test)]

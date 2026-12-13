@@ -1,8 +1,7 @@
-//! Periodic background tasks for relay mesh protocol.
-//!
-//! Five loops: heartbeat, failure detection, anti-entropy,
-//! dead-peer probe, and seed retry. All respect CancellationToken
-//! for clean shutdown.
+//! Periodic mesh maintenance and join-triggered synchronization.
+
+mod join_sync;
+pub(super) use join_sync::JoinSync;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +24,7 @@ pub fn spawn_background_tasks(
     state: Arc<RelayState>,
     cancel: CancellationToken,
 ) -> Vec<JoinHandle<()>> {
-    let mut handles = Vec::new();
+    let mut handles = vec![tokio::spawn(JoinSync::run(state.clone(), cancel.clone()))];
     let config = state.config();
 
     if !config.heartbeat_interval.is_zero() {
@@ -258,6 +257,7 @@ async fn request_join(state: &RelayState, address: &PeerAddress) -> Option<Valid
 
 /// Re-establish membership with a dead peer before applying its digest.
 async fn recover_dead_peer(state: &RelayState, relay_id: &str, address: &PeerAddress) {
+    let joining = state.join_sync.begin(address, Some(relay_id));
     let Some(snapshot) = request_join(state, address).await else {
         return;
     };
@@ -268,6 +268,7 @@ async fn recover_dead_peer(state: &RelayState, relay_id: &str, address: &PeerAdd
             .any(|peer| matches_recovered_peer(peer, relay_id, address));
     if accepted && state.with_route_table_mut(|rt| rt.record_peer_probe_success(relay_id, address))
     {
+        drop(joining);
         exchange_digest(state, relay_id, address).await;
     }
 }
@@ -322,10 +323,11 @@ fn seed_address(seed: &str, bridge_url: Option<&str>) -> Option<PeerAddress> {
 }
 
 async fn join_seed(state: &RelayState, address: &PeerAddress) -> bool {
+    let joining = state.join_sync.begin(address, None);
     let Some(snapshot) = request_join(state, address).await else {
         return false;
     };
-    let sender_relay_id = snapshot.sender_relay_id();
+    let sender_relay_id = snapshot.sender_relay_id().to_owned();
     if sender_relay_id == state.relay_id()
         || !snapshot.peers().iter().any(|peer| {
             peer.status == PeerStatus::Alive
@@ -337,9 +339,12 @@ async fn join_seed(state: &RelayState, address: &PeerAddress) -> bool {
         return false;
     }
 
-    state
-        .disseminator()
-        .broadcast(join_envelope(state), &state.list_peers());
+    drop(joining);
+    // The seed has accepted this exact join. Sending it again on a
+    // replacement control connection would retire the lanes it just opened.
+    let mut peers = state.list_peers();
+    peers.retain(|peer| peer.relay_id != sender_relay_id);
+    state.disseminator().broadcast(join_envelope(state), &peers);
     true
 }
 
@@ -619,3 +624,6 @@ mod tests {
         task.await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod join_tests;

@@ -378,9 +378,12 @@ dependencies = [
  "assert_cmd",
  "c2-config",
  "c2-mesh",
+ "c2-server",
  "clap",
  "ctrlc",
  "predicates",
+ "reqwest 0.12.28",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing-subscriber",
@@ -537,6 +540,24 @@ dependencies = [
  "url",
  "uuid",
  "zstd",
+]
+
+[[package]]
+name = "c2-server"
+version = "0.1.0"
+dependencies = [
+ "c2-config",
+ "c2-contract",
+ "c2-error",
+ "c2-local",
+ "c2-mem",
+ "c2-wire",
+ "futures-executor",
+ "parking_lot",
+ "sha2",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
