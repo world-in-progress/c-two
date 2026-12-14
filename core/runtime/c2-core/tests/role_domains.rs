@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use c2_contract::{ContractRelease, MethodAccess};
 use c2_core::{
@@ -156,7 +156,17 @@ fn saturated_inbound_runtime_can_call_downstream_from_its_resource_worker() {
     let request = vec![7; PAYLOAD];
     assert_eq!(upstream.call_owned("echo", &request).unwrap(), request);
     assert_eq!(b.call_execution_snapshot().client.used_operations, Some(0));
-    assert_eq!(b.call_execution_snapshot().server.used_operations, Some(0));
+    // The upstream call returns as soon as the IPC reply frame arrives; wait
+    // briefly for `b`'s server worker to drop its operation slot after flush.
+    let settle_deadline = Instant::now() + WAIT;
+    while b.call_execution_snapshot().server.used_operations != Some(0) {
+        assert!(
+            Instant::now() < settle_deadline,
+            "server call execution slot did not settle after reply: {:?}",
+            b.call_execution_snapshot().server
+        );
+        std::thread::yield_now();
+    }
     assert!(!c.client_config_frozen());
 }
 
