@@ -1188,6 +1188,7 @@ mod tests {
         let validated = ValidatedFullSync::try_from(FullSyncEnvelope {
             protocol_version: PROTOCOL_VERSION,
             sender_relay_id: "relay-seed".into(),
+            sender_instance_id: "b".repeat(32),
             snapshot: FullSyncSnapshot::from_internal(snapshot),
         })?;
         table.merge_validated_snapshot(validated);

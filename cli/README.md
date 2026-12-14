@@ -2,7 +2,7 @@
 
 C3 **0.8.0** accompanies C-Two **0.12.x**, sharing its IPC 17, SHM 4, C/FFI ABI 9, relay mesh 7, Unix namespace format 3 and endpoint maintenance behavior. See the [0.12.0 release notes](../docs/releases/0.12.0.md).
 
-Current source builds use IPC 18, C/FFI ABI 10 and relay mesh 11. Build and run relay and bridge services with [C-Two Compact Conduit](../conduit/README.md).
+Current source builds use IPC 18, C/FFI ABI 10 and relay mesh 12. Build and run relay and bridge services with [C-Two Compact Conduit](../conduit/README.md).
 
 Python does not own CLI behavior; do not add command behavior under `sdk/python/src/c_two`. `cli/` contains the Rust crate for `c3`, the native C-Two command-line interface. It generates contract bindings, maintains local endpoints and inspects relay registry state.
 

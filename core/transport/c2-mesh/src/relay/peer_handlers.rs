@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::{
     Json,
-    extract::{FromRequest, Request, State},
+    extract::{FromRequest, Request, State, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -33,7 +33,10 @@ impl FromRequest<Arc<RelayState>> for PeerRequest {
         let join = request.uri().path() == "/_peer/join";
         let Json(envelope) = Json::<PeerEnvelope>::from_request(request, state)
             .await
-            .map_err(IntoResponse::into_response)?;
+            .map_err(|error| match error {
+                JsonRejection::JsonDataError(_) if join => StatusCode::BAD_REQUEST.into_response(),
+                other => other.into_response(),
+            })?;
         if envelope.protocol_version != PROTOCOL_VERSION {
             return Err(StatusCode::BAD_REQUEST.into_response());
         }
@@ -76,6 +79,7 @@ fn current_full_sync_envelope(state: &RelayState) -> FullSyncEnvelope {
     FullSyncEnvelope {
         protocol_version: PROTOCOL_VERSION,
         sender_relay_id: state.relay_id().to_string(),
+        sender_instance_id: state.instance_id().to_string(),
         snapshot: FullSyncSnapshot::from_internal(snapshot),
     }
 }
@@ -156,10 +160,18 @@ pub(super) async fn handle_peer_join(
     if envelope.protocol_version != PROTOCOL_VERSION {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let PeerMessage::RelayJoin { relay_id, address } = envelope.message else {
+    let PeerMessage::RelayJoin {
+        relay_id,
+        instance_id,
+        address,
+    } = envelope.message
+    else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if !valid_peer_relay_id(&relay_id) || !valid_mesh_peer_address(&address) {
+    if !valid_peer_relay_id(&relay_id)
+        || !valid_relay_instance_id(&instance_id)
+        || !valid_mesh_peer_address(&address)
+    {
         return StatusCode::BAD_REQUEST.into_response();
     }
     if relay_id != envelope.sender_relay_id
@@ -175,7 +187,7 @@ pub(super) async fn handle_peer_join(
         }
         let accepted = table.record_peer_join(relay_id.clone(), address.clone());
         if accepted && let Some(peer) = peer {
-            cleanup = state.peer_client().iroh()?.accept_join(peer);
+            cleanup = state.peer_client().iroh()?.accept_join(peer, &instance_id);
         }
         Some(accepted)
     });
@@ -674,6 +686,7 @@ mod tests {
                 "relay-b",
                 PeerMessage::RelayJoin {
                     relay_id: "relay-b".into(),
+                    instance_id: "a".repeat(32),
                     address: PeerAddress::http("http://relay-b:8080"),
                 },
             );
@@ -697,6 +710,7 @@ mod tests {
             "relay-b",
             PeerMessage::RelayJoin {
                 relay_id: "relay-b".into(),
+                instance_id: "a".repeat(32),
                 address: PeerAddress::http("http://relay-b-new:8080"),
             },
         );
@@ -751,6 +765,7 @@ mod tests {
             "relay-b",
             PeerMessage::RelayJoin {
                 relay_id: "relay-b".into(),
+                instance_id: "a".repeat(32),
                 address: PeerAddress::http("http://relay-b-new:8080"),
             },
         );
@@ -1020,6 +1035,7 @@ mod tests {
             "relay-b",
             PeerMessage::RelayJoin {
                 relay_id: "relay-c".into(),
+                instance_id: "a".repeat(32),
                 address: PeerAddress::http("http://relay-c:8080"),
             },
         );
@@ -1043,6 +1059,7 @@ mod tests {
                 sender,
                 PeerMessage::RelayJoin {
                     relay_id: relay_id.into(),
+                    instance_id: "a".repeat(32),
                     address: PeerAddress::http(url),
                 },
             );

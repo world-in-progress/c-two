@@ -5,7 +5,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -19,9 +19,13 @@ use c2_server::{
 };
 use reqwest::{Client, RequestBuilder};
 use serde_json::Value;
-use tokio::time::{sleep, timeout};
+use tokio::{
+    sync::Notify,
+    time::{sleep, timeout},
+};
 
 const WAIT: Duration = Duration::from_secs(10);
+const REJOIN_WAIT: Duration = Duration::from_secs(5);
 const ABI: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const SIGNATURE: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 const TOKEN: &str = "mesh-rejoin-test-bridge-token";
@@ -88,7 +92,11 @@ impl Drop for Process {
     }
 }
 
-struct Echo(Arc<AtomicUsize>);
+struct Echo {
+    calls: AtomicUsize,
+    held: Notify,
+    release: Mutex<mpsc::Receiver<()>>,
+}
 
 impl CrmCallback for Echo {
     fn invoke(
@@ -98,7 +106,11 @@ impl CrmCallback for Echo {
         input: Vec<u8>,
         _: Arc<ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if input == b"hold" {
+            self.held.notify_one();
+            let _ = self.release.lock().unwrap().recv();
+        }
         Ok(ResponseMeta::Inline(input))
     }
 }
@@ -134,24 +146,29 @@ fn port(view: &Value) -> Option<u16> {
         .map(|a| a.port())
 }
 
-async fn exercise(http: &Client, url: &str, old_port: Option<u16>, payload: &'static str) -> u16 {
+async fn probe_and_call(
+    http: &Client,
+    url: &str,
+    old_port: Option<u16>,
+    payload: &'static str,
+) -> u16 {
     // Poll local membership and route discovery only. A failed first remote
     // probe or call must fail the regression instead of being hidden by polling.
     let resolve = format!(
         "{url}/_resolve?route=grid&crm_ns=test.echo&crm_name=Echo&crm_ver=0.1.0&abi_hash={ABI}&signature_hash={SIGNATURE}"
     );
-    loop {
+    let port = loop {
         let view = peer(http, url).await;
-        if view["relay_id"] == "relay-b"
+        if let Some(port) = port(&view)
+            && view["relay_id"] == "relay-b"
             && view["status"] == "Alive"
-            && port(&view).is_some()
-            && port(&view) != old_port
+            && Some(port) != old_port
             && http.get(&resolve).send().await.unwrap().status() == 200
         {
-            break;
+            break port;
         }
         sleep(Duration::from_millis(20)).await;
-    }
+    };
     let probe = contract(http.get(format!("{url}/_probe?route=grid")))
         .send()
         .await
@@ -165,10 +182,14 @@ async fn exercise(http: &Client, url: &str, old_port: Option<u16>, payload: &'st
         .error_for_status()
         .unwrap();
     assert_eq!(response.bytes().await.unwrap().as_ref(), payload.as_bytes());
+    port
+}
+
+async fn wait_for_direct_lanes(http: &Client, url: &str) {
     loop {
         let view = peer(http, url).await;
-        let connections = view["connections"].as_array().unwrap();
-        if connections.iter().all(|c| !c["selected_path"].is_null())
+        if let Some(connections) = view["connections"].as_array()
+            && connections.iter().all(|c| !c["selected_path"].is_null())
             && ["control", "data"].iter().all(|lane| {
                 connections.iter().any(|c| {
                     c["lane"] == *lane
@@ -180,7 +201,7 @@ async fn exercise(http: &Client, url: &str, old_port: Option<u16>, payload: &'st
                 })
             })
         {
-            return port(&view).unwrap();
+            return;
         }
         sleep(Duration::from_millis(20)).await;
     }
@@ -210,7 +231,12 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
         )
         .unwrap(),
     );
-    let calls = Arc::new(AtomicUsize::new(0));
+    let (release, held) = mpsc::channel();
+    let echo = Arc::new(Echo {
+        calls: AtomicUsize::new(0),
+        held: Notify::new(),
+        release: Mutex::new(held),
+    });
     let route = host
         .build_route(
             RouteBuildSpec {
@@ -222,10 +248,10 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
                 signature_hash: SIGNATURE.into(),
                 method_names: vec!["echo".into()],
                 access_map: Default::default(),
-                concurrency_mode: ConcurrencyMode::ReadParallel,
+                concurrency_mode: ConcurrencyMode::Parallel,
                 limits: SchedulerLimits::default(),
             },
-            Arc::new(Echo(calls.clone())),
+            echo.clone(),
         )
         .unwrap();
     let reservation = host.reserve_route(route).await.unwrap();
@@ -267,33 +293,83 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
         (child, url, identity)
     };
     let (a, url, seed) = start("relay-a", None);
-    let (mut b, _, identity) = start("relay-b", Some(&seed));
+    let (mut b, b_url, identity) = start("relay-b", Some(&seed));
     let http = Client::builder().no_proxy().build().unwrap();
-    let old_port = timeout(
-        Duration::from_secs(20),
-        exercise(&http, &url, None, "before"),
-    )
+    let old_port = timeout(Duration::from_secs(20), async {
+        let port = probe_and_call(&http, &url, None, "before").await;
+        wait_for_direct_lanes(&http, &url).await;
+        port
+    })
     .await
     .expect("failed to warm up both direct lanes");
+    let instance_id = async |b_url: &str| {
+        let snapshot: Value = http
+            .get(format!("{b_url}/_peer/sync"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = snapshot["sender_instance_id"].as_str().unwrap();
+        assert_eq!(id.len(), 32);
+        id.to_owned()
+    };
+    let old_instance = instance_id(&b_url).await;
+    let request =
+        contract(http.post(format!("{url}/_c2/calls/call?route=grid&method=echo"))).body("hold");
+    let pending = tokio::spawn(async move {
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let error = response.json::<Value>().await.unwrap();
+        (status, error, Instant::now())
+    });
+    timeout(WAIT, echo.held.notified())
+        .await
+        .expect("call did not reach the Host through relay-b");
+    assert!(!pending.is_finished());
+
     // SIGKILL on Unix, TerminateProcess on Windows. Keep the Host and the key.
+    let started = Instant::now();
     b.child.kill().unwrap();
     assert!(!b.child.wait().unwrap().success());
     drop(b);
-    let started = Instant::now();
-    let (b, _, restarted) = start("relay-b", Some(&seed));
+    let (b, b_url, restarted) = start("relay-b", Some(&seed));
     assert_eq!(identity, restarted);
-    timeout(
-        WAIT.saturating_sub(started.elapsed()),
-        exercise(&http, &url, Some(old_port), "after"),
-    )
+    let failed = async {
+        let (status, error, ended) = pending.await.unwrap();
+        assert_eq!(status, 502, "{error}");
+        assert_eq!(
+            error["details"]["dispatch_phase"], "dispatch_uncertain",
+            "{error}"
+        );
+        assert!(ended >= started, "held call ended before the kill");
+        eprintln!(
+            "held mesh call failed in {:?}",
+            ended.duration_since(started)
+        );
+    };
+    let recovered = async {
+        probe_and_call(&http, &url, Some(old_port), "after").await;
+        eprintln!(
+            "fresh mesh probe and RPC recovered in {:?}",
+            started.elapsed()
+        );
+    };
+    timeout(REJOIN_WAIT.saturating_sub(started.elapsed()), async {
+        tokio::join!(failed, recovered)
+    })
     .await
-    .expect("probe, call and direct paths did not recover in 10 seconds");
-    assert!(started.elapsed() < WAIT);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    eprintln!(
-        "direct mesh probe, RPC and selected paths recovered in {:?}",
-        started.elapsed()
-    );
+    .expect("held call and fresh RPC did not settle within 5 seconds of the kill");
+    assert!(started.elapsed() < REJOIN_WAIT);
+    assert_ne!(old_instance, instance_id(&b_url).await);
+    assert_eq!(echo.calls.load(Ordering::SeqCst), 3);
+    timeout(WAIT, wait_for_direct_lanes(&http, &url))
+        .await
+        .expect("control and data did not select direct paths");
+    release.send(()).unwrap();
     drop((b, a, bridge));
     host.shutdown_and_wait(WAIT).await.unwrap();
     server.await.unwrap().unwrap();

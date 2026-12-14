@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::relay::authority::RouteAuthority;
+use crate::relay::iroh_transport::{PeerConnectionSnapshot, RestartedPeerConnections};
 use crate::relay::peer::{
     DigestEntry, PeerEnvelope, PeerMessage, PeerSender, ValidatedRouteStateEnvelope,
     validate_route_state_envelope,
@@ -241,23 +242,46 @@ fn join_envelope(state: &RelayState) -> PeerEnvelope {
         state.relay_id(),
         PeerMessage::RelayJoin {
             relay_id: state.relay_id().to_string(),
+            instance_id: state.instance_id().to_string(),
             address: state.local_peer_address(),
         },
     )
 }
 
-async fn request_join(state: &RelayState, address: &PeerAddress) -> Option<ValidatedFullSync> {
+async fn request_join(
+    state: &RelayState,
+    address: &PeerAddress,
+) -> Option<(ValidatedFullSync, Option<PeerConnectionSnapshot>)> {
+    let prior = state
+        .peer_client()
+        .iroh()
+        .zip(address.endpoint_id())
+        .map(|(mesh, id)| mesh.snapshot_peer_connections(id));
     let response: FullSyncEnvelope = state
         .peer_client()
         .exchange_control(address, "/_peer/join", &join_envelope(state))
         .await?;
-    ValidatedFullSync::try_from(response).ok()
+    Some((ValidatedFullSync::try_from(response).ok()?, prior))
+}
+
+fn observe_join_instance(
+    state: &RelayState,
+    instance_id: &str,
+    prior: Option<PeerConnectionSnapshot>,
+) -> RestartedPeerConnections {
+    state
+        .peer_client()
+        .iroh()
+        .zip(prior)
+        .map_or_else(RestartedPeerConnections::default, |(mesh, prior)| {
+            mesh.observe_peer_instance(instance_id, &prior)
+        })
 }
 
 /// Re-establish membership with a dead peer before applying its digest.
 async fn recover_dead_peer(state: &RelayState, relay_id: &str, address: &PeerAddress) {
     let joining = state.join_sync.begin(address, Some(relay_id));
-    let Some(snapshot) = request_join(state, address).await else {
+    let Some((snapshot, prior)) = request_join(state, address).await else {
         return;
     };
     let recovered = (snapshot.sender_relay_id() == relay_id)
@@ -274,9 +298,12 @@ async fn recover_dead_peer(state: &RelayState, relay_id: &str, address: &PeerAdd
         } else {
             address
         };
-        if state
-            .with_route_table_mut(|rt| rt.record_peer_probe_success(relay_id, verified_address))
-        {
+        let retired = state.with_route_table_mut(|rt| {
+            rt.record_peer_probe_success(relay_id, verified_address)
+                .then(|| observe_join_instance(state, snapshot.sender_instance_id(), prior))
+        });
+        if let Some(retired) = retired {
+            retired.close();
             drop(joining);
             exchange_digest(state, relay_id, verified_address).await;
         }
@@ -334,7 +361,7 @@ fn seed_address(seed: &str, bridge_url: Option<&str>) -> Option<PeerAddress> {
 
 async fn join_seed(state: &RelayState, address: &PeerAddress) -> bool {
     let joining = state.join_sync.begin(address, None);
-    let Some(snapshot) = request_join(state, address).await else {
+    let Some((snapshot, prior)) = request_join(state, address).await else {
         return false;
     };
     let sender_relay_id = snapshot.sender_relay_id().to_owned();
@@ -353,8 +380,9 @@ async fn join_seed(state: &RelayState, address: &PeerAddress) -> bool {
     if sender_relay_id == state.relay_id() {
         return false;
     }
+    let instance_id = snapshot.sender_instance_id().to_owned();
     let mut recovered_seed = None;
-    let merged = state.with_route_table_mut(|table| {
+    let retired = state.with_route_table_mut(|table| {
         let existing_non_alive = table.get_peer(&sender_relay_id).map(|peer| {
             (
                 peer.status != PeerStatus::Alive,
@@ -365,11 +393,11 @@ async fn join_seed(state: &RelayState, address: &PeerAddress) -> bool {
             // Do not let a mismatched HTTP seed overwrite or recover a locally
             // Suspect/Dead peer pinned at another address.
             if !same_as_dialed || !recovered_address.same_identity(address) {
-                return false;
+                return None;
             }
         }
         if !table.merge_validated_snapshot(snapshot) {
-            return false;
+            return None;
         }
         if matches!(existing_non_alive, Some((true, true))) {
             // Direct contact with this seed proves its own liveness without
@@ -380,11 +408,12 @@ async fn join_seed(state: &RelayState, address: &PeerAddress) -> bool {
                     .map(|peer| peer.address.clone());
             }
         }
-        true
+        Some(observe_join_instance(state, &instance_id, prior))
     });
-    if !merged {
+    let Some(retired) = retired else {
         return false;
-    }
+    };
+    retired.close();
 
     drop(joining);
     if let Some(peer_address) = recovered_seed {
@@ -479,6 +508,7 @@ mod tests {
             serde_json::json!({
                 "protocol_version": version,
                 "sender_relay_id": sender_relay_id,
+                "sender_instance_id": "b".repeat(32),
                 "snapshot": {
                     "routes": [],
                     "peers": [{

@@ -6,10 +6,20 @@ use tokio_util::sync::DropGuard;
 
 #[derive(Default)]
 pub(super) struct PeerSession {
+    pub(super) instance_id: Option<String>,
     pub(super) generation: u64,
     pub(super) last_join_connection_id: Option<usize>,
     pub(super) superseded: CancellationToken,
     pub(super) resetting: Option<CancellationToken>,
+}
+
+impl PeerSession {
+    fn observe_instance(&mut self, instance_id: &str) -> bool {
+        if self.instance_id.as_deref() == Some(instance_id) {
+            return false;
+        }
+        self.instance_id.replace(instance_id.to_owned()).is_some()
+    }
 }
 
 pub(super) struct AdmittedConnection {
@@ -100,6 +110,68 @@ pub(in crate::relay) struct JoinCleanup {
 }
 
 impl IrohMeshTransport {
+    pub(in crate::relay) fn snapshot_peer_connections(
+        &self,
+        endpoint_id: EndpointId,
+    ) -> PeerConnectionSnapshot {
+        let state = self.auth.state.lock();
+        let connections = state
+            .connections
+            .get(&endpoint_id)
+            .into_iter()
+            .flatten()
+            .map(|(&id, entry)| (id, entry.handle.clone()))
+            .collect();
+        PeerConnectionSnapshot {
+            endpoint_id,
+            instance_id: state
+                .sessions
+                .get(&endpoint_id)
+                .and_then(|session| session.instance_id.clone()),
+            connections,
+        }
+    }
+
+    /// Called when the direct join reply is committed under the route-table lock.
+    pub(in crate::relay) fn observe_peer_instance(
+        &self,
+        instance_id: &str,
+        prior: &PeerConnectionSnapshot,
+    ) -> RestartedPeerConnections {
+        let mut state = self.auth.state.lock();
+        let id = prior.endpoint_id;
+        let session = state.sessions.entry(id).or_default();
+        // A competing join may have established a different instance during
+        // this exchange. Instance IDs carry no ordering across those replies.
+        if session.instance_id.is_some() && session.instance_id != prior.instance_id {
+            return RestartedPeerConnections::default();
+        }
+        if !session.observe_instance(instance_id) {
+            return RestartedPeerConnections::default();
+        }
+
+        // The join and the reverse synchronization can each open a control
+        // connection while the join is in flight. Retire only the prior set.
+        let mut old = Vec::new();
+        if let Some(connections) = state.connections.get_mut(&id) {
+            for (key, entry) in connections {
+                if prior.connections.contains_key(key) {
+                    entry.retired = true;
+                    old.extend(entry.handle.upgrade());
+                }
+            }
+        }
+        if let Some(lane) = state.lanes.get_mut(&(id, MeshLane::Data))
+            && lane
+                .cached
+                .as_ref()
+                .is_some_and(|conn| prior.connections.contains_key(&conn.stable_id()))
+        {
+            lane.cached = None;
+        }
+        RestartedPeerConnections(old)
+    }
+
     pub(in crate::relay) async fn wait_for_join_reset(&self, id: EndpointId) {
         let wait = self
             .auth
@@ -117,7 +189,11 @@ impl IrohMeshTransport {
     }
 
     /// Called only after record_peer_join succeeds, still under its write lock.
-    pub(in crate::relay) fn accept_join(&self, peer: AuthenticatedIrohPeer) -> Option<JoinCleanup> {
+    pub(in crate::relay) fn accept_join(
+        &self,
+        peer: AuthenticatedIrohPeer,
+        instance_id: &str,
+    ) -> Option<JoinCleanup> {
         let mut state = self.auth.state.lock();
         let id = peer.endpoint_id;
         let incoming = state
@@ -130,6 +206,7 @@ impl IrohMeshTransport {
         if session.last_join_connection_id == Some(peer.connection_id) {
             return None;
         }
+        let restarted = session.observe_instance(instance_id);
         session.last_join_connection_id = Some(peer.connection_id);
         session.generation = session
             .generation
@@ -153,7 +230,7 @@ impl IrohMeshTransport {
             }
             entry.retired = true;
             if let Some(conn) = entry.handle.upgrade() {
-                if conn.alpn() == MESH_DATA_ALPN && entry.active != 0 {
+                if !restarted && conn.alpn() == MESH_DATA_ALPN && entry.active != 0 {
                     cleanup.draining.push(conn);
                 } else {
                     cleanup.old.push(conn);

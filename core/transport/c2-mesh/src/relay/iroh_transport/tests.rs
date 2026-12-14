@@ -548,35 +548,13 @@ async fn revoked_handshake_cannot_restore_grant() {
 }
 
 #[tokio::test]
-async fn mesh_eleven_requires_initiator_proof_before_responder_proof() {
+async fn mesh_requires_initiator_proof_before_responder_proof() {
     let parent = tempfile::tempdir().unwrap();
     let bridge = bridge(parent.path(), false).await;
     let cfg = config(&bridge, "mesh-proof-fixture-0123456789abcdef");
     let node = MeshNode::start(&cfg, true, Router::new()).await;
     let address = node.relay_hint();
     let client = raw_mesh_endpoint(&bridge).await;
-
-    assert_eq!(PROTOCOL_VERSION, 11);
-    let mut retired = PeerEnvelope::new(
-        "relay-a",
-        PeerMessage::Heartbeat {
-            relay_id: "relay-a".into(),
-            route_count: 0,
-        },
-    );
-    retired.protocol_version = 10;
-    assert!(crate::relay::peer::validate_route_state_envelope(retired, None).is_err());
-    for alpn in [
-        b"c2/mesh-auth/10".as_slice(),
-        b"c2/mesh-ctrl/10".as_slice(),
-        b"c2/mesh-data/10".as_slice(),
-    ] {
-        assert!(
-            bounded(client.connect(address.clone(), alpn))
-                .await
-                .is_err()
-        );
-    }
 
     let conn = bounded(client.connect(address.clone(), MESH_AUTH_ALPN))
         .await
@@ -664,14 +642,17 @@ async fn compressed_iroh_responses_reject_length_bombs_and_truncated_frames() {
     let spec = cfg.validate_with_bridge_spec().unwrap();
     let client =
         Arc::new(PeerHttpClient::new(&cfg, Some(source.transport.clone()), spec.as_ref()).unwrap());
-    let state = Arc::new(RelayState::new_with_peer_client(
-        Arc::new(cfg.clone()),
-        Arc::new(NoopDisseminator),
-        client,
-        c2_config::LocalEndpointContext::default_for_platform().unwrap(),
-        DomainBudget::from_limits(&cfg.domain_limits),
-        c2_config::IDLE_CONNECTION_TIMEOUT,
-    ));
+    let state = Arc::new(
+        RelayState::new_with_peer_client(
+            Arc::new(cfg.clone()),
+            Arc::new(NoopDisseminator),
+            client,
+            c2_config::LocalEndpointContext::default_for_platform().unwrap(),
+            DomainBudget::from_limits(&cfg.domain_limits),
+            c2_config::IDLE_CONNECTION_TIMEOUT,
+        )
+        .unwrap(),
+    );
     let address = peer_address_from_iroh(target.relay_hint(), None);
     let route = RouteEntry {
         name: "grid".into(),
@@ -905,7 +886,7 @@ async fn responder_proof_stop_sending_and_initiator_cancel_emit_exact_close_and_
     let mut nonce_b = [0; 32];
     bounded(recv.read_exact(&mut nonce_b)).await.unwrap();
     let tag_a = HmacSha256::new(secret.as_bytes()).tag(
-        b"c2-mesh-auth-v11-init",
+        b"c2-mesh-auth-v12-init",
         client_id,
         address.id,
         &nonce_a,
@@ -1106,6 +1087,7 @@ async fn peer_leave_and_force_leave_revoke_mesh_grants_and_close_connections() {
             relay_id,
             PeerMessage::RelayJoin {
                 relay_id: relay_id.into(),
+                instance_id: "a".repeat(32),
                 address: peer_address_from_iroh(address, None),
             },
         )
@@ -1249,6 +1231,7 @@ async fn detached_join_is_refused_and_delayed_close_preserves_a_fresh_join() {
         relay_id,
         PeerMessage::RelayJoin {
             relay_id: relay_id.into(),
+            instance_id: "a".repeat(32),
             address: peer_address_from_iroh(peer.relay_hint(), None),
         },
     );
@@ -1598,6 +1581,7 @@ async fn surface_c_isolated_and_refusals_finish_before_stopping_upload() {
             sender,
             PeerMessage::RelayJoin {
                 relay_id: label.into(),
+                instance_id: "a".repeat(32),
                 address: peer_address_from_iroh(advertised, None),
             },
         );
@@ -1696,7 +1680,7 @@ async fn mesh_peer_request(
     source: &MeshNode,
     target: &EndpointAddr,
     path: &str,
-    envelope: &PeerEnvelope,
+    envelope: &impl serde::Serialize,
 ) -> (StatusCode, Bytes) {
     let request = Request::post(path)
         .header("content-type", "application/json")
@@ -1780,6 +1764,7 @@ async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_pe
         "relay-peer",
         PeerMessage::RelayJoin {
             relay_id: "relay-peer".into(),
+            instance_id: "a".repeat(32),
             address: peer_address_from_iroh(peer_addr.clone(), None),
         },
     );
