@@ -320,6 +320,7 @@ pub type RouteDigestHash = String;
 pub struct FullSyncEnvelope {
     pub protocol_version: u32,
     pub sender_relay_id: String,
+    pub sender_instance_id: String,
     pub snapshot: FullSyncSnapshot,
 }
 
@@ -360,6 +361,7 @@ pub struct FullSyncTombstone {
 #[derive(Debug, Clone)]
 pub struct ValidatedFullSync {
     sender_relay_id: String,
+    sender_instance_id: String,
     snapshot: FullSync,
 }
 
@@ -367,6 +369,7 @@ pub struct ValidatedFullSync {
 pub enum FullSyncValidationError {
     UnsupportedRouteSnapshotVersion { got: u32, supported: u32 },
     InvalidSender { sender_relay_id: String },
+    InvalidInstance { sender_instance_id: String },
     InvalidPeer { relay_id: String },
     InvalidRoute { name: String, relay_id: String },
     InvalidTombstone { name: String, relay_id: String },
@@ -460,6 +463,10 @@ impl ValidatedFullSync {
         &self.sender_relay_id
     }
 
+    pub fn sender_instance_id(&self) -> &str {
+        &self.sender_instance_id
+    }
+
     pub(crate) fn peers(&self) -> &[PeerSnapshot] {
         &self.snapshot.peers
     }
@@ -478,6 +485,11 @@ impl TryFrom<FullSyncEnvelope> for ValidatedFullSync {
         if !valid_wire_relay_id(&envelope.sender_relay_id) {
             return Err(FullSyncValidationError::InvalidSender {
                 sender_relay_id: envelope.sender_relay_id,
+            });
+        }
+        if !valid_relay_instance_id(&envelope.sender_instance_id) {
+            return Err(FullSyncValidationError::InvalidInstance {
+                sender_instance_id: envelope.sender_instance_id,
             });
         }
 
@@ -531,6 +543,7 @@ impl TryFrom<FullSyncEnvelope> for ValidatedFullSync {
 
         Ok(Self {
             sender_relay_id: envelope.sender_relay_id,
+            sender_instance_id: envelope.sender_instance_id,
             snapshot: FullSync {
                 routes,
                 tombstones,
@@ -561,6 +574,13 @@ fn valid_full_sync_tombstone(tombstone: &FullSyncTombstone) -> bool {
 
 pub(crate) fn valid_wire_relay_id(relay_id: &str) -> bool {
     crate::relay::validate_relay_id(relay_id).is_ok()
+}
+
+pub(crate) fn valid_relay_instance_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub(crate) fn valid_route_digest_hash(hash: &str) -> bool {
@@ -769,6 +789,7 @@ mod tests {
         let envelope = FullSyncEnvelope {
             protocol_version: PROTOCOL_VERSION - 1,
             sender_relay_id: "relay-b".into(),
+            sender_instance_id: "b".repeat(32),
             snapshot: FullSyncSnapshot {
                 routes: Vec::new(),
                 tombstones: Vec::new(),
@@ -788,10 +809,11 @@ mod tests {
     }
 
     #[test]
-    fn full_sync_eleven_rejects_other_versions_and_retired_fields() {
+    fn full_sync_twelve_rejects_other_versions_and_retired_fields() {
         let envelope = FullSyncEnvelope {
-            protocol_version: 10,
+            protocol_version: 11,
             sender_relay_id: "relay-a".into(),
+            sender_instance_id: "b".repeat(32),
             snapshot: FullSyncSnapshot::from_internal(FullSync {
                 routes: vec![local_route("grid")],
                 tombstones: vec![RouteTombstone {
@@ -807,17 +829,17 @@ mod tests {
         assert!(matches!(
             ValidatedFullSync::try_from(envelope.clone()),
             Err(FullSyncValidationError::UnsupportedRouteSnapshotVersion {
-                got: 10,
-                supported: 11
+                got: 11,
+                supported: 12
             })
         ));
         let mut future = envelope.clone();
-        future.protocol_version = 12;
+        future.protocol_version = 13;
         assert!(matches!(
             ValidatedFullSync::try_from(future),
             Err(FullSyncValidationError::UnsupportedRouteSnapshotVersion {
-                got: 12,
-                supported: 11
+                got: 13,
+                supported: 12
             })
         ));
         let mut current = serde_json::to_value(envelope).unwrap();
@@ -854,6 +876,7 @@ mod tests {
         let envelope = FullSyncEnvelope {
             protocol_version: PROTOCOL_VERSION,
             sender_relay_id: "relay-a".into(),
+            sender_instance_id: "b".repeat(32),
             snapshot: FullSyncSnapshot::from_internal(internal),
         };
 
@@ -888,6 +911,7 @@ mod tests {
         let envelope = FullSyncEnvelope {
             protocol_version: PROTOCOL_VERSION,
             sender_relay_id: "relay-a".into(),
+            sender_instance_id: "b".repeat(32),
             snapshot,
         };
 

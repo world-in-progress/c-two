@@ -5,7 +5,7 @@ use crate::relay::types::{
     valid_route_digest_hash, valid_wire_relay_id,
 };
 
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 #[derive(Clone, Copy)]
 pub(crate) struct PeerSender<'a> {
@@ -59,6 +59,7 @@ pub enum PeerMessage {
     /// A relay wants to join the mesh.
     RelayJoin {
         relay_id: String,
+        instance_id: String,
         address: PeerAddress,
     },
     /// A relay is gracefully leaving the mesh.
@@ -377,9 +378,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mesh_eleven_rejects_older_and_future_envelopes() {
-        assert_eq!(PROTOCOL_VERSION, 11);
-        for protocol_version in [8, 9, 10, 12] {
+    fn mesh_twelve_rejects_older_and_future_envelopes() {
+        assert_eq!(PROTOCOL_VERSION, 12);
+        for protocol_version in [8, 9, 10, 11, 13] {
             let mut envelope = PeerEnvelope::new(
                 "relay-a",
                 PeerMessage::Heartbeat {
@@ -390,14 +391,14 @@ mod tests {
             envelope.protocol_version = protocol_version;
             assert!(matches!(
                 validate_route_state_envelope(envelope, None),
-                Err(PeerRouteStateError::UnsupportedRouteStateProtocol { got, supported: 11 })
+                Err(PeerRouteStateError::UnsupportedRouteStateProtocol { got, supported: 12 })
                     if got == protocol_version
             ));
         }
     }
 
     #[test]
-    fn mesh_eleven_rejects_retired_fields_on_route_messages_and_diffs() {
+    fn mesh_twelve_rejects_retired_fields_on_route_messages_and_diffs() {
         let active = serde_json::json!({
             "name": "grid", "relay_id": "relay-a", "address": {"http_url": "http://relay-a:8080"},
             "crm_ns": "test.ns", "crm_name": "Grid", "crm_ver": "0.1.0",

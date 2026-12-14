@@ -702,14 +702,22 @@ impl RelayServer {
             peer_client.clone(),
         ));
         let domain_budget = c2_mem::DomainBudget::from_limits(&config.domain_limits);
-        let state = Arc::new(RelayState::new_with_peer_client(
+        let state = match RelayState::new_with_peer_client(
             config,
             disseminator,
             peer_client,
             context,
             domain_budget,
             idle_timeout,
-        ));
+        ) {
+            Ok(state) => Arc::new(state),
+            Err(error) => {
+                let _ = ready_tx.send(Err(format!(
+                    "Failed to generate relay instance ID: {error}"
+                )));
+                return;
+            }
+        };
         let listeners = (|| {
             let mut listeners = vec![(
                 tokio::net::TcpListener::from_std(listener)?,

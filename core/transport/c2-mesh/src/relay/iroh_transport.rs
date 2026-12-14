@@ -46,9 +46,9 @@ use super::{
 use crate::private_state::{constant_time_eq, persistent_hex32, state_dir};
 use c2_http::tls::relay_server_cert_verifier;
 
-pub const MESH_AUTH_ALPN: &[u8] = b"c2/mesh-auth/11";
-pub const MESH_CTRL_ALPN: &[u8] = b"c2/mesh-ctrl/11";
-pub const MESH_DATA_ALPN: &[u8] = b"c2/mesh-data/11";
+pub const MESH_AUTH_ALPN: &[u8] = b"c2/mesh-auth/12";
+pub const MESH_CTRL_ALPN: &[u8] = b"c2/mesh-ctrl/12";
+pub const MESH_DATA_ALPN: &[u8] = b"c2/mesh-data/12";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_GRANT_TTL: Duration = Duration::from_secs(60);
 const MAX_AUTH_GRANTS: usize = 1024;
@@ -85,8 +85,7 @@ pub struct AuthenticatedIrohPeer {
 }
 
 // This HTTP response-only hint lets the joining side stop reusing its
-// control lane before the QUIC close arrives. The Mesh 11 envelopes are
-// unchanged. A peer that ignores it still receives a complete join response.
+// control lane before the QUIC close arrives.
 pub(super) const RETIRE_CONTROL: &str = "x-c2-mesh-retire-control";
 
 #[derive(Default)]
@@ -119,6 +118,25 @@ impl RevokedPeerConnections {
     pub(super) fn close(self) {
         for conn in self.0 {
             conn.close(AUTH_DENIED, b"mesh peer revoked");
+        }
+    }
+}
+
+pub(super) struct PeerConnectionSnapshot {
+    endpoint_id: EndpointId,
+    instance_id: Option<String>,
+    // A stable connection ID is only unique for the lifetime of its allocation.
+    // Retain weak handles so the join cannot mistake a reused ID for an old lane.
+    connections: HashMap<usize, WeakConnectionHandle>,
+}
+
+#[derive(Default)]
+pub(super) struct RestartedPeerConnections(Vec<Connection>);
+
+impl RestartedPeerConnections {
+    pub(super) fn close(self) {
+        for conn in self.0 {
+            conn.close(AUTH_OK, b"mesh peer restarted");
         }
     }
 }
@@ -971,7 +989,7 @@ impl MeshAuth {
         send.write_all(
             &self
                 .key
-                .tag(b"c2-mesh-auth-v11-init", a, b, &nonce_a, &nonce_b),
+                .tag(b"c2-mesh-auth-v12-init", a, b, &nonce_a, &nonce_b),
         )
         .await
         .map_err(|_| "could not send mesh initiator proof")?;
@@ -985,7 +1003,7 @@ impl MeshAuth {
             .map_err(|_| "invalid mesh responder proof length")?;
         let expected = self
             .key
-            .tag(b"c2-mesh-auth-v11-resp", b, a, &nonce_a, &nonce_b);
+            .tag(b"c2-mesh-auth-v12-resp", b, a, &nonce_a, &nonce_b);
         if !constant_time_eq(&expected, &tag_b) {
             return Err("invalid mesh responder proof");
         }
@@ -1068,7 +1086,7 @@ impl MeshAuth {
             .map_err(|_| "invalid mesh initiator proof length")?;
         let expected = self
             .key
-            .tag(b"c2-mesh-auth-v11-init", a, b, &nonce_a, &nonce_b);
+            .tag(b"c2-mesh-auth-v12-init", a, b, &nonce_a, &nonce_b);
         if !constant_time_eq(&expected, &tag_a) {
             return Err("invalid mesh initiator proof");
         }
@@ -1079,7 +1097,7 @@ impl MeshAuth {
         send.write_all(
             &self
                 .key
-                .tag(b"c2-mesh-auth-v11-resp", b, a, &nonce_a, &nonce_b),
+                .tag(b"c2-mesh-auth-v12-resp", b, a, &nonce_a, &nonce_b),
         )
         .await
         .map_err(|_| "could not send mesh responder proof")?;

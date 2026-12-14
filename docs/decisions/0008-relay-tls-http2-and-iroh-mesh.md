@@ -124,3 +124,11 @@ Mesh 11（`PROTOCOL_VERSION = 11`）替换 Mesh 10，不保留兼容路径。认
 ## 2026-12-06 修订：`c4`（C-Two Compact Conduit）与 `c3` 正交拆分
 
 `relay` 与 `bridge` 守护子命令从 `c3`（`cli/`）迁出至独立纯 Rust 包 `conduit/`（crate `c2-conduit`，二进制 `c4`，自 `c3 0.9.0-rc.4` 切出后独立演进，首个发行版为 `0.9.0-rc.5`），零 `c2-core`、`c2-codegen` 与 FastDB C++ 依赖；默认状态目录同步切割为 `~/.c4-relay` 与 `~/.c4-bridge`（`C2_RELAY_*` / `C2_BRIDGE_*` 环境变量保持不变）。`c3`（`cli/`）收敛为 `contract`、`endpoint`、`registry` 三个开发/运维交互子命令，不再依赖 `c2-mesh`、`iroh`、`axum`、`zstd` 或 `c2-core`（仅保留测试期 `dev-dependency`），并将 `/_peers` 与 `/_routes` 纯 HTTP 线 DTO 放在 `c2-http` 共享。既有的三面入口隔离、TLS/指纹校验与 Mesh 11 认证/压缩语义均保持不变。
+
+## 2026-12-14 修订：Mesh 12 进程实例标识与活跃数据通道即时回收
+
+Mesh 12（`PROTOCOL_VERSION = 12`）替换 Mesh 11，不保留兼容路径。认证、控制与数据 ALPN 分别为 `c2/mesh-auth/12`、`c2/mesh-ctrl/12` 和 `c2/mesh-data/12`，互证 HMAC 使用 `c2-mesh-auth-v12-init` 和 `c2-mesh-auth-v12-resp` 域分隔。
+
+每个 `c4 relay` 进程启动时在内存中生成随机 32 位小写十六进制 `instance_id`（不落盘、重启即变化），仅在直接互证的成员消息中携带：`RelayJoin` 必填 `instance_id`，`FullSyncEnvelope` 必填 `sender_instance_id`；`PeerSnapshot` 等第三方流言不携带实例标识，避免第三方转述误判对端重启。
+
+同一 `EndpointId` 携带新的 `instance_id` 重入或应答入网时，对端获得其旧进程已终止的密码学认证证据，立即淘汰并关闭旧进程遗留的全部入站与出站连接（含在途活跃 `c2/mesh-data/12` 流与主题上游），并清除过期选路状态；若 `instance_id` 未变，证明对端仍为同一存活进程重连控制面，继续保留在途 `c2/mesh-data/12` 排空，不中断存活调用。同网段 relay 须同步升级至 Mesh 12；Mesh 11 对端与 ALPN 被明确拒绝。

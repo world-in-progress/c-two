@@ -252,7 +252,7 @@ async fn force_leave_admin_status_body_and_no_broadcast_on_rejection() {
 #[test]
 fn force_leave_wire_validation_distinguishes_deployer_from_graceful_leave() {
     let message: PeerEnvelope = serde_json::from_str(&force_message("relay-a", "relay-c")).unwrap();
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
     assert!(validate_route_state_envelope(message.clone(), Some("relay-a")).is_ok());
     let wire = serde_json::to_string(&message).unwrap();
     assert_eq!(
@@ -267,7 +267,7 @@ fn force_leave_wire_validation_distinguishes_deployer_from_graceful_leave() {
         let envelope = serde_json::from_str(&force_message(sender, target)).unwrap();
         assert!(validate_route_state_envelope(envelope, None).is_err());
     }
-    for version in [10, 12] {
+    for version in [11, 13] {
         let mut envelope = message.clone();
         envelope.protocol_version = version;
         assert!(validate_route_state_envelope(envelope, None).is_err());
@@ -893,6 +893,7 @@ async fn force_leave_dead_peer_probe_rejoins_before_digest_without_merging_snaps
     let snapshot = FullSyncEnvelope {
         protocol_version: PROTOCOL_VERSION,
         sender_relay_id: "relay-b".into(),
+        sender_instance_id: "b".repeat(32),
         snapshot: FullSyncSnapshot {
             routes: vec![],
             tombstones: vec![],
@@ -939,7 +940,7 @@ async fn force_leave_dead_peer_probe_rejoins_before_digest_without_merging_snaps
                     assert_eq!(envelope.sender_relay_id, "relay-c");
                     assert_eq!(envelope.protocol_version, PROTOCOL_VERSION);
                     assert!(
-                        matches!(envelope.message, PeerMessage::RelayJoin { relay_id, address }
+                        matches!(envelope.message, PeerMessage::RelayJoin { relay_id, address, .. }
                     if relay_id == "relay-c" && address.display_target() == "http://relay-c:8080")
                     );
                     order.lock().unwrap().push("join");

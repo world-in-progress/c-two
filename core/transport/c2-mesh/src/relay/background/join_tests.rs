@@ -170,6 +170,7 @@ async fn joins_coalesce_followup_use_latest_address_and_stop_cancels_pending_pul
             "remote",
             PeerMessage::RelayJoin {
                 relay_id: "remote".into(),
+                instance_id: "a".repeat(32),
                 address,
             },
         );
@@ -405,6 +406,7 @@ async fn join_seed_rejects_mismatched_http_address_for_non_alive_peer_and_recove
                     Json(serde_json::json!({
                         "protocol_version": crate::relay::peer::PROTOCOL_VERSION,
                         "sender_relay_id": "seed",
+                        "sender_instance_id": "b".repeat(32),
                         "snapshot": {
                             "routes": [],
                             "peers": [{

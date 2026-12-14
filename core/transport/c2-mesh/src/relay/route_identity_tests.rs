@@ -441,6 +441,7 @@ fn full_sync_keeps_dead_peer_registration_without_recovering_it() {
     let validated = ValidatedFullSync::try_from(FullSyncEnvelope {
         protocol_version: super::peer::PROTOCOL_VERSION,
         sender_relay_id: "relay-peer".into(),
+        sender_instance_id: "b".repeat(32),
         snapshot: FullSyncSnapshot::from_internal(sync),
     })
     .unwrap();
@@ -561,6 +562,7 @@ fn full_sync_absence_does_not_withdraw_known_unreachable_registration() {
     let validated = ValidatedFullSync::try_from(FullSyncEnvelope {
         protocol_version: super::peer::PROTOCOL_VERSION,
         sender_relay_id: "relay-peer".into(),
+        sender_instance_id: "b".repeat(32),
         snapshot: FullSyncSnapshot::from_internal(sync),
     })
     .unwrap();

@@ -796,6 +796,7 @@ async fn three_relay_iroh_route_conflict_and_withdrawal_recovery() {
         &origin_b_id,
         super::peer::PeerMessage::RelayJoin {
             relay_id: origin_b_id.clone(),
+            instance_id: origin_b.state_for_test().instance_id().to_owned(),
             address: origin_b_addr.clone(),
         },
     );
@@ -809,6 +810,7 @@ async fn three_relay_iroh_route_conflict_and_withdrawal_recovery() {
         &anchor_id,
         super::peer::PeerMessage::RelayJoin {
             relay_id: anchor_id.clone(),
+            instance_id: anchor.state_for_test().instance_id().to_owned(),
             address: anchor_addr.clone(),
         },
     );

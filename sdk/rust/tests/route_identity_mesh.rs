@@ -20,7 +20,7 @@ use c_two::{
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(30);
-const MESH_PROTOCOL_VERSION: u64 = 11;
+const MESH_PROTOCOL_VERSION: u64 = 12;
 static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 const DESCRIPTOR: &[u8] = br#"{
   "schema":"c-two.contract.v2",
@@ -260,7 +260,7 @@ fn join_and_exchange(a: &Relay, b: &Relay) {
             "/_peer/join",
             &envelope(
                 source,
-                json!({"type":"RelayJoin", "relay_id":source.id, "address":{"http_url":source.url}}),
+                json!({"type":"RelayJoin", "relay_id":source.id, "instance_id":"a".repeat(32), "address":{"http_url":source.url}}),
             ),
         );
         assert_eq!(
@@ -751,7 +751,7 @@ fn join_without_reachable_peer_urls(a: &Relay, b: &Relay, name: &str) -> Vec<Tcp
             "/_peer/join",
             &envelope(
                 source,
-                json!({"type":"RelayJoin", "relay_id":source.id, "address":{"http_url":url}}),
+                json!({"type":"RelayJoin", "relay_id":source.id, "instance_id":"a".repeat(32), "address":{"http_url":url}}),
             ),
         );
         assert_eq!(
@@ -778,7 +778,7 @@ fn restore_peer_urls(a: &Relay, b: &Relay) {
             "/_peer/join",
             &envelope(
                 source,
-                json!({"type":"RelayJoin", "relay_id":source.id, "address":{"http_url":source.url}}),
+                json!({"type":"RelayJoin", "relay_id":source.id, "instance_id":"a".repeat(32), "address":{"http_url":source.url}}),
             ),
         );
         assert_eq!(

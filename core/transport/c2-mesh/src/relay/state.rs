@@ -104,6 +104,7 @@ pub struct RelayState {
     peer_removal_seam:
         parking_lot::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     config: Arc<RelayConfig>,
+    instance_id: String,
     endpoint_context: LocalEndpointContext,
     default_endpoint_namespace: bool,
     disseminator: Arc<dyn crate::relay::disseminator::Disseminator>,
@@ -260,6 +261,7 @@ impl RelayState {
             budget,
             owner_idle_timeout,
         )
+        .expect("test relay instance ID")
     }
 
     pub(super) fn new_with_peer_client(
@@ -269,10 +271,12 @@ impl RelayState {
         endpoint_context: LocalEndpointContext,
         budget: DomainBudget,
         owner_idle_timeout: Duration,
-    ) -> Self {
+    ) -> Result<Self, getrandom::Error> {
+        let mut instance = [0; 16];
+        getrandom::fill(&mut instance)?;
         let default_endpoint_namespace = LocalEndpointContext::default_for_platform()
             .is_ok_and(|default| default == endpoint_context);
-        Self {
+        Ok(Self {
             route_table: RwLock::new(RouteTable::new(config.relay_id.clone())),
             join_sync: Default::default(),
             conn_pool: ConnectionPool::with_owner_lease_duration(Some(owner_idle_timeout)),
@@ -290,6 +294,7 @@ impl RelayState {
             disseminator,
             peer_client,
             config,
+            instance_id: hex::encode(instance),
             endpoint_context,
             default_endpoint_namespace,
             domain_budget: budget.clone(),
@@ -307,7 +312,11 @@ impl RelayState {
             #[cfg(feature = "test-support")]
             topic_pause: parking_lot::Mutex::new(None),
             clients: crate::relay::client_lifecycle::ClientLifecycle::new(),
-        }
+        })
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     /// Read-only snapshot of the relay's single shared role domain.
