@@ -438,14 +438,13 @@ fn full_sync_keeps_dead_peer_registration_without_recovering_it() {
             status: PeerStatus::Dead,
         }],
     };
-    state.merge_snapshot(
-        ValidatedFullSync::try_from(FullSyncEnvelope {
-            protocol_version: super::peer::PROTOCOL_VERSION,
-            sender_relay_id: "relay-peer".into(),
-            snapshot: FullSyncSnapshot::from_internal(sync),
-        })
-        .unwrap(),
-    );
+    let validated = ValidatedFullSync::try_from(FullSyncEnvelope {
+        protocol_version: super::peer::PROTOCOL_VERSION,
+        sender_relay_id: "relay-peer".into(),
+        snapshot: FullSyncSnapshot::from_internal(sync),
+    })
+    .unwrap();
+    state.with_route_table_mut(|table| table.merge_validated_snapshot(validated));
     assert_eq!(state.list_routes().len(), 1);
     assert!(!state.peer_is_alive("relay-peer"));
 }
@@ -559,14 +558,13 @@ fn full_sync_absence_does_not_withdraw_known_unreachable_registration() {
             status: PeerStatus::Alive,
         }],
     };
-    state.merge_snapshot(
-        ValidatedFullSync::try_from(FullSyncEnvelope {
-            protocol_version: super::peer::PROTOCOL_VERSION,
-            sender_relay_id: "relay-peer".into(),
-            snapshot: FullSyncSnapshot::from_internal(sync),
-        })
-        .unwrap(),
-    );
+    let validated = ValidatedFullSync::try_from(FullSyncEnvelope {
+        protocol_version: super::peer::PROTOCOL_VERSION,
+        sender_relay_id: "relay-peer".into(),
+        snapshot: FullSyncSnapshot::from_internal(sync),
+    })
+    .unwrap();
+    state.with_route_table_mut(|table| table.merge_validated_snapshot(validated));
     assert_eq!(state.list_routes().len(), 1);
     state.with_route_table(|table| {
         let peer = table.get_peer("relay-peer").unwrap();

@@ -1203,10 +1203,6 @@ impl RelayState {
         self.route_table.read().full_snapshot()
     }
 
-    pub fn merge_snapshot(&self, sync: ValidatedFullSync) -> bool {
-        self.route_table_write().merge_validated_snapshot(sync)
-    }
-
     pub fn route_digest(&self) -> HashMap<(String, String, bool), RouteDigestHash> {
         self.route_table.read().route_digest()
     }

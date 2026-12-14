@@ -741,7 +741,10 @@ impl RouteTable {
             return false;
         }
         self.set_peer_status(relay_id, PeerStatus::Alive);
-        self.peers.get_mut(relay_id).unwrap().last_heartbeat = Instant::now();
+        let peer = self.peers.get_mut(relay_id).unwrap();
+        peer.address = pinned_address.clone();
+        peer.last_heartbeat = Instant::now();
+        self.sync_peer_route_addresses(relay_id, pinned_address);
         true
     }
 

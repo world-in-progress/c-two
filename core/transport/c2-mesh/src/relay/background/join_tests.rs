@@ -209,3 +209,276 @@ async fn joins_coalesce_followup_use_latest_address_and_stop_cancels_pending_pul
     drop(blocked);
     peers.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_seed_recovers_locally_dead_seed_and_converges_without_recovering_third_peer() {
+    let mut relays = [relay("seed"), relay("edge")];
+    let [seed, edge] = relays.each_ref().map(RelayServer::state_for_test);
+    let third_address = PeerAddress::http("http://127.0.0.1:19999");
+
+    // Seed reports an unrelated third peer as Alive; edge locally considers
+    // both `seed` and `third` Dead and still retains a stale pre-crash route
+    // previously owned by `seed`.
+    seed.register_peer(PeerInfo {
+        relay_id: "third".into(),
+        address: third_address.clone(),
+        route_count: 0,
+        last_heartbeat: std::time::Instant::now(),
+        status: PeerStatus::Alive,
+    });
+    edge.register_peer(PeerInfo {
+        relay_id: "seed".into(),
+        address: seed.local_peer_address(),
+        route_count: 1,
+        last_heartbeat: std::time::Instant::now(),
+        status: PeerStatus::Dead,
+    });
+    edge.register_peer(PeerInfo {
+        relay_id: "third".into(),
+        address: third_address,
+        route_count: 0,
+        last_heartbeat: std::time::Instant::now(),
+        status: PeerStatus::Dead,
+    });
+    edge.with_route_table_mut(|rt| {
+        assert!(rt.register_route(RouteEntry {
+            name: "stale-seed-svc".into(),
+            relay_id: "seed".into(),
+            address: seed.local_peer_address(),
+            server_id: None,
+            server_instance_id: None,
+            ipc_address: None,
+            crm_ns: "test.echo".into(),
+            crm_name: "Echo".into(),
+            crm_ver: "0.1.0".into(),
+            abi_hash: TEST_ABI_HASH.into(),
+            signature_hash: TEST_SIGNATURE_HASH.into(),
+            max_payload_size: 1024,
+            route_uid: None,
+            locality: Locality::Peer,
+            registered_at: 900.,
+        }));
+    });
+    register(&edge, "edge-svc");
+
+    assert!(join_seed(&edge, &seed.local_peer_address()).await);
+
+    assert_eq!(
+        edge.with_route_table(|rt| rt.get_peer("seed").map(|p| p.status)),
+        Some(PeerStatus::Alive)
+    );
+    assert_eq!(
+        edge.with_route_table(|rt| rt.get_peer("third").map(|p| p.status)),
+        Some(PeerStatus::Dead)
+    );
+    // Reverse JoinSync pulls `edge-svc` into `seed` immediately once `seed`
+    // flips back to Alive, and edge's direct recovery digest prunes seed's
+    // stale pre-crash route via authoritative missing tombstone.
+    eventually(|| seed.list_routes().iter().any(|r| r.name == "edge-svc")).await;
+    eventually(|| !edge.list_routes().iter().any(|r| r.name == "stale-seed-svc")).await;
+    assert!(
+        edge.route_digest()
+            .contains_key(&("stale-seed-svc".into(), "seed".into(), true))
+    );
+
+    tokio::task::block_in_place(|| {
+        for relay in &mut relays {
+            relay.stop().unwrap();
+        }
+    });
+}
+
+#[test]
+fn record_peer_probe_success_refreshes_iroh_direct_addrs_and_rejects_identity_mismatch() {
+    let endpoint_a = hex::encode(iroh::SecretKey::from_bytes(&[1; 32]).public().as_bytes());
+    let endpoint_b = hex::encode(iroh::SecretKey::from_bytes(&[2; 32]).public().as_bytes());
+    let old_addr = PeerAddress {
+        http_url: None,
+        iroh: Some(IrohPeerAddr {
+            endpoint_id: endpoint_a.clone(),
+            bridge_url: Some("https://bridge.example:443".into()),
+            direct_addrs: vec!["127.0.0.1:41001".into()],
+        }),
+    };
+    let refreshed_addr = PeerAddress {
+        http_url: None,
+        iroh: Some(IrohPeerAddr {
+            endpoint_id: endpoint_a,
+            bridge_url: Some("https://bridge.example:443".into()),
+            direct_addrs: vec!["127.0.0.1:42002".into()],
+        }),
+    };
+    let wrong_identity = PeerAddress {
+        http_url: None,
+        iroh: Some(IrohPeerAddr {
+            endpoint_id: endpoint_b,
+            bridge_url: Some("https://bridge.example:443".into()),
+            direct_addrs: vec!["127.0.0.1:43003".into()],
+        }),
+    };
+
+    let state = RelayState::new(
+        Arc::new(RelayConfig {
+            relay_id: "edge".into(),
+            ..Default::default()
+        }),
+        Arc::new(crate::relay::test_support::NoopDisseminator),
+    );
+    state.register_peer(PeerInfo {
+        relay_id: "hub".into(),
+        address: old_addr.clone(),
+        route_count: 1,
+        last_heartbeat: std::time::Instant::now(),
+        status: PeerStatus::Dead,
+    });
+    state.with_route_table_mut(|rt| {
+        assert!(rt.register_route(RouteEntry {
+            name: "svc".into(),
+            relay_id: "hub".into(),
+            address: old_addr,
+            server_id: None,
+            server_instance_id: None,
+            ipc_address: None,
+            crm_ns: "test.echo".into(),
+            crm_name: "Echo".into(),
+            crm_ver: "0.1.0".into(),
+            abi_hash: TEST_ABI_HASH.into(),
+            signature_hash: TEST_SIGNATURE_HASH.into(),
+            max_payload_size: 1024,
+            route_uid: None,
+            locality: Locality::Peer,
+            registered_at: 1000.,
+        }));
+    });
+
+    assert!(state.with_route_table_mut(|rt| !rt.record_peer_probe_success("hub", &wrong_identity)));
+    assert_eq!(
+        state.with_route_table(|rt| rt.get_peer("hub").map(|p| p.status)),
+        Some(PeerStatus::Dead)
+    );
+
+    assert!(state.with_route_table_mut(|rt| rt.record_peer_probe_success("hub", &refreshed_addr)));
+    state.with_route_table(|rt| {
+        let peer = rt.get_peer("hub").unwrap();
+        assert_eq!(peer.status, PeerStatus::Alive);
+        assert_eq!(peer.address, refreshed_addr);
+        let route = rt.list_routes().into_iter().find(|r| r.name == "svc").unwrap();
+        assert_eq!(route.address, refreshed_addr);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_seed_rejects_mismatched_http_address_for_non_alive_peer_and_recovers_suspect() {
+    let mut relays = [relay("seed"), relay("edge")];
+    let [seed, edge] = relays.each_ref().map(RelayServer::state_for_test);
+    let seed_addr = seed.local_peer_address();
+
+    // Case 1: locally Dead `seed` is pinned at `pinned_a`, while a different
+    // HTTP seed (`seed_addr`) responds as `seed` advertising `seed_addr`.
+    let pinned_a = PeerAddress::http("http://127.0.0.1:19888");
+    edge.register_peer(PeerInfo {
+        relay_id: "seed".into(),
+        address: pinned_a.clone(),
+        route_count: 1,
+        last_heartbeat: std::time::Instant::now(),
+        status: PeerStatus::Dead,
+    });
+    assert!(!join_seed(&edge, &seed_addr).await);
+    edge.with_route_table(|rt| {
+        let peer = rt.get_peer("seed").unwrap();
+        assert_eq!(peer.status, PeerStatus::Dead);
+        assert_eq!(peer.address, pinned_a);
+    });
+
+    // Case 2: dialed `impostor_addr` matches pinned `seed`, but the response
+    // snapshot advertises a different HTTP address `other_addr`.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let impostor_addr = PeerAddress::http(format!("http://{}", listener.local_addr().unwrap()));
+    let other_addr = PeerAddress::http("http://127.0.0.1:19889");
+    let app = Router::new().route(
+        "/_peer/join",
+        post({
+            let other_addr = other_addr.clone();
+            move || {
+                let other_addr = other_addr.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "protocol_version": crate::relay::peer::PROTOCOL_VERSION,
+                        "sender_relay_id": "seed",
+                        "snapshot": {
+                            "routes": [],
+                            "peers": [{
+                                "relay_id": "seed",
+                                "address": other_addr,
+                                "status": "Alive",
+                                "route_count": 0
+                            }]
+                        }
+                    }))
+                }
+            }
+        }),
+    );
+    let impostor = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    edge.with_route_table_mut(|rt| {
+        rt.unregister_peer("seed");
+    });
+    edge.register_peer(PeerInfo {
+        relay_id: "seed".into(),
+        address: impostor_addr.clone(),
+        route_count: 0,
+        last_heartbeat: std::time::Instant::now(),
+        status: PeerStatus::Dead,
+    });
+    assert!(!join_seed(&edge, &impostor_addr).await);
+    edge.with_route_table(|rt| {
+        let peer = rt.get_peer("seed").unwrap();
+        assert_eq!(peer.status, PeerStatus::Dead);
+        assert_eq!(peer.address, impostor_addr);
+    });
+    impostor.abort();
+    let _ = impostor.await;
+
+    // Case 3: locally Suspect `seed` at matching address recovers to Alive.
+    edge.with_route_table_mut(|rt| {
+        rt.unregister_peer("seed");
+    });
+    edge.register_peer(PeerInfo {
+        relay_id: "seed".into(),
+        address: seed_addr.clone(),
+        route_count: 0,
+        last_heartbeat: std::time::Instant::now(),
+        status: PeerStatus::Suspect,
+    });
+    register(&edge, "edge-suspect-svc");
+    assert!(join_seed(&edge, &seed_addr).await);
+    assert_eq!(
+        edge.with_route_table(|rt| rt.get_peer("seed").map(|p| p.status)),
+        Some(PeerStatus::Alive)
+    );
+    eventually(|| seed.list_routes().iter().any(|r| r.name == "edge-suspect-svc")).await;
+
+    tokio::task::block_in_place(|| {
+        for relay in &mut relays {
+            relay.stop().unwrap();
+        }
+    });
+}
+
+#[tokio::test]
+async fn wait_for_join_waits_for_all_overlapping_matching_joins() {
+    let sync = JoinSync::default();
+    let addr = PeerAddress::http("http://127.0.0.1:19890");
+    let first = sync.begin(&addr, Some("seed"));
+    let second = sync.begin(&addr, None);
+    let waiter = sync.wait_for_join(PeerSender::http("seed"));
+    tokio::pin!(waiter);
+    assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+    drop(first);
+    tokio::task::yield_now().await;
+    assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+    drop(second);
+    timeout(WAIT, waiter).await.unwrap();
+}

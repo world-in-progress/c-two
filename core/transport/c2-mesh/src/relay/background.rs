@@ -149,27 +149,26 @@ async fn failure_detection_loop(state: Arc<RelayState>, cancel: CancellationToke
             _ = ticker.tick() => {}
         }
 
-        let peer_ids: Vec<(String, std::time::Instant, PeerStatus)> =
-            state.with_route_table(|rt| {
-                rt.list_peers()
-                    .iter()
-                    .map(|p| (p.relay_id.clone(), p.last_heartbeat, p.status))
-                    .collect()
-            });
-
-        let now = std::time::Instant::now();
-        for (relay_id, last_hb, status) in peer_ids {
-            let elapsed = now.duration_since(last_hb);
-            if status == PeerStatus::Suspect && elapsed > dead_deadline {
-                state.with_route_table_mut(|rt| {
-                    rt.set_peer_status(&relay_id, PeerStatus::Dead);
-                });
-            } else if status == PeerStatus::Alive && elapsed > suspect_deadline {
-                state.with_route_table_mut(|rt| {
-                    rt.set_peer_status(&relay_id, PeerStatus::Suspect);
-                });
+        state.with_route_table_mut(|rt| {
+            let now = std::time::Instant::now();
+            let transitions: Vec<(String, PeerStatus)> = rt
+                .list_peers()
+                .iter()
+                .filter_map(|peer| {
+                    let elapsed = now.saturating_duration_since(peer.last_heartbeat);
+                    if peer.status == PeerStatus::Suspect && elapsed > dead_deadline {
+                        Some((peer.relay_id.clone(), PeerStatus::Dead))
+                    } else if peer.status == PeerStatus::Alive && elapsed > suspect_deadline {
+                        Some((peer.relay_id.clone(), PeerStatus::Suspect))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (relay_id, status) in transitions {
+                rt.set_peer_status(&relay_id, status);
             }
-        }
+        });
     }
 }
 
@@ -261,15 +260,26 @@ async fn recover_dead_peer(state: &RelayState, relay_id: &str, address: &PeerAdd
     let Some(snapshot) = request_join(state, address).await else {
         return;
     };
-    let accepted = snapshot.sender_relay_id() == relay_id
-        && snapshot
-            .peers()
-            .iter()
-            .any(|peer| matches_recovered_peer(peer, relay_id, address));
-    if accepted && state.with_route_table_mut(|rt| rt.record_peer_probe_success(relay_id, address))
-    {
-        drop(joining);
-        exchange_digest(state, relay_id, address).await;
+    let recovered = (snapshot.sender_relay_id() == relay_id)
+        .then(|| {
+            snapshot
+                .peers()
+                .iter()
+                .find(|peer| matches_recovered_peer(peer, relay_id, address))
+        })
+        .flatten();
+    if let Some(recovered) = recovered {
+        let verified_address = if recovered.address.same_identity(address) {
+            &recovered.address
+        } else {
+            address
+        };
+        if state
+            .with_route_table_mut(|rt| rt.record_peer_probe_success(relay_id, verified_address))
+        {
+            drop(joining);
+            exchange_digest(state, relay_id, verified_address).await;
+        }
     }
 }
 
@@ -328,18 +338,58 @@ async fn join_seed(state: &RelayState, address: &PeerAddress) -> bool {
         return false;
     };
     let sender_relay_id = snapshot.sender_relay_id().to_owned();
-    if sender_relay_id == state.relay_id()
-        || !snapshot.peers().iter().any(|peer| {
+    let recovered_address = snapshot
+        .peers()
+        .iter()
+        .find(|peer| {
             peer.status == PeerStatus::Alive
                 && peer.relay_id == sender_relay_id
                 && peer.address.endpoint_id_str() == address.endpoint_id_str()
         })
-        || !state.merge_snapshot(snapshot)
-    {
+        .map(|peer| peer.address.clone());
+    let Some(recovered_address) = recovered_address else {
+        return false;
+    };
+    if sender_relay_id == state.relay_id() {
+        return false;
+    }
+    let mut recovered_seed = None;
+    let merged = state.with_route_table_mut(|table| {
+        let existing_non_alive = table.get_peer(&sender_relay_id).map(|peer| {
+            (
+                peer.status != PeerStatus::Alive,
+                peer.address.same_identity(address),
+            )
+        });
+        if let Some((true, same_as_dialed)) = existing_non_alive {
+            // Do not let a mismatched HTTP seed overwrite or recover a locally
+            // Suspect/Dead peer pinned at another address.
+            if !same_as_dialed || !recovered_address.same_identity(address) {
+                return false;
+            }
+        }
+        if !table.merge_validated_snapshot(snapshot) {
+            return false;
+        }
+        if matches!(existing_non_alive, Some((true, true))) {
+            // Direct contact with this seed proves its own liveness without
+            // recovering any other locally-dead peers reported in the snapshot.
+            if table.record_peer_probe_success(&sender_relay_id, &recovered_address) {
+                recovered_seed = table
+                    .get_peer(&sender_relay_id)
+                    .map(|peer| peer.address.clone());
+            }
+        }
+        true
+    });
+    if !merged {
         return false;
     }
 
     drop(joining);
+    if let Some(peer_address) = recovered_seed {
+        exchange_digest(state, &sender_relay_id, &peer_address).await;
+    }
     // The seed has accepted this exact join. Sending it again on a
     // replacement control connection would retire the lanes it just opened.
     let mut peers = state.list_peers();

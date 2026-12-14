@@ -39,20 +39,23 @@ impl JoinSync {
     }
 
     pub(crate) async fn wait_for_join(&self, sender: PeerSender<'_>) {
-        let pending = self
-            .outgoing
-            .lock()
-            .iter()
-            .find(|join| {
-                !join.done.is_cancelled()
-                    && join.endpoint == sender.endpoint_id
-                    && join
-                        .relay_id
-                        .as_deref()
-                        .is_none_or(|id| id == sender.relay_id)
-            })
-            .map(|join| join.done.clone());
-        if let Some(done) = pending {
+        loop {
+            let pending = self
+                .outgoing
+                .lock()
+                .iter()
+                .find(|join| {
+                    !join.done.is_cancelled()
+                        && join.endpoint == sender.endpoint_id
+                        && join
+                            .relay_id
+                            .as_deref()
+                            .is_none_or(|id| id == sender.relay_id)
+                })
+                .map(|join| join.done.clone());
+            let Some(done) = pending else {
+                return;
+            };
             done.cancelled().await;
         }
     }
