@@ -41,9 +41,9 @@ def load_helper():
 
 def test_official_release_pins():
     module = load_helper()
-    assert module.RELEASE_VERSION == "0.4.0"
-    assert module.EXPECTED_SOURCE_SHA == "af2790068d87d34f19061cb02f4d1c0e7ba224d0"
-    assert module.RELEASE_MANIFEST_SHA256 == "3cd45cff112e545006293986d9d52b51df6587c6b7fcdd74de8778d9a6444dc2"
+    assert module.RELEASE_VERSION == "0.4.1"
+    assert module.EXPECTED_SOURCE_SHA == "9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057"
+    assert module.RELEASE_MANIFEST_SHA256 == "6b05eb7c8fbae93a05aae85028f530088e6e1bcb666ab5a0709d72b8c612ed69"
 
 
 def sha256_bytes(data: bytes) -> str:

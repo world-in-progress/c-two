@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FASTDB_SOURCE_SHA: af2790068d87d34f19061cb02f4d1c0e7ba224d0
+  FASTDB_SOURCE_SHA: 9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057
   EMSDK_SOURCE_SHA: c817c0ca4ba889ee24a185fd954cff7de1bd8afa
   EMSDK_VERSION: "5.0.2"
   C2_ENV_FILE: ""

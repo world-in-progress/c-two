@@ -71,6 +71,7 @@ print(json.dumps({"status": "passed", "transports": ["thread", "ipc"],
 # only with the new environment's interpreter and installed SDKs.
 CONSUMER = r'''
 import importlib.metadata
+import importlib.util
 import hashlib
 import json
 from pathlib import Path
@@ -78,13 +79,22 @@ import os
 import sys
 from urllib.parse import urlparse
 from urllib.request import url2pathname
+
+assert importlib.util.find_spec("numpy") is None, "numpy must not be installed"
+
 import c_two as cc
 from c_two.observe import memory_stats
 import c_two._native
 import fastdb4py
-import numpy
 from fastdb4py.payload import Builder, BuildPolicy, CompiledSpec, Payload, PayloadError
 from fastdb4py.payload import _ffi
+
+def assert_no_numpy():
+    assert importlib.util.find_spec("numpy") is None, "numpy must not be installed"
+    assert not any(name.split(".")[0] == "numpy" for name in sys.modules), "numpy was imported"
+    assert "fastdb4py.core._swig" not in sys.modules, "fastdb4py.core._swig was imported"
+
+assert_no_numpy()
 
 SPEC = {"schema":"fastdb.payload.v1", "profile":"record.v1",
         "entries":[{"id":"data", "cardinality":"one",
@@ -128,10 +138,10 @@ class Resource:
         return len(self.inputs)
 
 def origins():
+    assert_no_numpy()
     root = Path(sys.prefix).resolve()
     paths = {"c_two": cc.__file__, "c_two._native": c_two._native.__file__,
-             "fastdb4py": fastdb4py.__file__, "fastdb_library": _ffi.library()._name,
-             "numpy": numpy.__file__}
+             "fastdb4py": fastdb4py.__file__, "fastdb_library": _ffi.library()._name}
     for name, value in paths.items():
         path = Path(value).resolve()
         if not path.is_relative_to(root):
@@ -149,7 +159,7 @@ def origins():
         installed_wheels[expected["distribution"]] = {"direct_url":direct, "sha256":digest}
     return {"paths":paths, "prefix":str(root), "pid":os.getpid(),
             "installed_wheels":installed_wheels,
-            "versions":{name:importlib.metadata.version(name) for name in ("c-two","fastdb4py","numpy")}}
+            "versions":{name:importlib.metadata.version(name) for name in ("c-two","fastdb4py")}}
 
 def build():
     spec = CompiledSpec.compile(json.dumps(SPEC).encode())
@@ -201,6 +211,7 @@ if sys.argv[1] == "host":
         assert server_peak >= len(DATA), server_peak
     finally:
         cc.shutdown()
+    assert_no_numpy()
     emit({"status":"stopped", "borrowed_inputs_invalidated":invalidated,
           "server_memory_peak_bytes":server_peak})
 elif sys.argv[1] == "push":
@@ -213,6 +224,7 @@ elif sys.argv[1] == "push":
         stats = memory_stats()
         client_push_peak = stats["client"]["memory"]["peak_bytes"]
         assert client_push_peak >= 2 * len(DATA), stats
+        assert_no_numpy()
         emit({**facts, "status":"passed", "transport":"direct_push",
               "observed_mode":proxy.client._mode, "payload_bytes":len(DATA),
               "client_push_peak_bytes":client_push_peak})
@@ -234,6 +246,7 @@ elif sys.argv[1] == "pull":
         client_pull_peak = stats["client"]["memory"]["peak_bytes"]
         client_spill_peak = stats["client"]["file_spill"]["peak_bytes"]
         assert client_pull_peak == 0 and client_spill_peak == 0, stats
+        assert_no_numpy()
         emit({**facts, "status":"passed", "transport":"direct_pull",
               "observed_mode":proxy.client._mode, "payload_bytes":len(DATA),
               "client_pull_peak_bytes":client_pull_peak,
@@ -271,6 +284,7 @@ else:
         client_peak = memory["peak_bytes"] if memory is not None else None
         if sys.argv[3] == "direct":
             assert client_peak is not None and client_peak >= 2 * len(DATA), client_peak
+        assert_no_numpy()
         emit({**facts, "status":"passed", "transport":sys.argv[3],
               "observed_mode":observed_mode, "payload_bytes":len(DATA),
               "held_view_invalidated":True, "client_memory_peak_bytes":client_peak})
@@ -550,6 +564,13 @@ def main() -> int:
                  str(fastdb), str(ctwo) + "[fastdb]"], work, environment, timeout=300)
             receipt["installed_packages"] = json.loads(run(
                 ["uv", "--no-config", "pip", "list", "--python", str(python), "--format", "json"], work, environment))
+            if any(
+                str(pkg.get("name", "")).replace("_", "-").lower() == "numpy"
+                for pkg in receipt["installed_packages"]
+            ):
+                raise RuntimeError(
+                    f"c-two[fastdb] unexpectedly installed numpy: {receipt['installed_packages']}"
+                )
             inputs = work / "inputs.json"
             inputs.write_text(json.dumps([{**info, "path":str(path)} for path, info in
                                           ((fastdb, fastdb_info), (ctwo, ctwo_info))]), encoding="utf-8")

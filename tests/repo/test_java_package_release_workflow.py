@@ -19,7 +19,7 @@ import maven_publish as publish
 import release_candidate as candidate
 
 VERSION = "0.13.0-rc.2"
-FASTDB = "0.4.0"
+FASTDB = "0.4.1"
 SHA = "a" * 40
 DEPLOYMENT = "28570f16-da32-4c14-bd2e-c1acc0782365"
 
@@ -129,8 +129,8 @@ def make_package(root, *, corrupt=None):
     ("macos-arm64", "macos-arm64 binary header"),
     ("windows-x86_64", "windows-x86_64 binary header"),
     ("sources", "sources JAR contains META-INF/native/"),
-    ("pom", "fastdb-java:0.4.0"),
-    ("optional", "fastdb-java:0.4.0"),
+    ("pom", "fastdb-java:0.4.1"),
+    ("optional", "fastdb-java:0.4.1"),
 ])
 def test_inspect_java_seals_only_valid_maven_files(tmp_path, capsys, corrupt, error):
     make_package(tmp_path, corrupt=corrupt)

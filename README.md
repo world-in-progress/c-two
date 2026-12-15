@@ -24,7 +24,7 @@ C-Two is an RPC framework for stateful resources, built for distributed scientif
 
 A **CRM contract** declares the callable methods and their namespace/version. A **resource** is a plain class that implements those methods and holds state. A **client** uses `cc.connect(...)` to obtain a typed proxy. A process can host several resources and connect to other resources at the same time. The name stands for *CRM to Call* (Core Resource Model to Call): a stateful resource is called from other processes and machines through its CRM.
 
-The source checkout supports Python 3.10+ and uses `fastdb4py==0.4.0` for the `c-two[fastdb]` extra. Ordinary Python calls have no runtime dependencies. The [Java 17 SDK](sdk/java/README.md) uses FastDB Java 0.4.0, and `c3 contract codegen java` generates Java clients and resource adapters from a portable contract. See the [0.12.0 release and migration notes](docs/releases/0.12.0.md) for the published Python release.
+The source checkout supports Python 3.10+ and pins `fastdb4py==0.4.1` for the `c-two[fastdb]` extra without requiring `numpy` at runtime. Ordinary Python calls have no runtime dependencies. The [Java 17 SDK](sdk/java/README.md) uses FastDB Java 0.4.1, and `c3 contract codegen java` generates Java clients and resource adapters from a portable contract. See the [0.12.0 release and migration notes](docs/releases/0.12.0.md) for the published Python release.
 
 ## Why stateful RPC is different
 

@@ -40,7 +40,7 @@
         <dependency>
             <groupId>io.github.world-in-progress</groupId>
             <artifactId>fastdb-java</artifactId>
-            <version>0.4.0</version>
+            <version>0.4.1</version>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>

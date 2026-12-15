@@ -1064,18 +1064,18 @@ dependencies = [
 
 [[package]]
 name = "fastdb"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f109c6d26d45bf04eff8e70e66000e2a7e2b2f0ab179b3546496776cd059fe9"
+checksum = "ba12e9f54182e97ebd7d43054c6ae526412c56cbc18b3d1d9074fdbe90c5c15c"
 dependencies = [
  "fastdb-sys",
 ]
 
 [[package]]
 name = "fastdb-sys"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "269c1db033e463888e422e0bec29a89965930b418dec17ffa50f81529aadb3df"
+checksum = "2f7e54f2163b02e1f0aa214001034ccdbd460b2c0132b245b672de9cfe0365da"
 
 [[package]]
 name = "fastrand"

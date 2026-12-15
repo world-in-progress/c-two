@@ -24,11 +24,11 @@ import sys
 import tarfile
 import urllib.request
 
-RELEASE_VERSION = "0.4.0"
-EXPECTED_SOURCE_SHA = "af2790068d87d34f19061cb02f4d1c0e7ba224d0"
+RELEASE_VERSION = "0.4.1"
+EXPECTED_SOURCE_SHA = "9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057"
 RELEASE_MANIFEST_NAME = "release-manifest.json"
 RELEASE_MANIFEST_SHA256 = (
-    "3cd45cff112e545006293986d9d52b51df6587c6b7fcdd74de8778d9a6444dc2"
+    "6b05eb7c8fbae93a05aae85028f530088e6e1bcb666ab5a0709d72b8c612ed69"
 )
 RELEASE_REPOSITORY = "world-in-progress/fastdb"
 RELEASE_MANIFEST_SCHEMA = "fastdb.release-manifest.v1"
