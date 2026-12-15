@@ -94,10 +94,14 @@ class _FakeRuntimeSession:
         *,
         max_outstanding_calls: int | None = None,
         memory_budget_bytes: int | None = None,
+        use_process_relay_anchor: bool = True,
+        inherit_env: bool = True,
         **_kwargs,
     ) -> None:
         from c_two._native import resolve_local_endpoint_context
 
+        self.use_process_relay_anchor = use_process_relay_anchor
+        self.inherit_env = inherit_env
         self._context = resolve_local_endpoint_context()
         self._limits = {
             key: value for key, value in (
