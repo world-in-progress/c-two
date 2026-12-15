@@ -199,6 +199,103 @@ async fn connect_deadline_resolve_and_probe_share_one_budget() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_connect_budget_allows_slow_resolve_and_probe_in_one_attempt() {
+    let resolves = Arc::new(AtomicUsize::new(0));
+    let probes = Arc::new(AtomicUsize::new(0));
+    let slow = Duration::from_millis(5200);
+    let (data_url, data_handle) = spawn_app(Router::new().route(
+        "/_probe/{route}",
+        get({
+            let probes = probes.clone();
+            move || async move {
+                probes.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(slow).await;
+                StatusCode::OK
+            }
+        }),
+    ))
+    .await;
+    let (registry_url, registry_handle) = spawn_app(Router::new().route(
+        "/_resolve/{route}",
+        get({
+            let resolves = resolves.clone();
+            let data_url = data_url.clone();
+            move || async move {
+                resolves.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(slow).await;
+                Json(vec![route_info("grid".into(), data_url)])
+            }
+        }),
+    ))
+    .await;
+    let client = RelayAwareHttpClient::new(
+        &registry_url,
+        expected_contract(),
+        &Default::default(),
+        RelayAwareClientConfig::default(),
+    )
+    .unwrap();
+    let target = tokio::task::block_in_place(|| {
+        client.resolve_http_target_with_deadline(connect_budget(20_000))
+    })
+    .unwrap();
+    assert_eq!(target.as_url(), data_url);
+    assert_eq!(resolves.load(Ordering::SeqCst), 1);
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    registry_handle.abort();
+    data_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_and_probe_without_a_caller_deadline_expire_at_the_default_guard() {
+    async fn stall() -> StatusCode {
+        tokio::time::sleep(Duration::from_secs(35)).await;
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+
+    let (data_url, data_handle) =
+        spawn_app(Router::new().route("/_probe/{route}", get(stall))).await;
+    let (registry_url, registry_handle) =
+        spawn_app(Router::new().route("/_resolve/stalled", get(stall)).route(
+            "/_resolve/grid",
+            get(move || async move { Json(vec![route_info("grid".into(), data_url)]) }),
+        ))
+        .await;
+    let attempt = |route_name: &str| {
+        let expected = ExpectedRouteContract {
+            route_name: route_name.into(),
+            ..expected_contract()
+        };
+        let client = RelayAwareHttpClient::new(
+            &registry_url,
+            expected,
+            &Default::default(),
+            RelayAwareClientConfig {
+                max_attempts: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tokio::task::spawn_blocking(move || {
+            let start = std::time::Instant::now();
+            let error = client
+                .resolve_http_target_with_deadline(Default::default())
+                .unwrap_err();
+            assert!(
+                matches!(error, HttpError::Request(ref request) if request.is_timeout()),
+                "expected the HTTP stage guard, got {error:?}",
+            );
+            assert!(start.elapsed() >= Duration::from_secs(30));
+        })
+    };
+    let (resolve, probe) = tokio::join!(attempt("stalled"), attempt("grid"));
+    resolve.unwrap();
+    probe.unwrap();
+    registry_handle.abort();
+    data_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_deadline_resolve_retry_keeps_original_budget() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempt_count = Arc::clone(&attempts);

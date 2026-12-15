@@ -14,7 +14,8 @@ use super::{
     url::peer_endpoint_url,
 };
 
-pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const PEER_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(5);
+const PEER_DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An outbound peer request failure, classified by whether dispatch could have begun.
 #[derive(Debug)]
@@ -110,17 +111,17 @@ impl PeerHttpClient {
             use_proxy: config.use_proxy,
             ..Default::default()
         };
-        let build = || -> Result<reqwest::Client, String> {
+        let builder = || {
             c2_http::relay_client_builder(&policy)
-                .map_err(|error| error.to_string())?
-                .connect_timeout(CONTROL_TIMEOUT)
-                .retry(reqwest::retry::never())
-                .build()
+                .map(|builder| builder.retry(reqwest::retry::never()))
                 .map_err(|error| error.to_string())
         };
         Ok(Self {
-            control: build()?,
-            data: build()?,
+            control: builder()?.build().map_err(|error| error.to_string())?,
+            data: builder()?
+                .connect_timeout(PEER_DATA_CONNECT_TIMEOUT)
+                .build()
+                .map_err(|error| error.to_string())?,
             iroh,
             configured_bridge: bridge.map(RelayBridgeSpec::base_url),
             // Keep membership available when the relay closes business
@@ -270,7 +271,7 @@ impl PeerHttpClient {
         path: &str,
         payload: &impl Serialize,
     ) -> Option<T> {
-        tokio::time::timeout(CONTROL_TIMEOUT, async {
+        tokio::time::timeout(PEER_MAINTENANCE_TIMEOUT, async {
             let response = self.post_control(address, path, payload).await.ok()?;
             if response.status() != StatusCode::OK {
                 return None;

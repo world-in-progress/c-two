@@ -599,7 +599,7 @@ impl RelayAwareHttpClient {
                 let probe = super::connect_deadline::run(
                     deadline,
                     "relay_probe",
-                    client.client.probe_route_async(&self.expected),
+                    client.client.probe_route_async(&self.expected, deadline),
                 )
                 .await;
                 match probe {

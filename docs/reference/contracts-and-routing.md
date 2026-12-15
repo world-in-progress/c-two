@@ -56,6 +56,8 @@ The control listener (`--bind`) serves registration, administration and the loca
 
 Relay resolution and data-plane calls are contract-scoped, not name-only. `cc.connect(CRMClass, name='...')` derives an `ExpectedRouteContract` from the CRM class and the route name. Runtime relay resolve, probe, and call paths must carry and validate the route name and complete contract identity. Do not add production APIs, fallback behavior, cache keys, or wire paths that resolve, probe, or call a CRM route by name alone. A future "find by name" or diagnostic relay-mesh lookup must be a separate discovery/admin surface that returns candidate route metadata and CRM tags; it must not be reused as the normal CRM call path.
 
+Each relay applies its own control timeout to forwarded probes, outcome queries and topic confirmations. For local outcome queries, the timeout starts when the relay takes a control slot and covers both upstream acquisition and the reply. For topic confirmations, it covers the Host's admission reply or head-sequence synchronization. Expiry releases the relay's wait and its control slot while IPC finishes any control record already sent. Peer membership traffic and data connections use separate guards. [Relay configuration](configuration.md#relay-and-bridge)
+
 Relay-discovered IPC fast paths must validate endpoint identity in Rust before accepting the IPC client. The relay response identity (`server_id` and `server_instance_id`) must match the identity returned by the IPC handshake, and then the requested route name must exist. Do not reintroduce Python-side or route-name-only trust decisions for relay IPC.
 
 ### Registration, mesh resolution, and peer state

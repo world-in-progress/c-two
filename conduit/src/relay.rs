@@ -38,6 +38,10 @@ pub struct RelayArgs {
     #[arg(long)]
     pub request_body_idle_timeout_secs: Option<f64>,
 
+    /// Synchronous business control request timeout in seconds.
+    #[arg(long)]
+    pub control_timeout_secs: Option<f64>,
+
     /// Edge certificate chain in PEM format. Requires --tls-key.
     #[arg(long)]
     pub tls_cert: Option<PathBuf>,
@@ -148,6 +152,7 @@ pub fn run(args: RelayArgs) -> Result<()> {
             edge_max_concurrent_streams: args.edge_max_concurrent_streams,
             edge_idle_timeout_secs: args.edge_idle_timeout_secs,
             request_body_idle_timeout_secs: args.request_body_idle_timeout_secs,
+            control_timeout_secs: args.control_timeout_secs,
             edge_bind: args.edge_bind,
             tls_cert: args.tls_cert,
             tls_key: args.tls_key,
@@ -181,6 +186,10 @@ pub fn run(args: RelayArgs) -> Result<()> {
         println!(
             "request_body_idle_timeout_secs={}",
             config.request_body_idle_timeout.as_secs_f64()
+        );
+        println!(
+            "control_timeout_secs={}",
+            config.control_timeout.as_secs_f64()
         );
         if let Some(edge) = &config.edge_bind {
             println!("edge_max_connections={}", config.edge_max_connections);

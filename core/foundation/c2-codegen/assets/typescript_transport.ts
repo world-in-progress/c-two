@@ -885,10 +885,6 @@ class C2CallBudget {
     this.remaining();
     return result.value;
   }
-  stageLimit(limit: number): number {
-    const remaining = this.remaining();
-    return remaining === null ? limit : limit === 0 ? remaining : Math.min(remaining, limit);
-  }
 }
 
 function callDeadlineError(phase: "pre_dispatch" | "dispatch_uncertain", message = "call deadline exceeded"): C2CoreError {
@@ -1308,7 +1304,15 @@ function createRelayTransport<Payload extends C2ResponsePayload>(baseUrl: string
   const fetchImpl = normalizeFetch(normalizedOptions.fetch, "C-Two relay fetch") ?? globalFetch();
   const headers = normalizeHttpHeaders(normalizedOptions.headers, "C-Two relay headers");
   const callTimeoutMs = normalizeTimeoutMs(normalizedOptions.callTimeoutMs, "C-Two relay callTimeoutMs", 300_000);
-  const resolveTimeoutMs = normalizeTimeoutMs(normalizedOptions.resolveTimeoutMs, "C-Two relay resolveTimeoutMs", 5_000);
+  const resolveTimeoutMs = normalizeTimeoutMs(normalizedOptions.resolveTimeoutMs, "C-Two relay resolveTimeoutMs", 30_000);
+  const resolveLimit = (budget: C2CallBudget): number => {
+    const remaining = budget.remaining();
+    if (remaining === null) return resolveTimeoutMs;
+    if (resolveTimeoutMs === 0 || (normalizedOptions.resolveTimeoutMs === undefined && budget.explicitTimeout)) {
+      return remaining;
+    }
+    return Math.min(remaining, resolveTimeoutMs);
+  };
   const allocator = normalizeResponsePayloadAllocator(normalizedOptions.responsePayloadAllocator, "C-Two relay responsePayloadAllocator");
   const unknownLengthStrategy = normalizeResponsePayloadUnknownLengthStrategy(normalizedOptions.responsePayloadUnknownLengthStrategy, "C-Two relay responsePayloadUnknownLengthStrategy");
   const unknownLengthMaxBytes = normalizeUnknownLengthBufferMaxBytes(normalizedOptions.responsePayloadUnknownLengthMaxBytes, "C-Two relay responsePayloadUnknownLengthMaxBytes");
@@ -1339,7 +1343,7 @@ function createRelayTransport<Payload extends C2ResponsePayload>(baseUrl: string
     }
     const endpoint = await budget.wait(subscriptionEndpoint);
     requireOpen();
-    const limit = budget.stageLimit(resolveTimeoutMs) || undefined;
+    const limit = resolveLimit(budget) || undefined;
     await budget.wait(endpoint.prepare(route, requireRouteContractIdentity(contract), limit));
     requireOpen();
     return endpoint;
@@ -1407,7 +1411,7 @@ function createRelayTransport<Payload extends C2ResponsePayload>(baseUrl: string
     let firstLocalFailure: unknown;
     let lastError: unknown;
     const excluded = new Set<string>();
-    const resolve = () => resolveRelayRoutes(fetchImpl, anchorUrl, routeName, contract, headers, budget.stageLimit(resolveTimeoutMs));
+    const resolve = () => resolveRelayRoutes(fetchImpl, anchorUrl, routeName, contract, headers, resolveLimit(budget));
     let routes = await resolve();
     while (true) {
       budget.remaining();
@@ -1452,7 +1456,7 @@ function createRelayTransport<Payload extends C2ResponsePayload>(baseUrl: string
       let resolveAgain = false;
       for (const route of available) {
         try {
-          await probeResolvedHttpRoute(fetchImpl, route.relayUrl, routeName, contract, headers, budget.stageLimit(resolveTimeoutMs));
+          await probeResolvedHttpRoute(fetchImpl, route.relayUrl, routeName, contract, headers, resolveLimit(budget));
           budget.remaining();
           return { relayUrl: route.relayUrl, needsAcquire: false };
         } catch (failure) {

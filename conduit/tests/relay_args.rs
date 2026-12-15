@@ -22,6 +22,7 @@ fn relay_help_exposes_current_options() {
         "--edge-max-concurrent-streams",
         "--edge-idle-timeout-secs",
         "--request-body-idle-timeout-secs",
+        "--control-timeout-secs",
         "--tls-cert",
         "--tls-key",
         "--tls-auto",
@@ -503,6 +504,8 @@ fn relay_dry_run_reports_effective_edge_and_upload_limits() {
             "7",
             "--request-body-idle-timeout-secs",
             "0.125",
+            "--control-timeout-secs",
+            "12.5",
             "--dry-run",
         ])
         .assert()
@@ -510,6 +513,7 @@ fn relay_dry_run_reports_effective_edge_and_upload_limits() {
         .stdout(predicate::str::contains("edge_max_connections=4\n"))
         .stdout(predicate::str::contains("edge_max_concurrent_streams=7\n"))
         .stdout(predicate::str::contains("edge_idle_timeout_secs=2.5\n"))
+        .stdout(predicate::str::contains("control_timeout_secs=12.5\n"))
         .stdout(predicate::str::contains(
             "request_body_idle_timeout_secs=0.125\n",
         ));
@@ -518,8 +522,53 @@ fn relay_dry_run_reports_effective_edge_and_upload_limits() {
         .args(["relay", "--dry-run"])
         .assert()
         .success()
+        .stdout(predicate::str::contains("control_timeout_secs=30\n"))
         .stdout(predicate::str::contains(
             "request_body_idle_timeout_secs=30\n",
         ))
         .stdout(predicate::str::contains("edge_max_connections").not());
+}
+
+#[test]
+fn relay_control_timeout_follows_cli_env_and_file_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay.env");
+    std::fs::write(&path, "C2_RELAY_CONTROL_TIMEOUT_SECS=3.5\n").unwrap();
+    for (cli, env, expected) in [
+        (None, None, 3.5),
+        (None, Some("7"), 7.0),
+        (Some("11"), Some("7"), 11.0),
+    ] {
+        let mut cmd = isolated_relay_command();
+        cmd.env("C2_ENV_FILE", &path).args(["relay", "--dry-run"]);
+        if let Some(env) = env {
+            cmd.env("C2_RELAY_CONTROL_TIMEOUT_SECS", env);
+        }
+        if let Some(cli) = cli {
+            cmd.args(["--control-timeout-secs", cli]);
+        }
+        cmd.assert()
+            .success()
+            .stdout(predicate::str::contains(format!(
+                "control_timeout_secs={expected}\n"
+            )));
+    }
+}
+
+#[test]
+fn relay_rejects_invalid_control_timeouts() {
+    for value in ["0", "-1", "NaN", "inf", "1e-10", "1e30", "invalid"] {
+        isolated_relay_command()
+            .args([
+                "relay",
+                "--dry-run",
+                &format!("--control-timeout-secs={value}"),
+            ])
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("CONTROL_TIMEOUT_SECS")
+                    .or(predicate::str::contains("--control-timeout-secs")),
+            );
+    }
 }
