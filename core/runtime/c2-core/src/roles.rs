@@ -22,8 +22,13 @@ use c2_mem::{DomainBudget, DomainObserverWeak, DomainSnapshot};
 
 use crate::{AdmissionHook, LifecycleError};
 
-fn load_catalog() -> Result<EnvCatalog, LifecycleError> {
-    EnvCatalog::load(ConfigSources::from_process())
+fn load_catalog(inherit_env: bool) -> Result<EnvCatalog, LifecycleError> {
+    let sources = if inherit_env {
+        ConfigSources::from_process()
+    } else {
+        ConfigSources::empty()
+    };
+    EnvCatalog::load(sources)
         .map_err(|error| LifecycleError::Configuration(error.to_string()))
 }
 
@@ -39,9 +44,10 @@ pub(crate) struct RoleDomainStats {
 
 /// One role's capacity state: accepted code overrides, the catalog captured
 /// at freeze, the frozen limits, and the accounting budget itself.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RoleDomain {
     overrides: DomainLimitsOverrides,
+    inherit_env: bool,
     /// Catalog captured at freeze; later idempotence comparisons resolve
     /// against this snapshot instead of re-reading the environment.
     catalog: Option<EnvCatalog>,
@@ -50,15 +56,33 @@ pub(crate) struct RoleDomain {
     generation: u64,
 }
 
+impl Default for RoleDomain {
+    fn default() -> Self {
+        Self::new(Default::default())
+    }
+}
+
 impl RoleDomain {
     pub(crate) fn new(overrides: DomainLimitsOverrides) -> Self {
+        Self::new_with_inherit_env(overrides, true)
+    }
+
+    pub(crate) fn new_with_inherit_env(
+        overrides: DomainLimitsOverrides,
+        inherit_env: bool,
+    ) -> Self {
         Self {
             overrides,
+            inherit_env,
             catalog: None,
             limits: None,
             budget: None,
             generation: 0,
         }
+    }
+
+    pub(crate) fn inherit_env(&self) -> bool {
+        self.inherit_env
     }
 
     pub(crate) fn frozen(&self) -> bool {
@@ -99,8 +123,8 @@ impl RoleDomain {
             return Ok(());
         }
         // Pre-freeze validation resolves the complete candidate truthfully
-        // against the current environment; nothing is frozen yet.
-        let catalog = load_catalog()?;
+        // against the role's configured sources; nothing is frozen yet.
+        let catalog = load_catalog(self.inherit_env)?;
         ConfigResolver::resolve_domain_limits(&candidate, &catalog).map_err(config_error)?;
         self.overrides = candidate;
         Ok(())
@@ -122,7 +146,7 @@ impl RoleDomain {
         if let Some(budget) = &self.budget {
             return Ok(budget.clone());
         }
-        let catalog = load_catalog()?;
+        let catalog = load_catalog(self.inherit_env)?;
         self.freeze_with_catalog(catalog)
     }
 
@@ -241,9 +265,17 @@ pub(crate) struct ServerRole {
 }
 
 impl ServerRole {
+    #[allow(dead_code)]
     pub(crate) fn new(server_overrides: ServerConfigOverrides) -> Self {
+        Self::new_with_inherit_env(server_overrides, true)
+    }
+
+    pub(crate) fn new_with_inherit_env(
+        server_overrides: ServerConfigOverrides,
+        inherit_env: bool,
+    ) -> Self {
         Self {
-            domain: RoleDomain::new(server_overrides.domain_limits),
+            domain: RoleDomain::new_with_inherit_env(server_overrides.domain_limits, inherit_env),
             server_overrides,
             resolved: None,
             host_settings: None,
@@ -353,7 +385,7 @@ impl ServerRole {
             self.domain.adopt_overrides(limits);
             return Ok(());
         }
-        let catalog = load_catalog()?;
+        let catalog = load_catalog(self.domain.inherit_env())?;
         Self::resolve(&candidate, &catalog)?;
         let limits = candidate.domain_limits;
         self.server_overrides = candidate;
@@ -400,7 +432,7 @@ impl ServerRole {
                 restart: true,
             });
         }
-        let catalog = load_catalog()?;
+        let catalog = load_catalog(self.domain.inherit_env())?;
         let mut resolved = Self::resolve(&candidate, &catalog)?;
         let host_settings = settings(&catalog, None)?;
         self.auto_identity = resolved.server_id.is_none();

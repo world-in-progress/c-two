@@ -756,9 +756,13 @@ def test_shutdown_warns_when_native_cleanup_barrier_is_unconfirmed(caplog) -> No
             *,
             max_outstanding_calls: int | None = None,
             memory_budget_bytes: int | None = None,
+            use_process_relay_anchor: bool = True,
+            inherit_env: bool = True,
             **_kwargs,
         ) -> None:
             self.relay_anchor_address_override = None
+            self.use_process_relay_anchor = use_process_relay_anchor
+            self.inherit_env = inherit_env
             self._outcome = outcome if outcome is not None else {'relay_errors': []}
             self.adopted_observations: list[object] = []
             self.begin_shutdown_timeouts: list[float] = []

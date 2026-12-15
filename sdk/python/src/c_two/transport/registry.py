@@ -164,17 +164,25 @@ class Runtime:
     fork before initializing C-Two, or exec after fork.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, inherit_env: bool = True) -> None:
         _native.ensure_owner_process()
+        if not isinstance(inherit_env, bool):
+            raise TypeError('inherit_env must be a bool')
         from c_two._native import RuntimeSession
 
         self._lock = threading.Lock()
         self._server: Server | None = None
-        self._runtime_session = RuntimeSession()
+        self._runtime_session = RuntimeSession(inherit_env=inherit_env)
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    @property
+    def inherit_env(self) -> bool:
+        """Whether this Runtime reads C-Two environment variables and env files."""
+        _native.ensure_owner_process()
+        return self._runtime_session.inherit_env
 
     def set_local_endpoint(self, *, root: str | None = None) -> None:
         """Forward the code root to Core's endpoint resolver."""
@@ -199,7 +207,10 @@ class Runtime:
     def _swap_runtime_session(self) -> None:
         """Publish a replacement after completed retirement, under the binding lock."""
         previous = self._runtime_session
-        replacement = type(previous)()
+        replacement = type(previous)(
+            use_process_relay_anchor=previous.use_process_relay_anchor,
+            inherit_env=previous.inherit_env,
+        )
         replacement.inherit_local_endpoint_selection(previous)
         replacement.inherit_retirement(previous)
         replacement.set_relay_anchor_address(previous.relay_anchor_address_override)

@@ -49,7 +49,8 @@ mod connect_attempt_tests {
     fn retirement_owner_lock_timeout_does_not_seal_or_hold_the_gil() {
         Python::initialize();
         Python::attach(|py| {
-            let session = Py::new(py, PyRuntimeSession::new(None, None, false).unwrap()).unwrap();
+            let session =
+                Py::new(py, PyRuntimeSession::new(None, None, false, true).unwrap()).unwrap();
             let borrowed = session.borrow(py);
             let owner = borrowed.host.lock();
             let worker_session = session.clone_ref(py);
@@ -133,7 +134,8 @@ cc.error.CoreError.__init__ = observe_error
             let runtime = globals.get_item("runtime").unwrap().unwrap().unbind();
             // The embedded test crate and installed extension have separate
             // PyType identities. Give the real SDK Runtime this test's native instance.
-            let session = Py::new(py, PyRuntimeSession::new(None, None, false).unwrap()).unwrap();
+            let session =
+                Py::new(py, PyRuntimeSession::new(None, None, false, true).unwrap()).unwrap();
             runtime
                 .bind(py)
                 .setattr("_runtime_session", session.clone_ref(py))
@@ -227,7 +229,7 @@ cc.error.CoreError.__init__ = observe_error
         Python::initialize();
         Python::attach(|py| {
             let session =
-                Py::new(py, PyRuntimeSession::new(None, None, false).unwrap()).unwrap();
+                Py::new(py, PyRuntimeSession::new(None, None, false, true).unwrap()).unwrap();
             let globals = PyDict::new(py);
             globals.set_item("session", session.clone_ref(py)).unwrap();
             py.run(
@@ -285,7 +287,7 @@ bridge = ReenteringBridge(session)
         Python::initialize();
         Python::attach(|py| {
             let session =
-                Py::new(py, PyRuntimeSession::new(None, None, false).unwrap()).unwrap();
+                Py::new(py, PyRuntimeSession::new(None, None, false, true).unwrap()).unwrap();
             let globals = PyDict::new(py);
             globals.set_item("session", session.clone_ref(py)).unwrap();
             py.run(
@@ -350,7 +352,7 @@ loser = LoserBridge(session)
         Python::initialize();
         Python::attach(|py| {
             let session =
-                Py::new(py, PyRuntimeSession::new(None, None, false).unwrap()).unwrap();
+                Py::new(py, PyRuntimeSession::new(None, None, false, true).unwrap()).unwrap();
             let globals = PyDict::new(py);
             globals.set_item("session", session.clone_ref(py)).unwrap();
             py.run(
@@ -438,7 +440,7 @@ native_mod.NativeServerBridge.__init__ = gated_init
         Python::initialize();
         Python::attach(|py| {
             let session =
-                Py::new(py, PyRuntimeSession::new(None, None, false).unwrap()).unwrap();
+                Py::new(py, PyRuntimeSession::new(None, None, false, true).unwrap()).unwrap();
             let bridge = py.eval(pyo3::ffi::c_str!("object()"), None, None).unwrap().unbind();
             {
                 let borrowed = session.borrow(py);
@@ -471,7 +473,7 @@ native_mod.NativeServerBridge.__init__ = gated_init
         Python::initialize();
         Python::attach(|py| {
             let session =
-                Py::new(py, PyRuntimeSession::new(None, None, false).unwrap()).unwrap();
+                Py::new(py, PyRuntimeSession::new(None, None, false, true).unwrap()).unwrap();
             let borrowed = session.borrow(py);
             let host_owner = borrowed.host.lock();
 
@@ -587,7 +589,7 @@ native_mod.NativeServerBridge.__init__ = gated_init
         Python::initialize();
         Python::attach(|py| {
             let session =
-                Py::new(py, PyRuntimeSession::new(None, None, false).unwrap()).unwrap();
+                Py::new(py, PyRuntimeSession::new(None, None, false, true).unwrap()).unwrap();
             let wait = PyRuntimeSession::begin_shutdown(session.clone_ref(py), py, 5.0).unwrap();
             let outcome = wait.observe(py).unwrap();
             assert!(outcome
@@ -1089,15 +1091,17 @@ impl PyRuntimeSession {
     }
 
     #[new]
-    #[pyo3(signature = (*, server_id=None, startup_timeout=None, use_process_relay_anchor=true))]
+    #[pyo3(signature = (*, server_id=None, startup_timeout=None, use_process_relay_anchor=true, inherit_env=true))]
     fn new(
         server_id: Option<String>,
         startup_timeout: Option<f64>,
         use_process_relay_anchor: bool,
+        inherit_env: bool,
     ) -> PyResult<Self> {
         ensure_owner_process()?;
         let inner = Runtime::new(RuntimeOptions {
             use_process_relay_anchor,
+            inherit_env,
             ..RuntimeOptions::default()
         })
         .map_err(runtime_configuration_error_to_py)?;
@@ -1120,6 +1124,16 @@ impl PyRuntimeSession {
             server_bridge: Mutex::new(ServerBridgeSlot::default()),
             admission_hook: Mutex::new(None),
         })
+    }
+
+    #[getter]
+    fn inherit_env(&self) -> bool {
+        self.inner.inherit_env()
+    }
+
+    #[getter]
+    fn use_process_relay_anchor(&self) -> bool {
+        self.inner.use_process_relay_anchor()
     }
 
     fn local_copy_tracker(&self) -> PyLocalCopyTracker {

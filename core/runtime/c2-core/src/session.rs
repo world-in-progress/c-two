@@ -98,6 +98,10 @@ pub struct RuntimeOptions {
     pub local_endpoint: c2_config::LocalEndpointOptions,
     pub relay_anchor_address: Option<String>,
     pub use_process_relay_anchor: bool,
+    /// Whether this Runtime reads C-Two environment variables (`C2_*`),
+    /// `C2_ENV_FILE`, and `.env` files. When `false`, only explicit code
+    /// overrides and Core defaults apply.
+    pub inherit_env: bool,
 }
 
 impl Default for RuntimeOptions {
@@ -107,6 +111,7 @@ impl Default for RuntimeOptions {
             local_endpoint: Default::default(),
             relay_anchor_address: None,
             use_process_relay_anchor: true,
+            inherit_env: true,
         }
     }
 }
@@ -247,6 +252,7 @@ fn route_close_from_server_outcome(outcome: ServerRouteCloseOutcome) -> RouteClo
 /// Once initialized, a forked child must exec before running C-Two again.
 #[derive(Clone)]
 pub struct Runtime {
+    inherit_env: bool,
     state: Arc<Mutex<RuntimeState>>,
 }
 
@@ -544,6 +550,22 @@ impl Drop for RuntimeState {
 }
 
 impl Runtime {
+    pub fn inherit_env(&self) -> bool {
+        self.inherit_env
+    }
+
+    pub fn use_process_relay_anchor(&self) -> bool {
+        self.state.lock().use_process_relay_anchor
+    }
+
+    fn default_config_sources(&self) -> c2_config::ConfigSources {
+        if self.inherit_env {
+            c2_config::ConfigSources::from_process()
+        } else {
+            c2_config::ConfigSources::empty()
+        }
+    }
+
     pub(crate) fn same_instance(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
     }
@@ -839,15 +861,21 @@ impl Runtime {
 
     pub fn new(options: RuntimeOptions) -> Result<Self, LifecycleError> {
         ensure_owner_process()?;
-        let mut client_domain = crate::roles::RoleDomain::new(options.client_limits);
+        let inherit_env = options.inherit_env;
+        let mut client_domain =
+            crate::roles::RoleDomain::new_with_inherit_env(options.client_limits, inherit_env);
         if options.client_limits != c2_config::DomainLimitsOverrides::default() {
             client_domain.update(c2_config::DomainLimitsPatch::default())?;
         }
         Ok(Self {
+            inherit_env,
             state: Arc::new(Mutex::new(RuntimeState {
                 connection_event_source: c2_local::ConnectionEventSource::new(),
                 client_domain,
-                server_role: crate::roles::ServerRole::new(Default::default()),
+                server_role: crate::roles::ServerRole::new_with_inherit_env(
+                    Default::default(),
+                    inherit_env,
+                ),
                 host_slot: HostSlot::default(),
                 local_endpoint_options: options.local_endpoint,
                 local_endpoint_sources: None,
@@ -1018,7 +1046,12 @@ impl Runtime {
     ) -> Result<(), LifecycleError> {
         ensure_owner_process()?;
         // Resolver file reads and platform scope lookup run outside Runtime metadata.
-        let context = resolve_local_endpoint(options.clone(), sources.clone())?;
+        let context = resolve_local_endpoint(
+            options.clone(),
+            sources
+                .clone()
+                .unwrap_or_else(|| self.default_config_sources()),
+        )?;
         let mut state = self.state.lock();
         if let Some(frozen) = &state.frozen_local_endpoint {
             return if frozen == &context {
@@ -1188,7 +1221,10 @@ impl Runtime {
                     c2_config::ConfigResolver::resolve_local_endpoint(options, catalog)
                         .map_err(|error| LifecycleError::Configuration(error.to_string()))
                 }
-                (sources, _) => resolve_local_endpoint(options, sources),
+                (sources, _) => resolve_local_endpoint(
+                    options,
+                    sources.unwrap_or_else(|| self.default_config_sources()),
+                ),
             };
             let mut state = connect_state_lock(&self.state, deadline, "runtime_context_wait")?;
             if let Some(context) = &state.frozen_local_endpoint {
@@ -1651,7 +1687,7 @@ impl Runtime {
         if let Some(frozen) = state.server_role.resolved() {
             return Ok(frozen.ipc);
         }
-        let catalog = c2_config::EnvCatalog::load(c2_config::ConfigSources::from_process())
+        let catalog = c2_config::EnvCatalog::load(self.default_config_sources())
             .map_err(|error| LifecycleError::Configuration(error.to_string()))?;
         c2_config::ConfigResolver::resolve_server(state.server_role.overrides(), &catalog)
             .map(|resolved| resolved.ipc)
@@ -1676,7 +1712,7 @@ impl Runtime {
         }
         let catalog = match state.client_domain.catalog_ref() {
             Some(catalog) => catalog.clone(),
-            None => c2_config::EnvCatalog::load(c2_config::ConfigSources::from_process())
+            None => c2_config::EnvCatalog::load(self.default_config_sources())
                 .map_err(|error| LifecycleError::Configuration(error.to_string()))?,
         };
         let anchor = match configured_anchor {
@@ -1812,7 +1848,7 @@ impl Runtime {
         if !use_process_relay_anchor {
             return Ok(None);
         }
-        let catalog = c2_config::EnvCatalog::load(c2_config::ConfigSources::from_process())
+        let catalog = c2_config::EnvCatalog::load(self.default_config_sources())
             .map_err(|e| LifecycleError::Relay(e.to_string()))?;
         c2_config::ConfigResolver::resolve_relay_anchor_address(&catalog)
             .map_err(|e| LifecycleError::Relay(e.to_string()).into())
@@ -3077,11 +3113,10 @@ pub(crate) fn canonical_relay_anchor_address(address: &str) -> String {
 
 fn resolve_local_endpoint(
     options: c2_config::LocalEndpointOptions,
-    sources: Option<c2_config::ConfigSources>,
+    sources: c2_config::ConfigSources,
 ) -> Result<c2_config::LocalEndpointContext, LifecycleError> {
-    let catalog =
-        c2_config::EnvCatalog::load(sources.unwrap_or_else(c2_config::ConfigSources::from_process))
-            .map_err(|error| LifecycleError::Configuration(error.to_string()))?;
+    let catalog = c2_config::EnvCatalog::load(sources)
+        .map_err(|error| LifecycleError::Configuration(error.to_string()))?;
     c2_config::ConfigResolver::resolve_local_endpoint(options, &catalog)
         .map_err(|error| LifecycleError::Configuration(error.to_string()))
 }
@@ -5103,6 +5138,267 @@ mod tests {
         assert_eq!(retired.memory.used_bytes, 0);
         assert_eq!(runtime_b.memory_stats().client, b);
         assert!(!b.closed);
+    }
+
+    #[test]
+    fn runtime_inherit_env_false_ignores_poisoned_env_and_env_files() {
+        const CHILD_FLAG: &str = "C2_TEST_INHERIT_ENV_POISONED_CHILD";
+        if std::env::var_os(CHILD_FLAG).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let env_file = temp.path().join("poisoned.env");
+            std::fs::write(
+                &env_file,
+                "C2_MEMORY_BUDGET_BYTES=not-a-number\nC2_RELAY_ANCHOR_ADDRESS=http://127.0.0.1:1\n",
+            )
+            .unwrap();
+            std::fs::write(
+                temp.path().join(".env"),
+                "C2_MAX_PAYLOAD_SIZE=not-a-number\nC2_RELAY_USE_PROXY=not-a-bool\n",
+            )
+            .unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "session::tests::runtime_inherit_env_false_ignores_poisoned_env_and_env_files",
+                "--nocapture",
+            ])
+            .current_dir(temp.path())
+            .env(CHILD_FLAG, "1")
+            .env("C2_ENV_FILE", &env_file)
+            .env("C2_RELAY_ANCHOR_ADDRESS", "http://127.0.0.1:1")
+            .env("C2_RELAY_USE_PROXY", "not-a-bool")
+            .env("C2_MEMORY_BUDGET_BYTES", "not-a-number")
+            .env("C2_FILE_SPILL_BUDGET_BYTES", "not-a-number")
+            .env("C2_CALL_MAX_OUTSTANDING", "not-a-number")
+            .env("C2_MAX_PAYLOAD_SIZE", "not-a-number")
+            .env("C2_MAX_EXECUTION_WORKERS", "not-a-number")
+            .env("C2_IPC_ROOT", "relative-poisoned-ipc-root");
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let isolated = Runtime::new(RuntimeOptions {
+            inherit_env: false,
+            ..RuntimeOptions::default()
+        })
+        .unwrap();
+        assert!(!isolated.inherit_env());
+        assert!(isolated.use_process_relay_anchor());
+
+        isolated
+            .update_client_config(crate::roles::ClientConfigPatch {
+                domain_limits: DomainLimitsPatch {
+                    memory_budget_bytes: ConfigField::Set(64 * 1024 * 1024),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        isolated
+            .update_server_config(c2_config::ServerConfigPatch {
+                max_payload_size: ConfigField::Set(32 * 1024 * 1024),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            isolated.server_ipc_config().unwrap().max_payload_size,
+            32 * 1024 * 1024
+        );
+        assert!(isolated.local_endpoint_context().is_ok());
+
+        #[cfg(unix)]
+        let _custom_root = {
+            let root = tempfile::Builder::new()
+                .prefix("c2-iso-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            isolated
+                .set_local_endpoint(c2_config::LocalEndpointOptions {
+                    unix_root: Some(root.path().to_path_buf()),
+                })
+                .unwrap();
+            assert_eq!(
+                isolated.local_endpoint_context().unwrap().unix_root(),
+                Some(root.path())
+            );
+            root
+        };
+
+        assert_eq!(isolated.effective_relay_anchor_address().unwrap(), None);
+        assert!(matches!(
+            isolated.relay_business_config_with_deadline(None, ConnectDeadline::default()),
+            Err(crate::Error::Lifecycle(LifecycleError::MissingRelayAddress))
+        ));
+
+        // Explicit relay anchor works and ignores poisoned C2_RELAY_USE_PROXY/C2_ENV_FILE.
+        isolated.set_relay_anchor_address(Some("http://127.0.0.1:18080/".into()));
+        assert_eq!(
+            isolated.effective_relay_anchor_address().unwrap().as_deref(),
+            Some("http://127.0.0.1:18080")
+        );
+        let (anchor, relay_cfg) = isolated
+            .relay_business_config_with_deadline(None, ConnectDeadline::default())
+            .unwrap();
+        assert_eq!(anchor, "http://127.0.0.1:18080");
+        assert!(!relay_cfg.use_proxy);
+        assert_eq!(
+            isolated
+                .memory_stats()
+                .client
+                .memory
+                .expect("client domain froze")
+                .limit_bytes,
+            64 * 1024 * 1024
+        );
+
+        // Clear the explicit anchor override and start a Host without .without_relay():
+        // poisoned C2_RELAY_ANCHOR_ADDRESS and C2_* vars must be ignored.
+        isolated.set_relay_anchor_address(None);
+        let host = isolated.host(crate::HostOptions::default()).unwrap();
+        assert_eq!(
+            isolated.server_config().unwrap().ipc.max_payload_size,
+            32 * 1024 * 1024
+        );
+        assert!(
+            host.shutdown_with_timeout(Duration::from_secs(5))
+                .runtime_barrier_error
+                .is_none()
+        );
+        drop(host);
+
+        // Meanwhile an inherit_env: true Runtime in the same process still reads process env.
+        let inherited = Runtime::new(RuntimeOptions::default()).unwrap();
+        assert!(inherited.inherit_env());
+        assert!(inherited.server_ipc_config().is_err());
+        assert!(
+            inherited
+                .update_client_config(crate::roles::ClientConfigPatch::default())
+                .is_err()
+        );
+        assert!(
+            inherited
+                .update_server_config(c2_config::ServerConfigPatch::default())
+                .is_err()
+        );
+        assert!(inherited.local_endpoint_context().is_err());
+    }
+
+    #[test]
+    fn runtime_inherit_env_false_coexists_with_dotenv_and_inheriting_runtime() {
+        const CHILD_FLAG: &str = "C2_TEST_INHERIT_ENV_DOTENV_CHILD";
+        if std::env::var_os(CHILD_FLAG).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let mut dotenv = String::from(concat!(
+                "C2_RELAY_ANCHOR_ADDRESS=http://127.0.0.1:19999\n",
+                "C2_RELAY_USE_PROXY=true\n",
+                "C2_MEMORY_BUDGET_BYTES=1048576\n",
+                "C2_MAX_PAYLOAD_SIZE=2097152\n",
+            ));
+            #[cfg(unix)]
+            dotenv.push_str("C2_IPC_ROOT=/tmp/c2-dotenv-root\n");
+            std::fs::write(temp.path().join(".env"), dotenv).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::runtime_inherit_env_false_coexists_with_dotenv_and_inheriting_runtime",
+                    "--nocapture",
+                ])
+                .current_dir(temp.path())
+                .env(CHILD_FLAG, "1")
+                .env_remove("C2_ENV_FILE")
+                .env_remove("C2_RELAY_ANCHOR_ADDRESS")
+                .env_remove("C2_RELAY_USE_PROXY")
+                .env_remove("C2_MEMORY_BUDGET_BYTES")
+                .env_remove("C2_FILE_SPILL_BUDGET_BYTES")
+                .env_remove("C2_CALL_MAX_OUTSTANDING")
+                .env_remove("C2_MAX_PAYLOAD_SIZE")
+                .env_remove("C2_MAX_EXECUTION_WORKERS")
+                .env_remove("C2_IPC_ROOT")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let isolated = Runtime::new(RuntimeOptions {
+            inherit_env: false,
+            ..RuntimeOptions::default()
+        })
+        .unwrap();
+        let inherited = Runtime::new(RuntimeOptions::default()).unwrap();
+
+        assert_eq!(isolated.effective_relay_anchor_address().unwrap(), None);
+        assert_eq!(
+            inherited
+                .effective_relay_anchor_address()
+                .unwrap()
+                .as_deref(),
+            Some("http://127.0.0.1:19999")
+        );
+        #[cfg(unix)]
+        {
+            let dotenv_root = std::path::Path::new("/tmp/c2-dotenv-root");
+            assert_ne!(
+                isolated.local_endpoint_context().unwrap().unix_root(),
+                Some(dotenv_root)
+            );
+            assert_eq!(
+                inherited.local_endpoint_context().unwrap().unix_root(),
+                Some(dotenv_root)
+            );
+        }
+
+        assert_eq!(
+            isolated.server_ipc_config().unwrap().max_payload_size,
+            ServerIpcConfig::default().max_payload_size
+        );
+        assert_eq!(
+            inherited.server_ipc_config().unwrap().max_payload_size,
+            2_097_152
+        );
+
+        let (iso_anchor, iso_relay) = isolated
+            .relay_business_config_with_deadline(
+                Some("http://127.0.0.1:18080".into()),
+                ConnectDeadline::default(),
+            )
+            .unwrap();
+        assert_eq!(iso_anchor, "http://127.0.0.1:18080");
+        assert!(!iso_relay.use_proxy);
+        assert_eq!(
+            isolated
+                .memory_stats()
+                .client
+                .memory
+                .unwrap()
+                .limit_bytes,
+            c2_config::DomainLimits::default().memory_budget_bytes
+        );
+
+        let (inh_anchor, inh_relay) = inherited
+            .relay_business_config_with_deadline(None, ConnectDeadline::default())
+            .unwrap();
+        assert_eq!(inh_anchor, "http://127.0.0.1:19999");
+        assert!(inh_relay.use_proxy);
+        assert_eq!(
+            inherited
+                .memory_stats()
+                .client
+                .memory
+                .unwrap()
+                .limit_bytes,
+            1_048_576
+        );
     }
 }
 

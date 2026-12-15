@@ -4,7 +4,7 @@
 
 ## 配置来源与生效时机
 
-Rust Core 按 **显式代码或 CLI 覆盖 > 进程环境变量 > `.env` > 默认值** 解析配置。默认读取当前工作目录的 `.env`。在进程环境中设置 `C2_ENV_FILE` 可选择其他文件，设为空字符串则关闭文件读取。Rust 可通过 `ConfigSources` 显式选择来源。每个角色域激活时捕获一次 `EnvCatalog` 用于解析。relay 启动与 `--dry-run` 共用解析器，各自只读取一次。见[环境变量模板](../../.env.example)。
+Rust Core 按 **显式代码或 CLI 覆盖 > 进程环境变量 > `.env` > 默认值** 解析配置。默认读取当前工作目录的 `.env`。在进程环境中设置 `C2_ENV_FILE` 可选择其他文件，设为空字符串则关闭文件读取。Rust 可通过 `ConfigSources` 显式选择来源。若需在不修改进程环境变量的前提下让单个 Runtime 实例隔离所有 C-Two 环境变量与环境文件（`C2_*`、`C2_ENV_FILE`、`.env`），可在 Python 中构造 `cc.Runtime(inherit_env=False)`，或在 Rust 中设置 `RuntimeOptions { inherit_env: false, ..Default::default() }`；该实例仅采用显式代码覆盖与 Core 默认值，该设置在 Python `Runtime.shutdown()` 完成交接复用后保持不变，且不影响 `HOME`、`TMPDIR` 等操作系统/进程级变量。每个角色域激活时捕获一次 `EnvCatalog` 用于解析。relay 启动与 `--dry-run` 共用解析器，各自只读取一次。见[环境变量模板](../../.env.example)。
 
 ## 环境变量
 
@@ -53,7 +53,7 @@ Rust Core 按 **显式代码或 CLI 覆盖 > 进程环境变量 > `.env` > 默�
 
 Core Runtime 在首次远端业务连接或调用尝试时创建 `client` 域，在首次 Host 启动尝试时创建 `server` 域。冻结后启动失败仍保持冻结。Host 启动及经 relay 注册或注销路由时，业务客户端域保持未激活。Python `thread_local` 调用计入目标 Host 的 `N`。如果同一进程承载资源并远端调用下游资源，两侧各自计费和占用调用槽。两侧继承相同 `M` 时，合计记账上限为 `2M`。进程 RSS 还包含其他内存。
 
-Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`cc.set_server` 还接受 `server_id`、`startup_timeout`、`max_payload_size`、`max_execution_workers` 和 `admission_hook`。身份、启动超时与 `admission_hook` 只通过代码设置。显式创建的 `cc.Runtime()` 使用相应实例方法。在 Rust 中，`RuntimeOptions` 拥有客户端容量、本地端点和发现选项，`HostOptions` 拥有服务端身份、启动、承载上限、服务端容量与可选的准入钩子（`HostOptions::with_admission_hook` / `without_admission_hook`）。每个 Node 连接器拥有一个仅使用客户端域的 Core Runtime，接受 [C ABI](c-abi.md#client-domain-endpoints-and-calls) 所列的三个容量选项。
+Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`cc.set_server` 还接受 `server_id`、`startup_timeout`、`max_payload_size`、`max_execution_workers` 和 `admission_hook`。身份、启动超时与 `admission_hook` 只通过代码设置。显式创建的 `cc.Runtime(inherit_env=...)` 使用相应实例方法（传入 `inherit_env=False` 可隔离 `C2_*`、`C2_ENV_FILE` 与 `.env`）。在 Rust 中，`RuntimeOptions` 拥有客户端容量、本地端点、发现与 `inherit_env` 选项，`HostOptions` 拥有服务端身份、启动、承载上限、服务端容量与可选的准入钩子（`HostOptions::with_admission_hook` / `without_admission_hook`）。每个 Node 连接器拥有一个仅使用客户端域的 Core Runtime，接受 [C ABI](c-abi.md#client-domain-endpoints-and-calls) 所列的三个容量选项。
 
 使用 `cc.set_server(outcome_max_entries=..., outcome_max_retained_bytes=...)` 或对应的 `Runtime.set_server` 方法设置 Host 的调用结局容量。Rust 提供 `HostOptions::with_outcome_max_entries` 和 `HostOptions::with_outcome_max_retained_bytes`。条数上限计入所有已结算的调用结局，包括未保留字节的记录。保留字节预算由该 Host 的所有注册共享，默认为生效的服务端内存预算的四分之一，向下取整且最多为 64 MiB。设为 0 时，成功的空响应仍可恢复，因为它无需保留字节。见[调用结局保留](memory-policy.md#call-outcome-retention)。
 
@@ -73,7 +73,7 @@ Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`
 
 `--control-timeout-secs` 或 `C2_RELAY_CONTROL_TIMEOUT_SECS` 设置 relay 等待转发探测、调用结局查询和主题确认的时限，默认 30 秒。配置值须为有限正数，舍入后至少为 1 纳秒，并且在单调时钟可表示的范围内。来源 relay 的结局查询在获取上游 IPC 和查询时共用一段预算，主题确认使用一段预算等待上游准入或同步头序号。各 relay 的控制时限与客户端截止时间独立。若客户端显式期限更长，relay 的控制时限到期时，客户端可能先收到 HTTP `502`。
 
-本机控制入口仅接受回环地址。可选的业务边缘入口接受发现和 RPC。边缘默认在非回环地址启用持久化自签 TLS，在回环地址使用明文。显式证书和私钥必须成对设置。显式证书、`--tls-auto` 和 `--insecure-plaintext` 互斥。SAN 用于自动证书。状态目录保存自动证书和 iroh 端点私钥。
+本机控制入口仅接受回环地址。可选的业务边缘入口接受发现和 RPC。边缘默认在非回环地址启用持久化自签 TLS，在回环地址使用明文。显式证书和私钥必须成对设置。显式证书、`--tls-auto` 和 `--insecure-plaintext` 互斥。SAN 用于自动证书。状态目录保存自动证书和 iroh 端点私钥。在 Windows 上，已存在的状态目录若带有继承 ACE（例如 `SYSTEM` 或 `Administrators`）会校验失败；请先创建受信的父目录，并将其中尚未存在的专用叶子子目录传给 `--state-dir`，让 `c4` 以所需的受保护单 TokenUser DACL 创建并在重启间复用。
 
 `--edge-bind` 入口支持传输层 TLS、契约校验、容量限制与流控，不内置调用者身份认证。面向公网部署时，使用具备调用者鉴权的反向代理，限制对边缘入口的直接访问，并按需配置 Host 的 `admission_hook`。反向代理通过 `x-c2-meta-*` 头向该钩子传递可信身份元数据时，必须先剥离或覆写调用方自带的 `x-c2-meta-*` 头。回环控制入口（`--bind`）信任整个本机网络命名空间。在共享多用户主机上，使用操作系统网络命名空间、容器或独立主机隔离控制入口。见 [ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)。
 
