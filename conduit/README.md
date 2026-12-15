@@ -71,6 +71,7 @@ Useful options:
 | `--edge-max-concurrent-streams` | `C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS` | 128 | Concurrent HTTP/2 streams per edge connection. |
 | `--edge-idle-timeout-secs` | `C2_RELAY_EDGE_IDLE_TIMEOUT_SECS` | 60 | HTTP/1.1 header read and HTTP/2 connection idle timeout in seconds. |
 | `--request-body-idle-timeout-secs` | `C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS` | 30 | Time in seconds allowed between nonempty request body chunks. |
+| `--control-timeout-secs` | `C2_RELAY_CONTROL_TIMEOUT_SECS` | 30 | Wait in seconds for forwarded probes, call outcome queries and topic confirmations. |
 | `--tls-cert`, `--tls-key` | `C2_RELAY_TLS_CERT`, `C2_RELAY_TLS_KEY` | unset | Edge PEM certificate chain and private key. Supply both. |
 | `--tls-auto` | `C2_RELAY_TLS_AUTO` | false | Select a persistent self-signed certificate, including on loopback. |
 | `--tls-san` | `C2_RELAY_TLS_SAN` | empty | Comma-separated additional DNS names and IP addresses for automatic TLS. |
@@ -103,7 +104,9 @@ Loopback edge listeners default to plaintext for a same-host reverse proxy. Clea
 
 Automatic TLS generates `edge-cert.pem` and `edge-key.pem` in the state directory. The directory and generated files use Unix modes `0700` and `0600` or a protected Windows DACL for the current TokenUser. Each relay needing a distinct identity uses a separate state directory. The leaf certificate includes the advertised host, configured SANs, the non-wildcard edge IP and loopback names and addresses. Subsequent starts reuse the files and print the same leaf DER fingerprint. Configure clients with `C2_RELAY_CERT_SHA256=sha256:<hex>` for a pinned identity or `C2_RELAY_CA_CERT` for a custom PEM trust root. Configure Host registration with the loopback URL.
 
-Use `--dry-run` to validate and print the resolved listener and TLS options, budgets and slot limit. It keeps configured ports, including `0`, and exits before opening listeners, loading or generating certificates, or registering upstreams.
+Use `--dry-run` to validate and print the resolved listener and TLS options, budgets, slot limit, request body idle timeout and control timeout. Both timeouts are printed with or without `--edge-bind`. Dry-run keeps configured ports, including `0`, and exits before opening listeners, loading or generating certificates, or registering upstreams.
+
+`--control-timeout-secs` accepts positive finite seconds, including fractions that round to at least one nanosecond. Each relay applies its own control timeout independently of the client's deadline. A client with a longer deadline can receive HTTP `502` when a relay's control wait expires. [Relay configuration](../docs/reference/configuration.md#relay-and-bridge)
 
 ```bash
 c4 relay --bind 127.0.0.1:9999 --memory-budget-bytes 134217728 --dry-run

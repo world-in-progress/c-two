@@ -15,7 +15,7 @@ use crate::http_wire::{
 };
 use crate::outcome_wire::{CALL_ID_HEADER, MAX_OUTCOME_JSON_BYTES, OutcomeJson};
 use crate::{CALL_PATH, HttpError, KEYED_PATH, OUTCOME_PATH, RECOVER_PATH, TOPIC_SUBSCRIBE_PATH};
-use c2_config::CallMetadata;
+use c2_config::{CallMetadata, ConnectDeadline};
 use c2_contract::ExpectedRouteContract;
 
 /// Characters allowed unencoded in URL path segments — matches Python's
@@ -173,7 +173,8 @@ pub(crate) enum HttpUnaryMode<'a> {
     Recover(&'a str),
 }
 
-pub(super) const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const HEALTH_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const DATA_H2_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 const DATA_H2_CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 
@@ -509,7 +510,7 @@ impl HttpClient {
         let resp = self
             .control_client
             .get(&url)
-            .timeout(CONTROL_REQUEST_TIMEOUT)
+            .timeout(HEALTH_REQUEST_TIMEOUT)
             .send()
             .await
             .map_err(HttpError::Request)?;
@@ -519,6 +520,7 @@ impl HttpClient {
     pub(crate) async fn probe_route_async(
         &self,
         expected: &ExpectedRouteContract,
+        deadline: ConnectDeadline,
     ) -> Result<(), HttpError> {
         c2_config::ensure_owner_process()?;
         let route = encode_segment(&expected.route_name);
@@ -527,12 +529,11 @@ impl HttpClient {
         } else {
             format!("{}/_probe/{route}", self.base_url)
         };
-        let request = add_expected_contract_headers(
-            self.control_client
-                .get(&url)
-                .timeout(CONTROL_REQUEST_TIMEOUT),
-            expected,
-        );
+        let mut request = add_expected_contract_headers(self.control_client.get(&url), expected);
+        // An explicit connect deadline owns the entire exchange, including error bodies.
+        if deadline.instant().is_none() {
+            request = request.timeout(CONTROL_REQUEST_TIMEOUT);
+        }
         let response = request.send().await.map_err(HttpError::Request)?;
         if response.status().as_u16() == 200 {
             Ok(())

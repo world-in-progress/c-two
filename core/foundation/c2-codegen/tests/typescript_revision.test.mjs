@@ -28,6 +28,47 @@ const nextTurn=()=>new Promise(resolve=>setImmediate(resolve));
 function deferred(){let resolve;const promise=new Promise(r=>{resolve=r});return {promise,resolve};}
 const textReply=(status,body)=>({status,async arrayBuffer(){return new TextEncoder().encode(body).buffer}});
 
+test('HTTP resolve and probe use the caller budget or the configured stage guard', async t => {
+  const timers = t.mock.method(globalThis, 'setTimeout');
+  t.mock.method(performance, 'now', () => 0);
+  const anchor = 'http://localhost:8300';
+  const route = {
+    name: 'route', relay_url: anchor, crm_ns: contract.namespace,
+    crm_name: contract.name, crm_ver: contract.version, abi_hash: hash,
+    signature_hash: hash, max_payload_size: 100,
+  };
+  for (const [options, callOptions, expected] of [
+    [{}, {}, 30_000],
+    [{}, { timeoutMs: null }, 30_000],
+    [{}, { timeoutMs: 20_000 }, 20_000],
+    [{}, { timeoutMs: 45_000 }, 45_000],
+    [{ callTimeoutMs: 12_000 }, {}, 12_000],
+    [{ resolveTimeoutMs: 8_000 }, { timeoutMs: 45_000 }, 8_000],
+    [{ resolveTimeoutMs: 50_000 }, { timeoutMs: 45_000 }, 45_000],
+    [{ resolveTimeoutMs: 0 }, { timeoutMs: 45_000 }, 45_000],
+    [{ resolveTimeoutMs: 0 }, { timeoutMs: null }, 0],
+  ]) {
+    const stages = [];
+    const client = transport.createHttpRelayEncodedTransport(anchor, {
+      ...options,
+      async fetch(input, init) {
+        const stage = new URL(input).pathname.split('/')[1];
+        if (stage === '_resolve' || stage === '_probe') {
+          const limit = init.signal === undefined ? 0 : timers.mock.calls.at(-1).arguments[1];
+          stages.push([stage, limit]);
+        }
+        return stage === '_resolve' ? textReply(200, JSON.stringify([route])) : textReply(200, '');
+      },
+    });
+    try {
+      await client.call('route', contract, 'ping', () => new Uint8Array(), undefined, callOptions);
+      assert.deepEqual(stages, [['_resolve', expected], ['_probe', expected]]);
+    } finally {
+      await client.close();
+    }
+  }
+});
+
 test('HTTPS relay discovery permits loopback HTTP and refuses public HTTP before probing', async () => {
   for (const [relayUrl, allowed] of [
     ['http://relay.example:8301', false],

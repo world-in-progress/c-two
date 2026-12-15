@@ -29,11 +29,11 @@ use super::{
     compression::{self, ContentCoding, DECODED_LENGTH_HEADER, MIN_COMPRESS_BYTES},
     forwarding::StreamCancellation,
     iroh_transport::MeshLane,
-    peer_client::{CONTROL_TIMEOUT, PeerHttpClient, PeerRequestError},
+    peer_client::{PEER_MAINTENANCE_TIMEOUT, PeerHttpClient, PeerRequestError},
     router::{
-        OUTCOME_QUERY_TIMEOUT, content_length_from_headers, control_error_response,
-        forwarding_capacity_response, next_body_chunk, phased_resource_unavailable_response,
-        read_unknown_length_body, relay_shutdown_refusal, request_body_timeout_response,
+        content_length_from_headers, control_error_response, forwarding_capacity_response,
+        next_body_chunk, phased_resource_unavailable_response, read_unknown_length_body,
+        relay_shutdown_refusal, request_body_timeout_response,
     },
     state::RelayState,
     topic_remote::valid_token,
@@ -161,9 +161,9 @@ pub(super) async fn forward_control(
     headers: &HeaderMap,
     control: Control,
 ) -> Response {
-    let (path, timeout) = match control {
-        Control::Probe => ("/_probe", CONTROL_TIMEOUT),
-        Control::Outcome => (OUTCOME_PATH, OUTCOME_QUERY_TIMEOUT),
+    let path = match control {
+        Control::Probe => "/_probe",
+        Control::Outcome => OUTCOME_PATH,
     };
     let request = forward_headers(
         origin_request(Method::GET, path, &[("route", &route.name)]),
@@ -174,7 +174,7 @@ pub(super) async fn forward_control(
     // The handler owns this future. Dropping an HTTP stream while this is
     // dialing or reading a probe drops the peer request as well.
     let mut dispatched = false;
-    let reply = tokio::time::timeout(timeout, async {
+    let reply = tokio::time::timeout(state.config().control_timeout, async {
         let request = state
             .peer_client()
             .prepare(MeshLane::Control, &route.address, request)
@@ -244,7 +244,7 @@ pub(super) async fn cancel_peer_call(
     .header(header::CONTENT_LENGTH, "0")
     .body(Body::empty())
     .expect("a validated relay token and cause form a cancellation request");
-    tokio::time::timeout(CONTROL_TIMEOUT, async {
+    tokio::time::timeout(PEER_MAINTENANCE_TIMEOUT, async {
         let response = client
             .send(MeshLane::Control, address, request)
             .await
@@ -269,10 +269,11 @@ pub(super) async fn retry_peer_cancellation(
     token: &str,
     cause: CancelCause,
 ) {
+    const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
     let mut retry_delay = Duration::from_millis(100);
     while !cancel_peer_call(client, address, token, cause).await {
         tokio::time::sleep(retry_delay).await;
-        retry_delay = (retry_delay * 2).min(CONTROL_TIMEOUT);
+        retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
     }
 }
 

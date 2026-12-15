@@ -28,6 +28,7 @@ Rust Core 按 **显式代码或 CLI 覆盖 > 进程环境变量 > `.env` > 默�
 | `C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS` | 128 | `c4 relay --edge-max-concurrent-streams` |
 | `C2_RELAY_EDGE_IDLE_TIMEOUT_SECS` | 60 | `c4 relay --edge-idle-timeout-secs` |
 | `C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS` | 30 | `c4 relay --request-body-idle-timeout-secs` |
+| `C2_RELAY_CONTROL_TIMEOUT_SECS` | 30 | `c4 relay --control-timeout-secs` |
 | `C2_RELAY_TLS_CERT`, `C2_RELAY_TLS_KEY` | 未设置 | `--tls-cert`, `--tls-key` |
 | `C2_RELAY_TLS_AUTO` | `false` | `--tls-auto` |
 | `C2_RELAY_TLS_SAN` | 空 | `--tls-san` |
@@ -68,7 +69,9 @@ Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`
 
 ## Relay 与 bridge
 
-独立 relay 启动时解析一个 `relay` 域。内存、文件溢出和调用槽覆盖业务转发及其上游 IPC 存储，跨物理连接和重连共用。`c4 relay --dry-run` 校验并显示有效的 `M`、`F`、`N` 和请求体空闲超时，无需启动监听。配置了公网边缘面时也显示边缘限制。`--upstream`（`-u`）仅通过 CLI 指定路由及上游身份。见 [c4 relay](../../conduit/README.md#relay)。
+独立 relay 启动时解析一个 `relay` 域。内存、文件溢出和调用槽覆盖业务转发及其上游 IPC 存储，跨物理连接和重连共用。`c4 relay --dry-run` 校验并显示有效的 `M`、`F`、`N`、`request_body_idle_timeout_secs` 和 `control_timeout_secs`，无需启动监听。配置了公网边缘面时也显示边缘限制。`--upstream`（`-u`）仅通过 CLI 指定路由及上游身份。见 [c4 relay](../../conduit/README.md#relay)。
+
+`--control-timeout-secs` 或 `C2_RELAY_CONTROL_TIMEOUT_SECS` 设置 relay 等待转发探测、调用结局查询和主题确认的时限，默认 30 秒。配置值须为有限正数，舍入后至少为 1 纳秒，并且在单调时钟可表示的范围内。来源 relay 的结局查询在获取上游 IPC 和查询时共用一段预算，主题确认使用一段预算等待上游准入或同步头序号。各 relay 的控制时限与客户端截止时间独立。若客户端显式期限更长，relay 的控制时限到期时，客户端可能先收到 HTTP `502`。
 
 本机控制入口仅接受回环地址。可选的业务边缘入口接受发现和 RPC。边缘默认在非回环地址启用持久化自签 TLS，在回环地址使用明文。显式证书和私钥必须成对设置。显式证书、`--tls-auto` 和 `--insecure-plaintext` 互斥。SAN 用于自动证书。状态目录保存自动证书和 iroh 端点私钥。
 
@@ -138,6 +141,10 @@ cc.endpoint.set_local_endpoint(root=str(ipc_dir))
 `cc.connect(CRM, name='resource', address='ipc://server', timeout=0.1)` 为本次连接获取设置总预算。省略或 `None` 不增加调用方截止时间，保留已有阶段保护；`0` 在入口到期，负数和非有限值被拒绝。预算贯穿池等待、连接、握手、路由查询及 relay 发现与获取，重试不重置预算。Rust 使用 `ConnectOptions::new().with_timeout(Duration::from_millis(100))` 和 `Runtime::connect_with_options`。
 
 到期返回 `CallDeadlineExceeded`，details 中 `operation=connect`、`transport_phase=pre_dispatch` 和 `stage` 标明失败位置。连接操作尚未执行资源方法。成功连接后，业务调用的等待由 `cc.with_call_options(...)` 独立设置。
+
+没有调用方截止时间时，Rust 和 Python 的 HTTP 路由解析与探测各有 30 秒守卫。调用方给出有限期限时，两阶段共用该期限，涵盖响应头和响应体。HTTP 流与主题取消通知使用 30 秒请求守卫。健康检查以及 Host 注册、注销分别使用独立的 5 秒请求守卫。
+
+生成的 TypeScript 客户端对 HTTP 路由解析、HTTP 探测及原生订阅准备各使用 `30_000` 毫秒的默认守卫。省略 `resolveTimeoutMs` 时，显式有限的调用或订阅 `timeoutMs` 为每个阶段提供剩余预算。使用继承或无限期限时，每个阶段受默认守卫限制，也受剩余调用预算限制。显式设置正数 `resolveTimeoutMs` 时，阶段取该值与剩余调用预算中的较小者。设置 `resolveTimeoutMs: 0` 时，阶段只受剩余调用预算限制。
 
 ## 调用等待与准入
 

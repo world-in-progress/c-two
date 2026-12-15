@@ -45,6 +45,7 @@ fn serve(listener: TcpListener, app: Router) -> AbortOnDropHandle<()> {
 fn fixture(listener: &TcpListener) -> (Arc<RelayState>, RouteEntry) {
     let config = Arc::new(RelayConfig {
         use_proxy: false,
+        control_timeout: Duration::from_millis(500),
         ..Default::default()
     });
     let state = Arc::new(RelayState::new(
@@ -378,7 +379,7 @@ async fn control_timeout_after_dispatch_reports_dispatch_uncertain() {
     let listener = listen().await;
     let (state, route) = fixture(&listener);
     let task = tokio::spawn(async move {
-        forward_control(&state, &route, &HeaderMap::new(), Control::Probe).await
+        forward_control(&state, &route, &HeaderMap::new(), Control::Outcome).await
     });
     let (mut connection, _) = bounded(listener.accept()).await.unwrap();
     assert!(bounded(connection.read(&mut [0; 64])).await.unwrap() > 0);

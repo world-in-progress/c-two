@@ -79,9 +79,9 @@
         "sha256": "d25a8e308c803acd08df897279827384fc0de97ea1cacd3323554b94c6b560a3"
       },
       {
-        "bytes": 145093,
+        "bytes": 145226,
         "path": "typescript/c_two_contract.ts",
-        "sha256": "d0129af7b91c198533bf8b45189d846150780431f39d6baaec2e6c9ac82fca3b"
+        "sha256": "746d7a3461090ac6ecd6d63caea13ef5e7ab71773fc68fef8d30ee53dfe319e5"
       },
       {
         "bytes": 2885,
@@ -162,9 +162,9 @@
         "sha256": "a1e05b1f83b46bbe1aec46b91e953fdd12daea6067279e3cf3735d919d59987e"
       },
       {
-        "bytes": 141558,
+        "bytes": 141691,
         "path": "typescript/c_two_contract.ts",
-        "sha256": "792ae275fb3576535767e1b0996989ca67f2a12877fccc223e9de366efd692c4"
+        "sha256": "f25696876836ed94c2d238c994ef0f5febe40f5711a60c4ebbe7fb4c02fe287d"
       }
     ],
     "fixture": "portable-no-payload",
@@ -250,9 +250,9 @@
         "sha256": "0eeab1f5cdc6bac8ae7880794dd1b2c1f8eaac34e8e63c9139d6c40a266ce10c"
       },
       {
-        "bytes": 143925,
+        "bytes": 144058,
         "path": "typescript/c_two_contract.ts",
-        "sha256": "4ce4b872b3da05eafa374ca948b5eb923c26efa03811677efa9c2749981e70a7"
+        "sha256": "2be96c8defebf45d1bb760297b650acca10102094af3285c6da76c54452df628"
       },
       {
         "bytes": 14160,
@@ -343,9 +343,9 @@
         "sha256": "a60647161cc12058cc829fdbaa30f999ffad40888ef24172fe3d4dd86bb4c98d"
       },
       {
-        "bytes": 143936,
+        "bytes": 144069,
         "path": "typescript/c_two_contract.ts",
-        "sha256": "d3328adda10bd802c7d3410f70cbf8db3c6f284043c49379fb7b2a734ead6a4c"
+        "sha256": "d3209201b815859107194a121ca8bb3078fe0b74b82e2c0f5bde01fbc874c719"
       },
       {
         "bytes": 22705,

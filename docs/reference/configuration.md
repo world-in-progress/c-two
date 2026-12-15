@@ -28,6 +28,7 @@ The capacity variables apply independently to each active role domain. `M` is th
 | `C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS` | 128 | `c4 relay --edge-max-concurrent-streams` |
 | `C2_RELAY_EDGE_IDLE_TIMEOUT_SECS` | 60 | `c4 relay --edge-idle-timeout-secs` |
 | `C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS` | 30 | `c4 relay --request-body-idle-timeout-secs` |
+| `C2_RELAY_CONTROL_TIMEOUT_SECS` | 30 | `c4 relay --control-timeout-secs` |
 | `C2_RELAY_TLS_CERT`, `C2_RELAY_TLS_KEY` | Unset | `--tls-cert`, `--tls-key` |
 | `C2_RELAY_TLS_AUTO` | `false` | `--tls-auto` |
 | `C2_RELAY_TLS_SAN` | Empty | `--tls-san` |
@@ -68,7 +69,9 @@ Set the native startup wait with `cc.set_server(startup_timeout=...)` in seconds
 
 ## Relay and bridge
 
-A standalone relay resolves one `relay` domain at startup. Its memory, file spill and call slots cover business forwarding and its upstream IPC storage across physical connections and reconnects. `c4 relay --dry-run` validates and prints the effective `M`, `F`, `N` and request body idle timeout without listening. It also prints the edge limits when an edge is configured. `--upstream` (`-u`) accepts a route and its upstream identity on the CLI only. [c4 relay](../../conduit/README.md#relay)
+A standalone relay resolves one `relay` domain at startup. Its memory, file spill and call slots cover business forwarding and its upstream IPC storage across physical connections and reconnects. `c4 relay --dry-run` validates and prints the effective `M`, `F`, `N`, `request_body_idle_timeout_secs` and `control_timeout_secs` without listening. It also prints the edge limits when an edge is configured. `--upstream` (`-u`) accepts a route and its upstream identity on the CLI only. [c4 relay](../../conduit/README.md#relay)
+
+`--control-timeout-secs` or `C2_RELAY_CONTROL_TIMEOUT_SECS` sets the relay's wait for forwarded probes, call outcome queries and topic confirmations. The default is 30 seconds. Values must be finite and positive, round to at least one nanosecond and fit the monotonic clock range. At the source, an outcome query shares one budget across upstream IPC acquisition and the query. A topic confirmation uses one budget for upstream admission or head-sequence synchronization. Each relay's control timeout and the client's deadline are independent. A client with a longer explicit deadline can receive HTTP `502` when the relay's control timeout expires.
 
 The control listener accepts loopback addresses only. The optional edge listener serves discovery and RPC. The edge defaults to persistent self-signed TLS on non-loopback addresses and plaintext on loopback. The explicit certificate and key must be supplied together. Explicit credentials, `--tls-auto` and `--insecure-plaintext` are mutually exclusive. The SAN setting applies to automatic TLS. The state directory holds the generated TLS identity and iroh endpoint key.
 
@@ -138,6 +141,10 @@ Resources, clients and relay upstreams sharing a local domain use the same direc
 `cc.connect(CRM, name='resource', address='ipc://server', timeout=0.1)` sets one budget for connection acquisition. Omission or `None` adds no caller deadline and preserves existing phase guards. Zero expires at entry; negative and non-finite values are rejected. Pool waiting, connection, handshake, authoritative route lookup and relay discovery/acquisition share the budget; retries do not restart it. Rust exposes `ConnectOptions::new().with_timeout(Duration::from_millis(100))` and `Runtime::connect_with_options`.
 
 Expiration returns `CallDeadlineExceeded` with `operation=connect`, `transport_phase=pre_dispatch` and the failed `stage` in details. Connection acquisition has not invoked a resource method. After connection, configure business-call waiting separately with `cc.with_call_options(...)`.
+
+Rust and Python HTTP resolve and probe each use a 30-second guard when there is no caller deadline. A finite caller deadline governs both stages and covers response headers and bodies. HTTP stream and topic cancellation notices use a 30-second request guard. Health checks and Host registration and unregistration use their own five-second request guards.
+
+Generated TypeScript uses a default guard of `30_000` ms per HTTP resolve, HTTP probe and native subscription prepare. An explicit finite call or subscription `timeoutMs` supplies the remaining budget for each stage when `resolveTimeoutMs` is omitted. With an inherited or unlimited timeout, the default guard bounds each stage and is capped by any remaining call budget. An explicit positive `resolveTimeoutMs` caps the stage and is also capped by any remaining call budget. Set `resolveTimeoutMs: 0` to use only the remaining call budget.
 
 ## Call deadlines and admission
 

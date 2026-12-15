@@ -2,7 +2,7 @@ use std::sync::Arc;
 use tokio::task::JoinHandle;
 
 use crate::relay::peer::{PeerEnvelope, PeerMessage};
-use crate::relay::peer_client::{CONTROL_TIMEOUT, PeerHttpClient};
+use crate::relay::peer_client::{PEER_MAINTENANCE_TIMEOUT, PeerHttpClient};
 use crate::relay::types::{PeerAddress, PeerSnapshot, PeerStatus};
 
 /// Trait for broadcasting gossip messages to peers.
@@ -47,7 +47,7 @@ impl FullBroadcast {
             PeerMessage::DigestExchange { .. } | PeerMessage::DigestDiff { .. } => "/_peer/digest",
         };
         let _ = tokio::time::timeout(
-            CONTROL_TIMEOUT,
+            PEER_MAINTENANCE_TIMEOUT,
             client.post_control(address, endpoint, envelope),
         )
         .await;

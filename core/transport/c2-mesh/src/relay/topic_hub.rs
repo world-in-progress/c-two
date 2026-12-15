@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use axum::{
     body::{Body, Bytes},
@@ -422,20 +423,25 @@ struct HubSource {
 }
 
 impl HubSource {
-    async fn confirm(&self, metadata: &CallMetadata) -> Result<u64, C2Error> {
-        match (&self.synchronizer, self.requires_admission) {
-            (HubSynchronizer::Ipc(sync), true) => sync
-                .admit_subscriber(
-                    metadata,
-                    Some(std::time::Instant::now() + super::router::OUTCOME_QUERY_TIMEOUT),
-                )
-                .await
-                .map_err(upstream_error),
-            (HubSynchronizer::Ipc(sync), false) => {
-                sync.sync_head_seq().await.map_err(upstream_error)
+    async fn confirm(&self, metadata: &CallMetadata, deadline: Instant) -> Result<u64, C2Error> {
+        match &self.synchronizer {
+            HubSynchronizer::Ipc(sync) => {
+                let confirmation = async {
+                    if self.requires_admission {
+                        sync.admit_subscriber(metadata, None).await
+                    } else {
+                        sync.sync_head_seq().await
+                    }
+                };
+                tokio::time::timeout_at(deadline.into(), confirmation)
+                    .await
+                    .map_err(|_| confirmation_timeout())?
+                    .map_err(upstream_error)
             }
-            (HubSynchronizer::Remote(confirm), true) => confirm.admit_subscriber(metadata).await,
-            (HubSynchronizer::Remote(confirm), false) => confirm.head_seq().await,
+            HubSynchronizer::Remote(confirm) if self.requires_admission => {
+                confirm.admit_subscriber(metadata, deadline).await
+            }
+            HubSynchronizer::Remote(confirm) => confirm.head_seq(deadline).await,
         }
     }
 }
@@ -484,10 +490,14 @@ impl TopicConfirmation {
         self.source().is_some()
     }
 
-    pub(crate) async fn confirm(&self, metadata: &CallMetadata) -> Result<u64, C2Error> {
+    pub(crate) async fn confirm(
+        &self,
+        metadata: &CallMetadata,
+        deadline: Instant,
+    ) -> Result<u64, C2Error> {
         self.source()
             .ok_or_else(closed_confirmation)?
-            .confirm(metadata)
+            .confirm(metadata, deadline)
             .await
     }
 }
@@ -496,6 +506,22 @@ pub(crate) fn closed_confirmation() -> C2Error {
     C2Error::new(
         ErrorCode::ResourceClosed,
         "source topic subscription is no longer active",
+    )
+}
+
+pub(crate) fn confirmation_deadline(timeout: Duration) -> Result<Instant, C2Error> {
+    c2_config::deadline_after(Instant::now(), timeout).map_err(|error| {
+        C2Error::new(
+            ErrorCode::ResourceUnavailable,
+            format!("topic confirmation deadline failed: {error}"),
+        )
+    })
+}
+
+pub(crate) fn confirmation_timeout() -> C2Error {
+    C2Error::new(
+        ErrorCode::ResourceUnavailable,
+        "topic confirmation timed out",
     )
 }
 
@@ -1086,10 +1112,11 @@ where
                 continue;
             }
         };
+        let deadline = confirmation_deadline(state.config().control_timeout)?;
         let confirmation = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Err(cancellation("relay_shutdown")),
-            result = source.confirm(&metadata) => result,
+            result = source.confirm(&metadata, deadline) => result,
         };
         match confirmation {
             Ok(head_seq) => {
@@ -2234,6 +2261,7 @@ async fn drive_remote(
         &topic_name,
         &opened.registration,
         &opened.token,
+        relay.config().control_timeout,
     ));
     hub.set_source(
         HubSource {

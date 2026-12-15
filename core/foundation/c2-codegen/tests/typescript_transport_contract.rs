@@ -423,7 +423,8 @@ test('deadline stops waiting without cancelling the dispatched native call', asy
   assert.equal(cancellations,1);
 });
 
-test('both relay subscription modes preserve unlimited resolution and cap it by a finite caller budget', async () => {
+test('both relay subscription modes pass the effective stage budget to native prepare', async t => {
+  t.mock.method(performance, 'now', () => 0);
   for (const [factory, mode] of [
     [createHttpRelayEncodedTransport, 'explicit_relay'],
     [createRelayAwareHttpEncodedTransport, 'relay_aware'],
@@ -434,17 +435,25 @@ test('both relay subscription modes preserve unlimited resolution and cap it by 
       async prepare(route, identity, limit) { limits.push(limit); },
       async openSubscription() { return native; },
     };
-    const transport = factory('http://localhost:8300', {
-      resolveTimeoutMs: 0,
-      async connect(address, options, transportOptions) {
-        assert.equal(transportOptions.mode, mode);
-        return endpoint;
-      },
-    });
-    assert.equal((await transport.subscribe('route', contract, 'state', x => x)).startSeq, 1n);
-    assert.equal(limits[0], undefined);
-    await transport.subscribe('route', contract, 'state', x => x, { timeoutMs: 5_000 });
-    assert.ok(limits[1] > 0 && limits[1] <= 5_000);
+    for (const [options, callOptions, expected] of [
+      [{}, {}, 30_000],
+      [{}, { timeoutMs: null }, 30_000],
+      [{}, { timeoutMs: 45_000 }, 45_000],
+      [{ resolveTimeoutMs: 8_000 }, { timeoutMs: 45_000 }, 8_000],
+      [{ resolveTimeoutMs: 50_000 }, { timeoutMs: 45_000 }, 45_000],
+      [{ resolveTimeoutMs: 0 }, {}, undefined],
+      [{ resolveTimeoutMs: 0 }, { timeoutMs: 45_000 }, 45_000],
+    ]) {
+      const transport = factory('http://localhost:8300', {
+        ...options,
+        async connect(address, options, transportOptions) {
+          assert.equal(transportOptions.mode, mode);
+          return endpoint;
+        },
+      });
+      assert.equal((await transport.subscribe('route', contract, 'state', x => x, callOptions)).startSeq, 1n);
+      assert.equal(limits.pop(), expected);
+    }
   }
 });
 

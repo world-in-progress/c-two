@@ -254,6 +254,7 @@ fn relay_admission_settings_follow_source_precedence() {
         Duration::from_millis(250)
     );
     assert_eq!(config.request_body_idle_timeout, Duration::from_secs(30));
+    assert_eq!(config.control_timeout, Duration::from_secs(30));
     assert_eq!(
         RelayConfig::default().effective_edge_handshake_timeout(),
         Duration::from_secs(10)
@@ -267,6 +268,7 @@ fn relay_admission_settings_reject_invalid_and_zero_values() {
         RELAY_EDGE_MAX_CONCURRENT_STREAMS,
         RELAY_EDGE_IDLE_TIMEOUT_SECS,
         RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS,
+        RELAY_CONTROL_TIMEOUT_SECS,
     ] {
         for value in ["0", "-1", "NaN", "inf", "invalid", "1e30"] {
             assert!(
@@ -292,7 +294,40 @@ fn relay_admission_settings_reject_invalid_and_zero_values() {
             request_body_idle_timeout: Duration::MAX,
             ..Default::default()
         },
+        RelayConfig {
+            control_timeout: Duration::ZERO,
+            ..Default::default()
+        },
+        RelayConfig {
+            control_timeout: Duration::MAX,
+            ..Default::default()
+        },
     ] {
         assert!(config.validate().is_err());
     }
+}
+
+#[test]
+fn relay_control_timeout_checks_the_clock_range_and_nanosecond_rounding() {
+    assert!(
+        resolve_relay_server(
+            Default::default(),
+            &catalog(&[(RELAY_CONTROL_TIMEOUT_SECS, "1e-10")]),
+        )
+        .is_err()
+    );
+
+    // This duration fits the portable range but may overflow when added to
+    // the current clock reading. Windows has a wider native Instant.
+    let control_timeout = Duration::new(i64::MAX as u64, 999_999_999);
+    let config = RelayConfig {
+        control_timeout,
+        ..Default::default()
+    };
+    assert_eq!(
+        config.validate().is_ok(),
+        std::time::Instant::now()
+            .checked_add(control_timeout)
+            .is_some()
+    );
 }

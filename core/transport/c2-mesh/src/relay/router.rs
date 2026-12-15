@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
@@ -56,7 +56,6 @@ use super::compression::{self, ContentCoding};
 use super::stream_control::ResponseStreamControl;
 use super::transport::{ListenerSurface, TransportKind};
 
-pub(super) const OUTCOME_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_BODY_LIMIT_BYTES: usize = 64 * 1024;
 const EXPECTED_CRM_NS_HEADER: &str = "x-c2-expected-crm-ns";
 const EXPECTED_CRM_NAME_HEADER: &str = "x-c2-expected-crm-name";
@@ -1166,7 +1165,7 @@ async fn topic_confirm_handler(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    use super::topic_hub::closed_confirmation;
+    use super::topic_hub::{closed_confirmation, confirmation_deadline};
     use super::topic_remote::{
         EXPECTED_REGISTRATION_HEADER, UPSTREAM_TOKEN_HEADER, registration_fingerprint,
         valid_fingerprint, valid_token,
@@ -1246,6 +1245,10 @@ async fn topic_confirm_handler(
             "all relay control slots are in use",
         ));
     };
+    let deadline = match confirmation_deadline(state.config().control_timeout) {
+        Ok(deadline) => deadline,
+        Err(error) => return topic_error_response(error),
+    };
     #[cfg(feature = "test-support")]
     {
         state
@@ -1254,10 +1257,15 @@ async fn topic_confirm_handler(
         let pause = state.topic_confirm_pause.lock().take();
         if let Some((entered, release)) = pause {
             let _ = entered.send(());
-            let _ = release.await;
+            if tokio::time::timeout_at(deadline.into(), release)
+                .await
+                .is_err()
+            {
+                return topic_error_response(super::topic_hub::confirmation_timeout());
+            }
         }
     }
-    let result = confirmation.confirm(&metadata).await;
+    let result = confirmation.confirm(&metadata, deadline).await;
     if !confirmation.is_live()
         || !state
             .local_route(&route_name)
@@ -2816,31 +2824,56 @@ async fn query_call_handler(
         )
         .await);
     }
-    let response = match acquire_request_client_for_route(state.clone(), &route).await {
-        RequestClient::Ready(ready) => match ready
-            .lease
-            .client()
-            .query_call(&ready.binding, call_id, OUTCOME_QUERY_TIMEOUT, &metadata)
-            .await
-        {
-            Ok(outcome) => (
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(OutcomeJson::from(outcome)),
+    let deadline = c2_config::deadline_after(Instant::now(), state.config().control_timeout)
+        .map_err(|error| {
+            phased_resource_unavailable_response(
+                &query.route,
+                format!("relay outcome query deadline failed: {error}"),
+                "pre_dispatch",
             )
-                .into_response(),
-            Err(error) => ipc_route_error_response(&query.route, &error, true),
-        },
-        RequestClient::WatchUnavailable { route, reason } => {
-            phased_route_watch_unavailable_response(&route.name, reason)
+        })?;
+    let response = tokio::time::timeout_at(deadline.into(), async {
+        match acquire_request_client_for_route(state.clone(), &route).await {
+            RequestClient::Ready(ready) => match ready
+                .lease
+                .client()
+                .query_call(
+                    &ready.binding,
+                    call_id,
+                    deadline.saturating_duration_since(Instant::now()),
+                    &metadata,
+                )
+                .await
+            {
+                Ok(outcome) => (
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(OutcomeJson::from(outcome)),
+                )
+                    .into_response(),
+                Err(error) => ipc_route_error_response(&query.route, &error, true),
+            },
+            RequestClient::WatchUnavailable { route, reason } => {
+                phased_route_watch_unavailable_response(&route.name, reason)
+            }
+            RequestClient::NotFound => resource_not_found_response(&query.route),
+            RequestClient::RouteError(error) => {
+                ipc_route_error_response(&query.route, &error, true)
+            }
+            RequestClient::Unreachable => phased_resource_unavailable_response(
+                &query.route,
+                "relay upstream unavailable",
+                "pre_dispatch",
+            ),
         }
-        RequestClient::NotFound => resource_not_found_response(&query.route),
-        RequestClient::RouteError(error) => ipc_route_error_response(&query.route, &error, true),
-        RequestClient::Unreachable => phased_resource_unavailable_response(
+    })
+    .await
+    .map_err(|_| {
+        phased_resource_unavailable_response(
             &query.route,
-            "relay upstream unavailable",
+            "relay outcome query timed out",
             "pre_dispatch",
-        ),
-    };
+        )
+    })?;
     Ok(response)
 }
 

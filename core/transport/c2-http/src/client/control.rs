@@ -3,10 +3,11 @@ use std::time::Duration;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
-use super::http_client::runtime;
+use super::http_client::{CONTROL_REQUEST_TIMEOUT, runtime};
 use crate::HttpError;
 use c2_config::{
-    ConfigResolver, ConfigSources, EnvCatalog, LocalEndpointContext, ResolvedRelayClientConfig,
+    ConfigResolver, ConfigSources, ConnectDeadline, EnvCatalog, LocalEndpointContext,
+    ResolvedRelayClientConfig,
 };
 use c2_contract::ExpectedRouteContract;
 
@@ -182,7 +183,6 @@ impl RelayControlClient {
     ) -> Result<Self, HttpError> {
         c2_config::ensure_owner_process()?;
         let client = crate::relay_client_builder(policy)?
-            .timeout(config.timeout)
             .build()
             .map_err(|e| HttpError::Transport(e.to_string()))?;
         Ok(Self {
@@ -260,7 +260,7 @@ impl RelayControlClient {
         &self,
         expected: &ExpectedRouteContract,
     ) -> Result<RelayResolvedRoutes, HttpError> {
-        self.resolve_with_query_async(expected, self.local_endpoint_context.as_ref())
+        self.resolve_matching_with_namespace_deadline_async(expected, ConnectDeadline::default())
             .await
     }
 
@@ -270,18 +270,23 @@ impl RelayControlClient {
         expected: &ExpectedRouteContract,
         context: &LocalEndpointContext,
     ) -> Result<RelayResolvedRoutes, HttpError> {
-        self.resolve_with_query_async(expected, Some(context)).await
+        self.resolve_matching_with_context_deadline_async(
+            expected,
+            context,
+            ConnectDeadline::default(),
+        )
+        .await
     }
 
     pub(crate) async fn resolve_matching_with_namespace_deadline_async(
         &self,
         expected: &ExpectedRouteContract,
-        deadline: c2_config::ConnectDeadline,
+        deadline: ConnectDeadline,
     ) -> Result<RelayResolvedRoutes, HttpError> {
         super::connect_deadline::run(
             deadline,
             "relay_resolve",
-            self.resolve_with_query_async(expected, self.local_endpoint_context.as_ref()),
+            self.resolve_with_query_async(expected, self.local_endpoint_context.as_ref(), deadline),
         )
         .await
     }
@@ -290,12 +295,12 @@ impl RelayControlClient {
         &self,
         expected: &ExpectedRouteContract,
         context: &LocalEndpointContext,
-        deadline: c2_config::ConnectDeadline,
+        deadline: ConnectDeadline,
     ) -> Result<RelayResolvedRoutes, HttpError> {
         super::connect_deadline::run(
             deadline,
             "relay_resolve",
-            self.resolve_with_query_async(expected, Some(context)),
+            self.resolve_with_query_async(expected, Some(context), deadline),
         )
         .await
     }
@@ -304,6 +309,7 @@ impl RelayControlClient {
         &self,
         expected: &ExpectedRouteContract,
         context: Option<&LocalEndpointContext>,
+        deadline: ConnectDeadline,
     ) -> Result<RelayResolvedRoutes, HttpError> {
         c2_contract::validate_expected_route_contract(expected)
             .map_err(|err| HttpError::InvalidInput(err.to_string()))?;
@@ -323,12 +329,15 @@ impl RelayControlClient {
             encode_segment(&expected.signature_hash),
         );
         let request = self.client.get(format!("{}{}", self.base_url, path));
-        let request = match context {
+        let mut request = match context {
             Some(context) => {
                 request.header(LOCAL_ENDPOINT_NAMESPACE_HEADER, context.namespace_id())
             }
             None => request,
         };
+        if deadline.instant().is_none() {
+            request = request.timeout(CONTROL_REQUEST_TIMEOUT);
+        }
         let resp = request.send().await.map_err(HttpError::Request)?;
         let status = resp.status().as_u16();
         if resp
@@ -422,6 +431,7 @@ impl RelayControlClient {
         let request = self
             .client
             .post(format!("{}{}", self.base_url, path))
+            .timeout(self.config.timeout)
             .json(payload);
         let request = match &self.local_endpoint_context {
             Some(context) => {
@@ -555,6 +565,105 @@ mod tests {
         match err {
             HttpError::InvalidInput(message) => assert!(message.contains("abi_hash"), "{message}"),
             other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_deadline_covers_json_and_error_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, body) in [("200 OK", "[]"), ("409 Conflict", "conflict")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = RelayControlClient::new_with_config(
+                &format!("http://{address}"),
+                &Default::default(),
+                RelayControlClientConfig {
+                    timeout: Duration::from_millis(30),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let (headers_sent, headers) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                for signal in [None, Some(headers_sent)] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    assert!(socket.read(&mut [0; 2048]).await.unwrap() > 0);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    if let Some(sent) = signal {
+                        sent.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    socket.write_all(body.as_bytes()).await.unwrap();
+                }
+            });
+            let expected = expected_contract();
+            let deadline = |timeout| {
+                ConnectDeadline::start(c2_config::ConnectOptions::new().with_timeout(timeout))
+                    .unwrap()
+            };
+            let result = client
+                .resolve_matching_with_namespace_deadline_async(
+                    &expected,
+                    deadline(Duration::from_secs(2)),
+                )
+                .await;
+            if status.starts_with("200") {
+                assert!(result.unwrap().routes.is_empty());
+            } else {
+                assert!(matches!(result, Err(HttpError::ServerError(409, text)) if text == body));
+            }
+            let (sent, result) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(2), headers),
+                client.resolve_matching_with_namespace_deadline_async(
+                    &expected,
+                    deadline(Duration::from_millis(250)),
+                ),
+            );
+            sent.unwrap().unwrap();
+            let Err(HttpError::LocalCallRejected(error)) = result else {
+                panic!("expected a connection deadline after {status} headers, got {result:?}");
+            };
+            assert_eq!(error.code, c2_error::ErrorCode::CallDeadlineExceeded);
+            assert_eq!(error.details["stage"], "relay_resolve");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_posts_keep_their_own_timeout() {
+        assert_eq!(
+            RelayControlClientConfig::default().timeout,
+            Duration::from_secs(5)
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = RelayControlClient::new_with_config(
+            &format!("http://{address}"),
+            &Default::default(),
+            RelayControlClientConfig {
+                timeout: Duration::from_millis(50),
+                retry_attempts: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for path in ["/_register", "/_unregister", "/_admin/unregister"] {
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.post_json_with_retry(path, &serde_json::json!({}), &[200]),
+            )
+            .await
+            .expect("registration guard must expire before the test deadline")
+            .unwrap_err();
+            assert!(
+                matches!(error, HttpError::Request(error) if error.is_timeout()),
+                "{path}"
+            );
         }
     }
 

@@ -20,6 +20,7 @@ use http::{Method, StatusCode, header};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -31,11 +32,11 @@ use c2_http::{TOPIC_CONFIRM_PATH, TOPIC_SUBSCRIBE_PATH, decode_control_error};
 use super::{
     compression::{self, ContentCoding},
     iroh_transport::MeshLane,
-    peer_client::{CONTROL_TIMEOUT, PeerHttpClient},
+    peer_client::PeerHttpClient,
     peer_forward::{
         contract_headers, origin_request, peer_error, read_control_body, retry_peer_cancellation,
     },
-    topic_hub::{TopicCodecHold, TopicCodecTracker},
+    topic_hub::{TopicCodecHold, TopicCodecTracker, confirmation_deadline, confirmation_timeout},
     types::PeerAddress,
 };
 
@@ -682,6 +683,7 @@ pub(crate) struct RemoteConfirm {
     topic: String,
     registration: String,
     token: String,
+    control_timeout: Duration,
     batches: Mutex<ConfirmBatches>,
 }
 
@@ -693,6 +695,7 @@ impl RemoteConfirm {
         topic_name: &str,
         registration: &str,
         token: &str,
+        control_timeout: Duration,
     ) -> Self {
         Self {
             client,
@@ -701,6 +704,7 @@ impl RemoteConfirm {
             registration: registration.to_string(),
             token: token.to_string(),
             topic: topic_name.to_string(),
+            control_timeout,
             batches: Mutex::new(ConfirmBatches::default()),
         }
     }
@@ -710,7 +714,10 @@ impl RemoteConfirm {
     /// every late joiner sealed into that request's batch; the leader returns
     /// with its own batch's answer while later batches continue in the
     /// background.
-    pub(crate) async fn head_seq(self: &std::sync::Arc<Self>) -> Result<u64, C2Error> {
+    pub(crate) async fn head_seq(
+        self: &std::sync::Arc<Self>,
+        deadline: Instant,
+    ) -> Result<u64, C2Error> {
         enum Join {
             Leader,
             NextBatch(oneshot::Receiver<Result<u64, C2Error>>),
@@ -730,15 +737,16 @@ impl RemoteConfirm {
             }
         };
         match joined {
-            Join::NextBatch(rx) => rx
+            Join::NextBatch(rx) => tokio::time::timeout_at(deadline.into(), rx)
                 .await
+                .map_err(|_| confirmation_timeout())?
                 .map_err(|_| transport("merged topic confirmation leader ended"))?,
             Join::Leader => {
                 let guard = ConfirmLead {
                     confirm: self.clone(),
                     active: true,
                 };
-                let result = self.request(&CallMetadata::default()).await;
+                let result = self.request(&CallMetadata::default(), Some(deadline)).await;
                 if self.deliver(result.clone()) {
                     let confirm = self.clone();
                     tokio::spawn(async move {
@@ -761,6 +769,7 @@ impl RemoteConfirm {
         for waiter in batches.inflight.take().into_iter().flatten() {
             let _ = waiter.send(result.clone());
         }
+        batches.pending.retain(|waiter| !waiter.is_closed());
         (!batches.pending.is_empty())
             .then(|| {
                 batches.inflight = Some(std::mem::take(&mut batches.pending));
@@ -775,15 +784,27 @@ impl RemoteConfirm {
             confirm: self.clone(),
             active: true,
         };
-        while self.deliver(self.request(&CallMetadata::default()).await) {}
+        while self.deliver(self.request(&CallMetadata::default(), None).await) {}
         guard.release();
     }
 
-    pub(crate) async fn admit_subscriber(&self, metadata: &CallMetadata) -> Result<u64, C2Error> {
-        self.request(metadata).await
+    pub(crate) async fn admit_subscriber(
+        &self,
+        metadata: &CallMetadata,
+        deadline: Instant,
+    ) -> Result<u64, C2Error> {
+        self.request(metadata, Some(deadline)).await
     }
 
-    async fn request(&self, metadata: &CallMetadata) -> Result<u64, C2Error> {
+    async fn request(
+        &self,
+        metadata: &CallMetadata,
+        deadline: Option<Instant>,
+    ) -> Result<u64, C2Error> {
+        let deadline = match deadline {
+            Some(deadline) => deadline,
+            None => confirmation_deadline(self.control_timeout)?,
+        };
         let request = contract_headers(
             origin_request(
                 Method::POST,
@@ -799,7 +820,7 @@ impl RemoteConfirm {
         )
         .body(Body::empty())
         .map_err(|error| transport(format!("topic confirmation build failed: {error}")))?;
-        let body = tokio::time::timeout(CONTROL_TIMEOUT, async {
+        tokio::time::timeout_at(deadline.into(), async {
             let response = self
                 .client
                 .send(MeshLane::Control, &self.address, request)
@@ -808,19 +829,21 @@ impl RemoteConfirm {
             if response.status() != StatusCode::OK {
                 return Err(upstream_refusal(response).await);
             }
-            read_control_body(response, MAX_CONTROL_ERROR_BYTES)
+            let body = read_control_body(response, MAX_CONTROL_ERROR_BYTES)
                 .await
-                .map_err(|error| transport(format!("topic confirmation body read failed: {error}")))
+                .map_err(|error| {
+                    transport(format!("topic confirmation body read failed: {error}"))
+                })?;
+            #[derive(serde::Deserialize)]
+            struct Confirmation {
+                head_seq: u64,
+            }
+            serde_json::from_slice::<Confirmation>(&body)
+                .map(|confirmation| confirmation.head_seq)
+                .map_err(|_| protocol("topic confirmation has no valid head sequence"))
         })
         .await
-        .map_err(|_| transport("topic confirmation timed out"))??;
-        #[derive(serde::Deserialize)]
-        struct Confirmation {
-            head_seq: u64,
-        }
-        serde_json::from_slice::<Confirmation>(&body)
-            .map(|confirmation| confirmation.head_seq)
-            .map_err(|_| protocol("topic confirmation has no valid head sequence"))
+        .map_err(|_| confirmation_timeout())?
     }
 }
 
@@ -854,7 +877,14 @@ impl Drop for ConfirmLead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::RelayConfig;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn deadline() -> Instant {
+        confirmation_deadline(WAIT).unwrap()
+    }
 
     fn test_budget() -> DomainBudget {
         DomainBudget::from_limits(&c2_config::DomainLimits::default())
@@ -996,8 +1026,12 @@ mod tests {
             "state",
             &"a".repeat(64),
             &"0".repeat(32),
+            WAIT,
         );
-        let confirm_error = confirm.admit_subscriber(&metadata).await.unwrap_err();
+        let confirm_error = confirm
+            .admit_subscriber(&metadata, deadline())
+            .await
+            .unwrap_err();
         for error in [open_error, confirm_error] {
             assert_eq!(error.code, ErrorCode::ResourceUnavailable);
             assert_eq!(error.details["dispatch_phase"], "dispatch_uncertain");
@@ -1041,20 +1075,21 @@ mod tests {
             "state",
             "instance-1",
             "0123456789abcdef0123456789abcdef",
+            WAIT,
         ));
         // A dropped leader (its subscriber vanished) must not wedge the batch.
         let dropped = confirm.clone();
         let started = first_started.notified();
         tokio::pin!(started);
         let leader = tokio::spawn(async move {
-            let _ = dropped.head_seq().await;
+            let _ = dropped.head_seq(deadline()).await;
         });
         started.await;
         leader.abort();
         let _ = leader.await;
         release_first.notify_waiters();
-        let first = confirm.head_seq().await.unwrap();
-        let second = confirm.head_seq().await.unwrap();
+        let first = confirm.head_seq(deadline()).await.unwrap();
+        let second = confirm.head_seq(deadline()).await.unwrap();
         assert_eq!((first, second), (7, 7));
         assert_eq!(
             requests.load(std::sync::atomic::Ordering::SeqCst),
@@ -1103,14 +1138,15 @@ mod tests {
             "state",
             "instance-1",
             "0123456789abcdef0123456789abcdef",
+            WAIT,
         ));
         let first = confirm.clone();
         let started = first_started.notified();
         tokio::pin!(started);
-        let leader = tokio::spawn(async move { first.head_seq().await });
+        let leader = tokio::spawn(async move { first.head_seq(deadline()).await });
         started.await;
         let second = confirm.clone();
-        let joiner = tokio::spawn(async move { second.head_seq().await });
+        let joiner = tokio::spawn(async move { second.head_seq(deadline()).await });
         // Let the joiner queue into the next batch before the first round ends.
         tokio::task::yield_now().await;
         release_first.notify_waiters();
@@ -1133,6 +1169,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_confirmation_bounds_the_batch_and_each_waiter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = PeerAddress::http(format!("http://{}", listener.local_addr().unwrap()));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            TOPIC_CONFIRM_PATH,
+            axum::routing::post({
+                let entered = entered.clone();
+                let release = release.clone();
+                let requests = requests.clone();
+                move || async move {
+                    match requests.fetch_add(1, Ordering::SeqCst) {
+                        0 => {
+                            entered.notify_one();
+                            release.notified().await;
+                            Body::from(r#"{"head_seq":7}"#)
+                        }
+                        1 => Body::from_stream(futures::stream::pending::<
+                            Result<Bytes, std::io::Error>,
+                        >()),
+                        _ => Body::from(r#"{"head_seq":9}"#),
+                    }
+                }
+            }),
+        );
+        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        let config = RelayConfig {
+            control_timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let confirm = Arc::new(RemoteConfirm::new(
+            peer_client(),
+            &address,
+            &expected_contract(),
+            "state",
+            &"a".repeat(64),
+            &"0".repeat(32),
+            config.control_timeout,
+        ));
+        let leader = tokio::spawn({
+            let confirm = confirm.clone();
+            async move { confirm.head_seq(deadline()).await }
+        });
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .unwrap();
+        let short = confirmation_deadline(Duration::from_millis(50)).unwrap();
+        let error = confirm.head_seq(short).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceUnavailable);
+        assert_eq!(error.message, "topic confirmation timed out");
+
+        let pending = confirm.head_seq(deadline());
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        release.notify_one();
+        assert_eq!(leader.await.unwrap().unwrap(), 7);
+        let error = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .expect("merged round must use the configured relay timeout")
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceUnavailable);
+        assert_eq!(error.message, "topic confirmation timed out");
+        assert_eq!(confirm.head_seq(deadline()).await.unwrap(), 9);
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_completed_leader_releases_its_confirm_arc() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1148,9 +1259,10 @@ mod tests {
             "state",
             "instance-1",
             "0123456789abcdef0123456789abcdef",
+            WAIT,
         ));
         let weak = std::sync::Arc::downgrade(&confirm);
-        assert_eq!(confirm.head_seq().await.unwrap(), 7);
+        assert_eq!(confirm.head_seq(deadline()).await.unwrap(), 7);
         drop(confirm);
         // The finished leader (and any follow-up round driver) must drop
         // their arcs; the shared client must not leak with the hub rotation.
@@ -1196,8 +1308,9 @@ mod tests {
             "state",
             "instance-1",
             "0123456789abcdef0123456789abcdef",
+            WAIT,
         ));
-        let head = tokio::time::timeout(std::time::Duration::from_secs(5), confirm.head_seq())
+        let head = tokio::time::timeout(WAIT, confirm.head_seq(deadline()))
             .await
             .expect("the confirmation must not wait on the shared payload budget")
             .unwrap();

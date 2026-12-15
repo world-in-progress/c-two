@@ -1,15 +1,15 @@
 //! Relay server configuration.
 
 use c2_config::{
-    ConfigError, ConfigResolver, DomainLimits, DomainLimitsOverrides, EnvCatalog, nonempty,
-    validate_timeout,
+    ConfigError, ConfigResolver, DomainLimits, DomainLimitsOverrides, EnvCatalog, deadline_after,
+    nonempty, validate_timeout,
 };
 
 use crate::bridge::{DEFAULT_BRIDGE_QUIC_PORT, valid_token};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const RELAY_ANTI_ENTROPY_INTERVAL: Duration = Duration::from_secs(60);
 pub const MIN_CLUSTER_SECRET_LEN: usize = 32;
@@ -20,6 +20,7 @@ pub const DEFAULT_RELAY_EDGE_MAX_CONNECTIONS: usize = 512;
 pub const DEFAULT_RELAY_EDGE_MAX_CONCURRENT_STREAMS: u32 = 128;
 pub const DEFAULT_RELAY_EDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_RELAY_REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_RELAY_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn valid_cluster_secret(value: &str) -> bool {
     value.len() >= MIN_CLUSTER_SECRET_LEN && value.bytes().all(|byte| byte.is_ascii_graphic())
@@ -45,6 +46,8 @@ pub struct RelayConfig {
     pub edge_max_concurrent_streams: u32,
     pub edge_idle_timeout: Duration,
     pub request_body_idle_timeout: Duration,
+    /// Wait for a synchronous business control request.
+    pub control_timeout: Duration,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub tls_auto: bool,
@@ -85,6 +88,7 @@ impl Default for RelayConfig {
             edge_max_concurrent_streams: DEFAULT_RELAY_EDGE_MAX_CONCURRENT_STREAMS,
             edge_idle_timeout: DEFAULT_RELAY_EDGE_IDLE_TIMEOUT,
             request_body_idle_timeout: DEFAULT_RELAY_REQUEST_BODY_IDLE_TIMEOUT,
+            control_timeout: DEFAULT_RELAY_CONTROL_TIMEOUT,
             tls_cert: None,
             tls_key: None,
             tls_auto: false,
@@ -208,6 +212,11 @@ impl RelayConfig {
             if timeout.is_zero() || validate_timeout(timeout).is_err() {
                 return Err(format!("{flag} must be a positive timeout in range"));
             }
+        }
+        if self.control_timeout.is_zero()
+            || deadline_after(Instant::now(), self.control_timeout).is_err()
+        {
+            return Err("--control-timeout-secs must be a positive timeout in range".into());
         }
         if !self.advertise_url.is_empty() {
             let valid = url::Url::parse(&self.advertise_url)
@@ -395,6 +404,7 @@ pub struct RelayConfigOverrides {
     pub edge_max_concurrent_streams: Option<u32>,
     pub edge_idle_timeout_secs: Option<f64>,
     pub request_body_idle_timeout_secs: Option<f64>,
+    pub control_timeout_secs: Option<f64>,
     pub edge_bind: Option<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -431,6 +441,7 @@ const RELAY_EDGE_MAX_CONNECTIONS: &str = "C2_RELAY_EDGE_MAX_CONNECTIONS";
 const RELAY_EDGE_MAX_CONCURRENT_STREAMS: &str = "C2_RELAY_EDGE_MAX_CONCURRENT_STREAMS";
 const RELAY_EDGE_IDLE_TIMEOUT_SECS: &str = "C2_RELAY_EDGE_IDLE_TIMEOUT_SECS";
 const RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS: &str = "C2_RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS";
+const RELAY_CONTROL_TIMEOUT_SECS: &str = "C2_RELAY_CONTROL_TIMEOUT_SECS";
 const RELAY_TLS_CERT: &str = "C2_RELAY_TLS_CERT";
 const RELAY_TLS_KEY: &str = "C2_RELAY_TLS_KEY";
 const RELAY_TLS_AUTO: &str = "C2_RELAY_TLS_AUTO";
@@ -451,6 +462,7 @@ pub const RELAY_ENV_KEYS: &[&str] = &[
     RELAY_EDGE_MAX_CONCURRENT_STREAMS,
     RELAY_EDGE_IDLE_TIMEOUT_SECS,
     RELAY_REQUEST_BODY_IDLE_TIMEOUT_SECS,
+    RELAY_CONTROL_TIMEOUT_SECS,
     RELAY_TLS_CERT,
     RELAY_TLS_KEY,
     RELAY_TLS_AUTO,
@@ -509,6 +521,9 @@ pub fn resolve_relay_server(
                 overrides.request_body_idle_timeout_secs,
             )?
             .unwrap_or(defaults.request_body_idle_timeout),
+        control_timeout: catalog
+            .positive_timeout(RELAY_CONTROL_TIMEOUT_SECS, overrides.control_timeout_secs)?
+            .unwrap_or(defaults.control_timeout),
         tls_cert: catalog.path_or(RELAY_TLS_CERT, overrides.tls_cert)?,
         tls_key: catalog.path_or(RELAY_TLS_KEY, overrides.tls_key)?,
         tls_auto: catalog.bool_or(RELAY_TLS_AUTO, overrides.tls_auto)?,

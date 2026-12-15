@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::relay::RelayConfig;
 use axum::serve::Listener;
@@ -24,6 +24,7 @@ use c2_server::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 
+use super::config::DEFAULT_RELAY_CONTROL_TIMEOUT;
 use super::router::build_local_router;
 use super::state::{RegisterCommitResult, RelayState};
 use super::test_support::NoopDisseminator;
@@ -505,7 +506,14 @@ impl Fixture {
         frames: Option<RpcFrames>,
         include_topic: bool,
     ) -> Self {
-        Self::start_configured(budget_bytes, frames, include_topic, None).await
+        Self::start_configured(
+            budget_bytes,
+            frames,
+            include_topic,
+            None,
+            DEFAULT_RELAY_CONTROL_TIMEOUT,
+        )
+        .await
     }
 
     async fn start_configured(
@@ -513,6 +521,7 @@ impl Fixture {
         frames: Option<RpcFrames>,
         include_topic: bool,
         hook: Option<Arc<dyn c2_server::AdmissionHook>>,
+        control_timeout: Duration,
     ) -> Self {
         let ordinal = NEXT.fetch_add(1, Ordering::SeqCst);
         let id = format!("b8-{}-{ordinal}", std::process::id());
@@ -639,6 +648,7 @@ impl Fixture {
             Arc::new(RelayConfig {
                 relay_id: format!("relay-{id}"),
                 advertise_url: format!("http://{socket}"),
+                control_timeout,
                 ..RelayConfig::default()
             }),
             Arc::new(NoopDisseminator),
@@ -736,22 +746,35 @@ impl Fixture {
     }
 
     fn method_request(&self, method: &str, stream: bool) -> reqwest::RequestBuilder {
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let request = client
-            .post(format!(
-                "http://{}/_c2/calls/call?route=portable&method={method}",
-                self.socket
-            ))
-            .header("x-c2-expected-crm-ns", &self.entry.crm_ns)
-            .header("x-c2-expected-crm-name", &self.entry.crm_name)
-            .header("x-c2-expected-crm-ver", &self.entry.crm_ver)
-            .header("x-c2-expected-abi-hash", &self.entry.abi_hash)
-            .header("x-c2-expected-signature-hash", &self.entry.signature_hash);
+        let request = self.route_request(
+            reqwest::Method::POST,
+            c2_http::CALL_PATH,
+            &format!("&method={method}"),
+        );
         if stream {
             request.header("accept", stream_wire::MEDIA_TYPE)
         } else {
             request
         }
+    }
+
+    fn route_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &str,
+    ) -> reqwest::RequestBuilder {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        client
+            .request(
+                method,
+                format!("http://{}{path}?route=portable{query}", self.socket),
+            )
+            .header("x-c2-expected-crm-ns", &self.entry.crm_ns)
+            .header("x-c2-expected-crm-name", &self.entry.crm_name)
+            .header("x-c2-expected-crm-ver", &self.entry.crm_ver)
+            .header("x-c2-expected-abi-hash", &self.entry.abi_hash)
+            .header("x-c2-expected-signature-hash", &self.entry.signature_hash)
     }
 
     async fn stop(self) {
@@ -822,7 +845,14 @@ async fn call_metadata_reaches_host_admission_over_live_relay() {
             }
         })
     };
-    let fixture = Fixture::start_configured(64 * 1024, None, false, Some(hook)).await;
+    let fixture = Fixture::start_configured(
+        64 * 1024,
+        None,
+        false,
+        Some(hook),
+        DEFAULT_RELAY_CONTROL_TIMEOUT,
+    )
+    .await;
     let client = RelayAwareHttpClient::new(
         &format!("http://{}", fixture.socket),
         c2_contract::ExpectedRouteContract {
@@ -1178,6 +1208,191 @@ async fn topic_clients_share_one_upstream_and_cancel_independently() {
     .await;
     drop((first, second, third, publisher, topics));
     fixture.stop().await;
+}
+
+async fn assert_control_timeout(response: reqwest::Response) {
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
+    let body = bounded(response.bytes()).await.unwrap();
+    let error = c2_http::decode_control_error(502, &body).unwrap();
+    assert_eq!(error.code, c2_error::ErrorCode::ResourceUnavailable);
+    assert!(error.message.contains("timed out"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outcome_acquisition_and_ipc_query_share_the_control_slot_deadline() {
+    use c2_server::{AdmissionContext, AdmissionDecision, AdmissionOperation};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(tokio::sync::Notify::new());
+    let (release, blocked) = std::sync::mpsc::channel();
+    let hook = {
+        let entered = entered.clone();
+        let finished = finished.clone();
+        let blocked = parking_lot::Mutex::new(blocked);
+        Arc::new(move |context: &AdmissionContext<'_>| {
+            assert_eq!(context.operation(), AdmissionOperation::QueryOutcome);
+            if context.call_id() == Some("blocked") {
+                entered.notify_one();
+                blocked.lock().recv_timeout(WAIT).unwrap();
+                finished.notify_one();
+            }
+            AdmissionDecision::allow()
+        })
+    };
+    let control_timeout = Duration::from_millis(1200);
+    let fixture =
+        Fixture::start_configured(1024 * 1024, None, false, Some(hook), control_timeout).await;
+    let query = |id: &str| {
+        let request = fixture
+            .route_request(reqwest::Method::GET, c2_http::OUTCOME_PATH, "")
+            .header("x-c2-call-id", id);
+        tokio::spawn(async move { request.send().await.unwrap() })
+    };
+    let slots = &fixture.state.outcome_queries;
+    let capacity = slots.available_permits();
+
+    let (in_acquire, acquiring) = oneshot::channel();
+    let (release_acquire, blocked_acquire) = oneshot::channel();
+    fixture
+        .state
+        .set_acquire_recheck_seam_for_test(in_acquire, blocked_acquire);
+    let blocked = query("never-dispatched");
+    bounded(acquiring).await.unwrap();
+    assert_eq!(slots.available_permits(), capacity - 1);
+    assert_control_timeout(
+        tokio::time::timeout(Duration::from_secs(2), blocked)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(slots.available_permits(), capacity);
+    assert!(release_acquire.send(()).is_err());
+
+    let (in_acquire, acquiring) = oneshot::channel();
+    let (release_acquire, blocked_acquire) = oneshot::channel();
+    fixture
+        .state
+        .set_acquire_recheck_seam_for_test(in_acquire, blocked_acquire);
+    let started = Instant::now();
+    let blocked = query("blocked");
+    bounded(acquiring).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    release_acquire.send(()).unwrap();
+    tokio::time::timeout(Duration::from_millis(500), entered.notified())
+        .await
+        .unwrap();
+    let response = tokio::time::timeout_at((started + Duration::from_millis(1600)).into(), blocked)
+        .await
+        .expect("IPC query must use the time left after acquisition")
+        .unwrap();
+    assert_control_timeout(response).await;
+    assert_eq!(slots.available_permits(), capacity);
+
+    // The Host still owns the dispatched record. Its late reply may drain
+    // without corrupting the shared IPC connection or retaining a relay slot.
+    release.send(()).unwrap();
+    bounded(finished.notified()).await;
+    assert_eq!(
+        bounded(query("next")).await.unwrap().status(),
+        reqwest::StatusCode::OK
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn origin_topic_confirmation_bounds_admission_and_head_sync() {
+    use c2_server::{AdmissionContext, AdmissionDecision, AdmissionHook};
+
+    for requires_admission in [false, true] {
+        let hook: Option<Arc<dyn AdmissionHook>> = requires_admission.then(|| {
+            Arc::new(|_: &AdmissionContext<'_>| AdmissionDecision::allow())
+                as Arc<dyn AdmissionHook>
+        });
+        let fixture =
+            Fixture::start_configured(1024 * 1024, None, true, hook, Duration::from_millis(350))
+                .await;
+        let origin = bounded(
+            fixture
+                .route_request(
+                    reqwest::Method::POST,
+                    c2_http::TOPIC_SUBSCRIBE_PATH,
+                    "&topic=state",
+                )
+                .header("accept", c2_http::topic_wire::MEDIA_TYPE)
+                .header("x-c2-topic-start", "latest")
+                .header("x-c2-topic-on-lag", "skip")
+                .header("x-c2-relay-origin-only", "1")
+                .body(Vec::new())
+                .send(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(origin.status(), reqwest::StatusCode::OK);
+        let confirm = || {
+            fixture
+                .route_request(
+                    reqwest::Method::POST,
+                    c2_http::TOPIC_CONFIRM_PATH,
+                    "&topic=state",
+                )
+                .header("x-c2-relay-origin-only", "1")
+                .header(
+                    "x-c2-expected-registration",
+                    origin.headers()["x-c2-topic-registration"].clone(),
+                )
+                .header(
+                    "x-c2-topic-upstream-token",
+                    origin.headers()["x-c2-call-token"].clone(),
+                )
+                .body(Vec::new())
+        };
+
+        let Ok((lease, _, _)) =
+            bounded(fixture.state.acquire_upstream_for_route(&fixture.entry)).await
+        else {
+            panic!("could not acquire the active topic's upstream");
+        };
+        let (write_entered, writing) = oneshot::channel();
+        let (release_write, blocked_write) = oneshot::channel();
+        lease
+            .client()
+            .set_write_pause_for_test(Some((write_entered, blocked_write)));
+        let ping = fixture.method_request("ping", false).body(Vec::new());
+        let ping = tokio::spawn(async move { ping.send().await.unwrap() });
+        bounded(writing).await.unwrap();
+
+        let slots = &fixture.state.outcome_queries;
+        let capacity = slots.available_permits();
+        let request = confirm();
+        let pending = tokio::spawn(async move { request.send().await.unwrap() });
+        bounded(async {
+            while slots.available_permits() == capacity {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let response = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .expect("topic confirmation must release its slot while IPC is blocked")
+            .unwrap();
+        assert_control_timeout(response).await;
+        assert_eq!(slots.available_permits(), capacity);
+
+        release_write.send(()).unwrap();
+        assert_eq!(
+            bounded(ping).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            bounded(confirm().send()).await.unwrap().status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(fixture.topics.as_ref().unwrap().active_subscribers(), 1);
+        drop(lease);
+        drop(origin);
+        fixture.stop().await;
+    }
 }
 
 fn parse_records(body: &[u8], expected_count: usize, item_size: usize) {
@@ -1626,7 +1841,14 @@ async fn closed_outcome_route_returns_707_when_relay_memory_is_full() {
             AdmissionDecision::allow()
         })
     };
-    let fixture = Fixture::start_configured(32 * 1024, None, false, Some(hook)).await;
+    let fixture = Fixture::start_configured(
+        32 * 1024,
+        None,
+        false,
+        Some(hook),
+        DEFAULT_RELAY_CONTROL_TIMEOUT,
+    )
+    .await;
     let budget = fixture.state.forwarding.budget();
     let occupied = budget.try_reserve_memory(fixture.budget_bytes).unwrap();
     let request = reqwest::Client::builder()
@@ -2446,7 +2668,9 @@ async fn mismatched_http_call_modes_are_not_executed_and_keep_upstream() {
             assert_eq!(error["code"], 716);
             assert_eq!(error["details"]["dispatch_phase"], "pre_dispatch");
         }
-        status => panic!("expected HTTP 200 stream refusal or HTTP 406 early refusal, got {status}"),
+        status => {
+            panic!("expected HTTP 200 stream refusal or HTTP 406 early refusal, got {status}")
+        }
     }
     assert_eq!(fixture.observed.unary_calls.load(Ordering::SeqCst), before);
     let response = bounded(
