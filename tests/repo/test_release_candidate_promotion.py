@@ -50,8 +50,8 @@ C_TWO_VERSION = "0.6.0"
 C3_VERSION = "0.2.0"
 C4_VERSION = "0.1.0-rc.1"
 JAVA_VERSION = "0.13.0-rc.2"
-FASTDB_VERSION = "0.4.0"
-FASTDB_CORE_VERSION = "0.4.0"
+FASTDB_VERSION = "0.4.1"
+FASTDB_CORE_VERSION = "0.4.1"
 FASTDB_SOURCE_REV = promote.FASTDB_SOURCE_REV
 CLI_TARGETS = promote.CLI_TARGETS
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
@@ -149,7 +149,7 @@ def _smoke_body(
         "prefix": "/tmp/venv",
         "pid": 111,
         "installed_wheels": installed,
-        "versions": {"c-two": c_two_version, "fastdb4py": FASTDB_VERSION, "numpy": "2.5.3"},
+        "versions": {"c-two": c_two_version, "fastdb4py": FASTDB_VERSION},
         "status": "passed",
         "transport": "direct",
         "observed_mode": "ipc",
@@ -178,7 +178,6 @@ def _smoke_body(
         "installed_packages": [
             {"name": "c-two", "version": c_two_version},
             {"name": "fastdb4py", "version": FASTDB_VERSION},
-            {"name": "numpy", "version": "2.5.3"},
         ],
         "conduit_version": f"c4 {c4_version}",
         "host": {"paths": {}, "prefix": "/tmp/venv", "pid": 110, "status": "ready"},
@@ -1343,7 +1342,7 @@ def test_fastdb_provisioning_missing_wheel_with_null_digest_is_rejected(
 
 
 @pytest.mark.parametrize("python_version, core_version, accepted", [
-    ("0.4.0", "0.4.0", True), ("0.2.2", "0.4.0", False), ("0.4.0", "0.2.1", False),
+    ("0.4.1", "0.4.1", True), ("0.2.2", "0.4.1", False), ("0.4.1", "0.2.1", False),
 ])
 def test_promotion_requires_pinned_python_and_native_fastdb(
     tmp_path: Path, environment, monkeypatch, python_version, core_version, accepted,
@@ -1354,10 +1353,10 @@ def test_promotion_requires_pinned_python_and_native_fastdb(
     code, plan_path, body_path = run_prepare(tmp_path)
     assert code == (0 if accepted else 1)
     if accepted:
-        assert json.loads(plan_path.read_text())["versions"]["fastdb_version"] == "0.4.0"
+        assert json.loads(plan_path.read_text())["versions"]["fastdb_version"] == "0.4.1"
         body = body_path.read_text()
-        assert "Native FastDB Core: `0.4.0`" in body
-        assert "Optional Python FastDB: `fastdb4py==0.4.0`" in body
+        assert "Native FastDB Core: `0.4.1`" in body
+        assert "Optional Python FastDB: `fastdb4py==0.4.1`" in body
         assert f"Java SDK candidate: `io.github.world-in-progress:c-two-sdk:{JAVA_VERSION}`" in body
 
 

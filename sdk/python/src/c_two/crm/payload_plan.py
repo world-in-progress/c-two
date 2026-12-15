@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from fastdb4py.payload import BuildPlan, Payload
 
 DEFAULT_PICKLE_PROTOCOL = 4
-# FDB_PAYLOAD_DIRECT_BUILD_ELIGIBLE in the FastDB 0.4.0 C ABI.
+# FDB_PAYLOAD_DIRECT_BUILD_ELIGIBLE in the FastDB 0.4.1 C ABI.
 _FASTDB_DIRECT_BUILD_ELIGIBLE = 1
 # Lift FastDB's default OpenOptions total-byte cap when C-Two has already
 # admitted a >256 MiB payload within max_payload_size and the role budget.
@@ -49,7 +49,7 @@ def _fastdb_payload_module() -> ModuleType:
     try:
         return importlib.import_module("fastdb4py.payload")
     except ModuleNotFoundError as exc:
-        if (exc.name or "").split(".")[0] not in {"fastdb4py", "numpy"}:
+        if (exc.name or "").split(".")[0] != "fastdb4py":
             raise
         raise ImportError(
             "FastDB payloads require the optional FastDB dependencies. "

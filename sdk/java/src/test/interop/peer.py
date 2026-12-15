@@ -220,7 +220,7 @@ def codegen_check(descriptor_path, java_tree):
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if mode == "describe":
-        assert importlib.metadata.version("fastdb4py") == "0.4.0"
+        assert importlib.metadata.version("fastdb4py") == "0.4.1"
         Path(args[0]).write_text(cc.contract.export_descriptor(Interop), encoding="utf-8")
     elif mode == "codegen-check":
         codegen_check(*args)

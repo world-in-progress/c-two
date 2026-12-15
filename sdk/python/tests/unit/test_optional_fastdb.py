@@ -352,3 +352,91 @@ def test_real_payload_still_requires_explicit_binding(direction):
                 def echo(self, value: Payload) -> None: ...
             else:
                 def echo(self) -> Payload: ...
+
+
+def test_portable_fastdb_payloads_run_without_numpy():
+    run_isolated(
+        "",
+        f"""
+        import importlib.abc
+        import importlib.metadata
+        import json
+        import os
+        import sys
+
+        os.environ['C2_RELAY_ANCHOR_ADDRESS'] = ''
+        os.environ['C2_ENV_FILE'] = ''
+
+        blocked_imports = []
+
+        class RejectNumpy(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname.split('.')[0] == 'numpy':
+                    blocked_imports.append(fullname)
+                    raise ModuleNotFoundError(
+                        f'optional dependency {{fullname}} is unavailable',
+                        name=fullname,
+                    )
+
+        sys.meta_path.insert(0, RejectNumpy())
+
+        assert importlib.metadata.version('fastdb4py') == '0.4.1'
+
+        import c_two as cc
+        import fastdb4py
+        from fastdb4py.payload import Builder, BuildPolicy, CompiledSpec, Payload
+
+        SPEC = {SPEC!r}
+
+        @cc.crm(namespace='test.optional-fastdb-no-numpy', version='0.1.0')
+        class Echo:
+            @cc.transfer(input=SPEC, output=SPEC)
+            def echo(self, value: Payload) -> Payload: ...
+
+        class Resource:
+            def echo(self, value: Payload) -> Payload:
+                return value
+
+        def build(number: int) -> Payload:
+            spec = CompiledSpec.compile(
+                json.dumps(SPEC, separators=(',', ':')).encode(),
+            )
+            builder = Builder.create(spec)
+            try:
+                builder.entry_begin(0, 1).value_u8(number)
+                plan = builder.freeze()
+                try:
+                    return plan.execute(BuildPolicy.ALLOW_STAGING).payload
+                finally:
+                    plan.close()
+            finally:
+                builder.close()
+                spec.close()
+
+        def read_u8(payload: Payload) -> int:
+            with payload.entry_view(0) as values:
+                with values.at(0) as item:
+                    return item.get_u8()
+
+        source = build(42)
+        try:
+            cc.register(Echo, Resource(), name='fastdb-no-numpy')
+            with cc.connect(Echo, name='fastdb-no-numpy', address=cc.server_address()) as proxy:
+                assert proxy.client._mode == 'ipc'
+                returned = proxy.echo(source)
+                try:
+                    assert read_u8(returned) == 42
+                finally:
+                    returned.close()
+                with cc.hold(proxy.echo)(source) as held:
+                    assert read_u8(held.value) == 42
+        finally:
+            source.close()
+            cc.shutdown()
+
+        assert blocked_imports == [], blocked_imports
+        assert not any(name.split('.')[0] == 'numpy' for name in sys.modules)
+        assert 'fastdb4py.core._swig' not in sys.modules
+        """,
+        site_packages=True,
+    )

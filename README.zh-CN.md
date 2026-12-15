@@ -24,7 +24,7 @@ C-Two 是为有状态资源设计的 RPC 框架，主要用于分布式科学计
 
 **CRM 契约**声明可调用的方法以及 namespace、version；**resource** 是实现这些方法并持有状态的普通类；**client** 通过 `cc.connect(...)` 获得类型化代理。一个进程可以同时承载多个资源，并连接其他资源。名字取自 *CRM to Call*（Core Resource Model to Call），意思是有状态的资源通过它的 CRM 被其他进程和机器调用。
 
-当前源码支持 Python 3.10+，`c-two[fastdb]` 扩展固定使用 `fastdb4py==0.4.0`。普通 Python 调用无需运行时依赖。[Java 17 SDK](sdk/java/README.md) 使用 FastDB Java 0.4.0，可用 `c3 contract codegen java` 从可移植契约生成 Java 客户端与资源适配器。已发布的 Python 版本见 [0.12.0 更新与迁移说明](docs/releases/0.12.0.md)。
+当前源码支持 Python 3.10+，`c-two[fastdb]` 扩展固定使用 `fastdb4py==0.4.1`，运行时不再要求 `numpy`。普通 Python 调用无需运行时依赖。[Java 17 SDK](sdk/java/README.md) 使用 FastDB Java 0.4.1，可用 `c3 contract codegen java` 从可移植契约生成 Java 客户端与资源适配器。已发布的 Python 版本见 [0.12.0 更新与迁移说明](docs/releases/0.12.0.md)。
 
 ## 有状态 RPC 有什么不同
 

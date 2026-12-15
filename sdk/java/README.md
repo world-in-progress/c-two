@@ -1,6 +1,6 @@
 # C-Two Java SDK
 
-The Java 17 SDK uses the Maven coordinates `io.github.world-in-progress:c-two-sdk:0.13.0-rc.6` and depends on `io.github.world-in-progress:fastdb-java:0.4.0` for portable payloads. The JNI library projects Core's runtime, transport, contracts and lifecycle.
+The Java 17 SDK uses the Maven coordinates `io.github.world-in-progress:c-two-sdk:0.13.0-rc.6` and depends on `io.github.world-in-progress:fastdb-java:0.4.1` for portable payloads. The JNI library projects Core's runtime, transport, contracts and lifecycle.
 
 Generate a Java client and resource adapter from a portable contract descriptor using the c3 built from this checkout:
 
@@ -16,7 +16,7 @@ Close client payloads and holds after use. A resource borrows a unary input unti
 
 Build from the repository root with Rust 1.95 or newer, Maven and JDK 17. The native library is `libc2_java.dylib` on macOS, `libc2_java.so` on Linux and `c2_java.dll` on Windows. Provide its path through the `c2.java.library.path` Java property or the `C2_JAVA_LIBRARY_PATH` environment variable. The loader can also use a packaged classpath resource or the Java library search path.
 
-Run the validation driver with the editable Python SDK, prebuilt c3 and c4 binaries and the official [FastDB 0.4.0 CoreSDK](https://github.com/world-in-progress/fastdb/releases/tag/v0.4.0). The FastDB source commit is `af2790068d87d34f19061cb02f4d1c0e7ba224d0` and the SHA-256 of its `release-manifest.json` is `3cd45cff112e545006293986d9d52b51df6587c6b7fcdd74de8778d9a6444dc2`. Set `FASTDB_PAYLOAD_LINK_MODE=system` and `FASTDB_PAYLOAD_SYSTEM_LIB_DIR` to the unpacked CoreSDK's `lib` directory for the Rust peer.
+Run the validation driver with the editable Python SDK, prebuilt c3 and c4 binaries and the official [FastDB 0.4.1 CoreSDK](https://github.com/world-in-progress/fastdb/releases/tag/v0.4.1). The FastDB source commit is `9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057` and the SHA-256 of its `release-manifest.json` is `6b05eb7c8fbae93a05aae85028f530088e6e1bcb666ab5a0709d72b8c612ed69`. Set `FASTDB_PAYLOAD_LINK_MODE=system` and `FASTDB_PAYLOAD_SYSTEM_LIB_DIR` to the unpacked CoreSDK's `lib` directory for the Rust peer.
 
 ```sh
 python tools/ci/test_java.py --python .venv/bin/python --c3 core/target/debug/c3 --c4 core/target/debug/c4 --output java-validation

@@ -99,11 +99,11 @@ def junit_evidence(reports):
         if classpath is not None:
             for entry in classpath.attrib["value"].split(os.pathsep):
                 jar = Path(entry)
-                if jar.name == "fastdb-java-0.4.0.jar" and jar.is_file():
+                if jar.name == "fastdb-java-0.4.1.jar" and jar.is_file():
                     fastdb_jars.add(jar.resolve())
     require(totals["tests"] > 0 and not any(totals[key] for key in ("failures", "errors", "skipped")),
             f"Expected all JUnit tests to run and pass, got {totals}")
-    require(len(fastdb_jars) == 1, f"Expected one resolved FastDB Java 0.4.0 JAR, got {fastdb_jars}")
+    require(len(fastdb_jars) == 1, f"Expected one resolved FastDB Java 0.4.1 JAR, got {fastdb_jars}")
     return totals, str(fastdb_jars.pop())
 
 
@@ -166,7 +166,7 @@ def build_rust_peer(work, output, env, timeout):
     require(env.get("FASTDB_PAYLOAD_LINK_MODE", "system") == "system",
             "The Rust peer requires FASTDB_PAYLOAD_LINK_MODE=system")
     lib_dir = env.get("FASTDB_PAYLOAD_SYSTEM_LIB_DIR")
-    require(lib_dir, "Set FASTDB_PAYLOAD_SYSTEM_LIB_DIR to the FastDB 0.4.0 CoreSDK lib directory")
+    require(lib_dir, "Set FASTDB_PAYLOAD_SYSTEM_LIB_DIR to the FastDB 0.4.1 CoreSDK lib directory")
     lib_dir = Path(lib_dir).resolve(strict=True)
     env = {**env, "FASTDB_PAYLOAD_LINK_MODE": "system", "FASTDB_PAYLOAD_SYSTEM_LIB_DIR": str(lib_dir)}
     if sys.platform == "win32":
@@ -187,7 +187,7 @@ def build_rust_peer(work, output, env, timeout):
         '[package]\nname = "c2-java-interop-peer"\nversion = "0.0.0"\nedition = "2024"\n'
         '[dependencies]\n'
         f'c-two = {{ path = {json.dumps((ROOT / "sdk/rust").as_posix(), ensure_ascii=False)} }}\n'
-        'fastdb = "=0.4.0"\nsha2 = "0.11"\n',
+        'fastdb = "=0.4.1"\nsha2 = "0.11"\n',
         encoding="utf-8",
     )
     shutil.copyfile(ROOT / "sdk/rust/Cargo.lock", work / "Cargo.lock")
@@ -318,7 +318,7 @@ def validate(args, output, work, env, receipt):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--python", required=True, help="Python with editable C-Two and FastDB 0.4.0")
+    parser.add_argument("--python", required=True, help="Python with editable C-Two and FastDB 0.4.1")
     parser.add_argument("--c3", required=True, help="Prebuilt c3 executable")
     parser.add_argument("--c4", required=True, help="Prebuilt c4 executable")
     parser.add_argument("--output", required=True, type=Path, help="New or empty evidence directory")
