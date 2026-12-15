@@ -98,10 +98,19 @@ def test_shutdown_swap_failure_preserves_native_session_for_retry(monkeypatch, f
     class ReplacementBoundary:
         fail_at = None
 
-        def __init__(self, native_session=None):
+        def __init__(
+            self,
+            native_session=None,
+            *,
+            use_process_relay_anchor: bool = True,
+            inherit_env: bool = True,
+        ):
             if self.fail_at == 'construction':
                 raise RuntimeError('injected construction failure')
-            self.native_session = native_session or _native.RuntimeSession()
+            self.native_session = native_session or _native.RuntimeSession(
+                use_process_relay_anchor=use_process_relay_anchor,
+                inherit_env=inherit_env,
+            )
 
         def __getattr__(self, name):
             return getattr(self.native_session, name)

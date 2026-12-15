@@ -219,6 +219,7 @@ extern "system" fn Java_io_ctwo_Runtime_nativeCreate(
             },
             relay_anchor_address: optional_text(env, &value, "relayAnchorAddress")?,
             use_process_relay_anchor: flag(env, &value, "useProcessRelayAnchor")?,
+            ..RuntimeOptions::default()
         };
         Ok(put(JavaRuntime {
             core: Runtime::new(options)?,

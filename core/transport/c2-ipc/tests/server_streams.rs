@@ -636,15 +636,24 @@ async fn budget_wait_preserves_other_calls_and_resumes_after_a_local_copy_drops(
     wait_for_steps(&fixture.observed, 3).await;
     assert_eq!(budget.snapshot().memory.used_bytes, 16);
     fixture.unary().await;
-    assert_eq!(
-        fixture
-            .server
-            .route_scheduler_snapshot("portable")
-            .await
-            .unwrap()
-            .active_workers,
-        0
-    );
+    // The client observes the unary reply before the server worker drops its permit guard.
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if fixture
+                .server
+                .route_scheduler_snapshot("portable")
+                .await
+                .unwrap()
+                .active_workers
+                == 0
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("route worker stayed active after unary reply");
 
     drop(first);
     let third = tokio::time::timeout(WAIT, stream.recv())

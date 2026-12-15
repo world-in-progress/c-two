@@ -298,7 +298,7 @@ use fastdb::Payload;
 
 - 编写契约：`@cc.crm`、`@cc.read`、`@cc.write`、`@cc.stream`、`@cc.topic`、`@cc.on_shutdown`、`@cc.transfer`、`cc.hold`、`cc.HeldResult`、`cc.Stream`、`cc.StreamCloseReceipt`、`cc.Registration`、`cc.Publisher`、`cc.Subscription`、`cc.Delivery`、`cc.TopicCloseReceipt`
 - 调用与准入：`cc.with_call_options`（按视图设置 `timeout` 与 `metadata`）、`cc.with_call_id`、`cc.recover_call`、`cc.query_call`、`cc.CallOutcome`、`cc.AdmissionContext`、`cc.AdmissionDecision`、`cc.CallContext` 和 `cc.current_call_context`。见[带键一元调用与调用结局](#带键一元调用与调用结局)、[调用元数据、准入钩子与调用上下文](#调用元数据准入钩子与调用上下文)。
-- Runtime：`cc.Runtime`，其实例方法包括 `set_local_endpoint`、`set_server`、`set_client`、`set_relay_anchor`、`register`、`connect`、`unregister`、`start`、`server_id`、`server_address`、`server_credential`、`local_endpoint_context`、`shutdown`、`connection_events`、`lifecycle_snapshot`、`shutdown_outcome`、`memory_stats` 和 `call_execution_snapshot`
+- Runtime：`cc.Runtime(inherit_env=...)`，提供只读属性 `inherit_env`，其实例方法包括 `set_local_endpoint`、`set_server`、`set_client`、`set_relay_anchor`、`register`、`connect`、`unregister`、`start`、`server_id`、`server_address`、`server_credential`、`local_endpoint_context`、`shutdown`、`connection_events`、`lifecycle_snapshot`、`shutdown_outcome`、`memory_stats` 和 `call_execution_snapshot`
 - 默认 Runtime：`cc.register`、`cc.connect`、`cc.unregister`、`cc.serve`、`cc.shutdown`、`cc.server_address`、`cc.endpoint.server_credential`、`cc.endpoint.server_id`、`cc.set_server`、`cc.set_client`、`cc.set_relay_anchor`、`cc.endpoint.set_local_endpoint`；`cc.close(proxy)` 跟随代理自身的连接
 - 契约：`cc.contract.export_descriptor`、`cc.contract.release_ref`、`cc.contract.compile_artifacts`、`cc.contract.diagnostics`
 - 端点维护：`cc.endpoint.inspect_endpoint`、`cc.endpoint.reap_endpoint`、`cc.endpoint.sweep_endpoints`、`cc.endpoint.local_endpoint_context`、`cc.endpoint.LocalEndpointContext`、`cc.endpoint.EndpointCredential`（不可变的原生值；显式 JSON 导入/导出）
@@ -384,7 +384,7 @@ cc.shutdown()
 
 ### 独立的 Python Runtime
 
-`cc.Runtime()` 在一个原生会话之上创建独立的 Python 绑定。它的 `set_*`、`register`、`connect`、`unregister` 和 `shutdown` 方法与模块级函数签名相同。模块函数使用另一个默认 Runtime。每个显式实例的代码覆盖值初始为空；进程环境和 `.env` 仍是共享配置来源，由 Core 在各角色激活时各解析一次。不同 Runtime 需要不同设置时，使用各自的实例 setter。独立性意味着在同一进程内分别拥有路由、连接、观察及配置。
+`cc.Runtime(inherit_env=...)` 在一个原生会话之上创建独立的 Python 绑定。它的 `set_*`、`register`、`connect`、`unregister` 和 `shutdown` 方法与模块级函数签名相同。模块函数使用另一个默认 Runtime。每个显式实例的代码覆盖值初始为空；默认（`inherit_env=True`）下，进程环境和 `.env` 仍是共享配置来源，由 Core 在各角色激活时各解析一次。传入 `cc.Runtime(inherit_env=False)`（可通过只读属性 `runtime.inherit_env` 查看）可在不修改 `os.environ` 的前提下使该实例隔离所有 C-Two 环境变量与环境文件（`C2_*`、`C2_ENV_FILE`、`.env`）；此时仅显式实例 setter 与 Core 默认值生效，`HOME`、`TMPDIR` 等操作系统/进程级变量不受影响，且 `inherit_env=False` 在 `shutdown()` 完成会话交接后继续保持。不同 Runtime 需要不同设置时，使用各自的实例 setter。独立性意味着在同一进程内分别拥有路由、连接、观察及配置。
 
 `runtime.start()` 启动未注册 CRM 的 Host，并等待原生就绪及现有 IPC PING/PONG。随后 `runtime.register()` 使用该 Host。没有显式地址时，`runtime.connect()` 先搜索该实例的本地路由，本地未命中时再经该实例配置的 relay 锚点按名解析；不经 relay 做跨实例直连 IPC 调用时，使用 `address=other.server_address()` 并采用相同的 Unix 端点上下文。`cc.close(proxy)`、代理的上下文管理器、`cc.hold()` 和 `cc.with_call_options()` 均跟随创建该代理的 Runtime。显式实例没有 `serve()` 方法，也没有自动信号或 atexit 清理；`cc.serve()` 处理模块级默认 Runtime。
 

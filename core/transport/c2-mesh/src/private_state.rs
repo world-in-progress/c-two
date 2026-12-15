@@ -12,7 +12,7 @@ pub(crate) fn state_dir(path: Option<&Path>, default: &str) -> Result<PathBuf, S
             .ok_or("cannot find the home directory; specify --state-dir")?
             .join(default),
     };
-    create_private_dir(&dir).map_err(|error| file_error(&dir, error))?;
+    create_private_dir(&dir).map_err(|error| state_dir_error(&dir, error))?;
     Ok(dir)
 }
 
@@ -87,6 +87,22 @@ fn sync_directory(_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+const STATE_DIR_PERMISSION_HINT: &str = "; point --state-dir to a non-existent subdirectory inside an existing parent directory so c4 creates it with a protected TokenUser-only DACL, or strip inherited ACEs on the existing directory";
+
+#[cfg(unix)]
+const STATE_DIR_PERMISSION_HINT: &str = "; point --state-dir to a non-existent subdirectory inside an existing parent directory or chmod 0700 the existing directory";
+
+fn state_dir_error(path: &Path, error: io::Error) -> String {
+    let kind = error.kind();
+    let base = file_error(path, error);
+    if kind == io::ErrorKind::PermissionDenied {
+        format!("{base}{STATE_DIR_PERMISSION_HINT}")
+    } else {
+        base
+    }
+}
+
 fn file_error(path: &Path, error: io::Error) -> String {
     format!("state {}: {error}", path.display())
 }
@@ -98,4 +114,53 @@ pub(crate) fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
         difference |= std::hint::black_box(a ^ b);
     }
     difference == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_dir_error_appends_hint_only_on_permission_denied() {
+        let path = Path::new("relay-state");
+        let denied = state_dir_error(
+            path,
+            io::Error::new(io::ErrorKind::PermissionDenied, "wrong DACL"),
+        );
+        assert!(denied.contains("state relay-state: wrong DACL"), "{denied}");
+        assert!(denied.ends_with(STATE_DIR_PERMISSION_HINT), "{denied}");
+
+        let missing = state_dir_error(
+            path,
+            io::Error::new(io::ErrorKind::NotFound, "missing parent"),
+        );
+        assert_eq!(missing, "state relay-state: missing parent");
+        assert!(!missing.contains(STATE_DIR_PERMISSION_HINT), "{missing}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dir_rejects_preexisting_wrong_mode_with_hint_and_creates_leaf() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let bad = parent.path().join("existing-0755");
+        fs::create_dir(&bad).unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = state_dir(Some(&bad), ".c4-relay").unwrap_err();
+        assert!(
+            error.contains("expected current user ownership and mode 0700"),
+            "{error}"
+        );
+        assert!(error.ends_with(STATE_DIR_PERMISSION_HINT), "{error}");
+
+        let leaf = parent.path().join("fresh-state");
+        assert_eq!(state_dir(Some(&leaf), ".c4-relay").unwrap(), leaf);
+        assert_eq!(
+            fs::metadata(&leaf).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(state_dir(Some(&leaf), ".c4-relay").unwrap(), leaf);
+    }
 }

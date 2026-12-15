@@ -10,6 +10,8 @@
 
 Windows 拒绝 Unix 根目录覆盖值（`cc.endpoint.set_local_endpoint(root=...)`、`C2_IPC_ROOT`、`--ipc-root`）。管道名称由逻辑地址和当前 TokenUser SID 派生。
 
+对于 `c4 relay` 与 `c4 bridge` 的持久化状态目录（`--state-dir`、`C2_RELAY_STATE_DIR`、`C2_BRIDGE_STATE_DIR`），`c4` 要求受保护的 DACL 仅授权当前 TokenUser SID 访问。如果目标目录已存在且带有继承 ACE（例如 `SYSTEM` 或 `Administrators`），校验会失败。请先创建受信的父目录，并将其中尚未存在的专用叶子子目录传给 `--state-dir`（例如 `C:\Users\<user>\c4-data` 已存在时传入 `C:\Users\<user>\c4-data\relay-state`），让 `c4` 以所需的受保护单 TokenUser DACL 创建该目录并在后续重启中复用。
+
 ## 安装 Python 包和 c3
 
 在已激活的 Python 环境中明确指定文档所列版本：

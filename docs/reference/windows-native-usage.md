@@ -10,6 +10,8 @@ This guide covers Python C-Two **0.12.0**, c3 **0.8.0** and FastDB **0.3.0** on 
 
 Unix root overrides (`cc.endpoint.set_local_endpoint(root=...)`, `C2_IPC_ROOT`, `--ipc-root`) are rejected on Windows. Pipe names derive from the logical address and current TokenUser SID.
 
+For `c4 relay` and `c4 bridge` persistent state (`--state-dir`, `C2_RELAY_STATE_DIR`, `C2_BRIDGE_STATE_DIR`), `c4` requires a protected DACL granting access only to the current TokenUser SID. A pre-existing directory fails verification if it carries inherited ACEs (such as `SYSTEM` or `Administrators`). Pre-create a trusted parent directory and pass a non-existent dedicated leaf subdirectory as `--state-dir` (for example `C:\Users\<user>\c4-data\relay-state` when `C:\Users\<user>\c4-data` already exists) so `c4` creates the leaf with the required protected TokenUser-only DACL and reuses it across restarts.
+
 ## Install Python and c3
 
 In an activated Python environment, explicitly select the documented version:
