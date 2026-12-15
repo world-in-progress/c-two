@@ -16,7 +16,7 @@ ci-policy = [
     "pyyaml>=6.0.2",
     "pytest>=8.0.0",
     "pytest-timeout>=2.0.0",
-    "pytest-xdist==3.8.0",
+    "pytest-xdist==3.9.0",
 ]
 dev = [
     { include-group = "ci-policy" },
