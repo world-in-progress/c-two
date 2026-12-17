@@ -520,7 +520,7 @@ def preparation_steps(options, staging: Path) -> list[Step]:
         repo_python = repo_venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
         result.extend((Step('repo-venv', ['uv', 'venv', '--python', options.python, str(repo_venv)]),
                        Step('repo-dependencies', ['uv', 'pip', 'install', '--python', str(repo_python),
-                                                'pytest', 'pytest-timeout', 'pytest-xdist==3.8.0', 'packaging', 'pyyaml', 'maturin', 'puccinialin'])))
+                                                'pytest', 'pytest-timeout', 'pytest-xdist==3.9.0', 'packaging', 'pyyaml', 'maturin', 'puccinialin'])))
     if 'repo' in selected and options.release_fixtures is None:
         result.append(Step('release-fixtures', [options.python, str(Path(__file__).resolve()), '_release-fixtures', str(staging / 'release-fixtures')]))
     if 'python' in selected:
