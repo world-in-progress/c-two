@@ -16,7 +16,7 @@ ci-policy = [
     "pyyaml>=6.0.2",
     "pytest>=8.0.0",
     "pytest-timeout>=2.0.0",
-    "pytest-xdist==3.8.0",
+    "pytest-xdist==3.9.0",
 ]
 dev = [
     { include-group = "ci-policy" },
@@ -35,7 +35,7 @@ examples = [
 benchmark = [
     "numpy>=2.2.4",
     # Ray does not currently publish a macOS aarch64 CPython 3.14t wheel.
-    "ray>=2.55.0; python_version < '3.14'",
+    "ray>=2.57.0; python_version < '3.14'",
 ]
 
 [tool.uv]
