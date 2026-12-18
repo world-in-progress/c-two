@@ -86,7 +86,7 @@ async fn public_stop_fences_real_http_registration_control_watch_publication() {
         });
         let namespace = state.endpoint_context().namespace_id().to_owned();
         registration_task = Some(tokio::spawn(async move {
-            let response = reqwest::Client::builder()
+            let response = crate::test_http::client_builder()
                 .no_proxy()
                 .timeout(STEP)
                 .build()

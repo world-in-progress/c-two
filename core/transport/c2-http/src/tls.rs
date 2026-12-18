@@ -82,7 +82,7 @@ pub(crate) fn relay_client_builder_with_tls(
     let builder = reqwest::Client::builder()
         .pool_idle_timeout(c2_config::IDLE_CONNECTION_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
-        .use_preconfigured_tls(tls);
+        .tls_backend_preconfigured(tls);
     if use_proxy {
         builder
     } else {

@@ -175,7 +175,7 @@ fn registry_http_client() -> Result<reqwest::blocking::Client> {
     let builder = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
-        .use_preconfigured_tls(c2_http::relay_tls_config(&policy.tls_trust)?);
+        .tls_backend_preconfigured(c2_http::relay_tls_config(&policy.tls_trust)?);
     let builder = if policy.use_proxy {
         builder
     } else {

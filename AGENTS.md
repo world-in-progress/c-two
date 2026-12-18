@@ -28,9 +28,9 @@ C-Two resources hold state, and their calls are often non-idempotent and ordered
 
 ## Build, Test, And Run
 
-Package manager: `uv`, not direct `pip`. Build backend: `maturin`, which compiles the Rust native extension through PyO3. Source builds require Rust 1.95 or newer; every user-facing Rust package declares that `rust-version`.
+Use `uv` and `maturin` to build the PyO3 extension. Source builds require Rust 1.95 or newer, declared by each user-facing Rust package.
 
-Native Rust tests embed Python and import the real public exception class. After building the extension, run `uv run python tools/dev/test_native.py`; this forwards that interpreter's library and installed-package paths to Cargo. Both shared CI and local test runners reuse this entry point.
+Native Rust tests embed Python and import the real public exception class. After building the extension, run `uv run python tools/dev/test_native.py`; this forwards that interpreter's library and installed-package paths to Cargo. CI and local runners use it.
 
 ```bash
 # Share one Cargo build directory across all workspaces in this checkout.
@@ -144,6 +144,7 @@ The language-neutral Cargo workspace is `core/`; the Python SDK owns its PyO3/ma
 - Same-process calls pass Python objects directly and skip serialization.
 - Python imports `c_two as cc`; Rust applications import the `c_two` facade and leave hidden `c_two::generated` seams to generated code.
 - CRM classes use plain names without an `I` prefix; resource implementations use domain names, with `{ContractName}Impl` allowed for generated code.
+- Every standalone release Cargo entry point (`core/`, `conduit/`, `cli/`, `sdk/python/native/`, `sdk/java/native/`) defines `[profile.release]` with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, and `strip = "symbols"`, keeping default `panic = "unwind"` for daemon task isolation and FFI safety; Node packaging (`c2-mem-ffi`) ships the release `cdylib`. Avoid introducing duplicate major versions of heavy crates (such as `reqwest` or `base64`) or a second TLS crypto provider in a single artifact.
 
 The Phase 0B local candidate and its exact source provenance are recorded in the [local candidate evidence](docs/acceptance/2026-07-24-rust-sdk-portable-payload-local-release-candidate.md); current qualifications are in the [development guide](docs/reference/development.md#local-candidate-evidence-and-provenance).
 
@@ -233,7 +234,7 @@ Requires Python 3.10 or newer, including downstream Taichi stacks pinned to 3.10
 - Open work and pending decisions live only in `docs/design/backlog.md`. Read it before starting work and update it whenever an item's status changes; remove finished items and note them in the acceptance or release record. Plans and reviews keep the details; do not keep a second todo list elsewhere.
 - Read the existing code before changing it.
 - Prefer `rg` and `rg --files` for repository searches.
-- Remove rebuildable artifacts as soon as later steps no longer need them, not only when a task finishes: Cargo target directories, `.venv` environments, native libraries, downloaded SDKs, dist bundles, wheels and package archives in validation directories and worktrees. Share one Cargo target directory per checkout, as CI does with `CARGO_TARGET_DIR=<checkout>/core/target`, instead of building a separate target for each workspace. Confirm that no active build, test or runtime still uses an artifact before removing it. Preserve source, Git state, test logs, receipts and explicitly retained deliverables; historical IPC directories and coordination files are not build-cleanup targets. Do not accumulate copies of build outputs across completed batches.
+- Remove rebuildable artifacts once no active or planned step needs them. Share `CARGO_TARGET_DIR=<checkout>/core/target` across each checkout. Preserve source, Git state, test logs, receipts, retained deliverables, IPC directories and coordination files.
 - Keep Python SDKs as glue around Rust mechanisms. Do not move shared transport, resolver, route fallback, or protocol mechanisms into Python SDK code.
 - Use Rust core crates for cross-language behavior so later SDKs do not have to reimplement mechanisms independently.
 - Do not treat the Python SDK as the reference implementation for generic runtime behavior. If behavior is language-neutral, prefer a Rust-core owner with thin SDK facades.

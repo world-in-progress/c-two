@@ -683,8 +683,13 @@ mod tests {
     #[test]
     fn pools_leave_total_call_timeouts_to_the_call_scope() {
         let client = HttpClient::new("http://localhost:9988", 100, &Default::default()).unwrap();
-        // reqwest's Client Debug projects its actual configured TotalTimeout
-        // (reqwest 0.12.28 RequestConfig::fmt_as_field), not a local policy copy.
+        let timed_client = crate::tls::relay_client_builder(&Default::default())
+            .unwrap()
+            .timeout(std::time::Duration::from_secs(1))
+            .build()
+            .unwrap();
+        // reqwest 0.13.5 includes TotalTimeout in Client Debug when configured.
+        assert!(format!("{timed_client:?}").contains("TotalTimeout"));
         assert!(!format!("{:?}", client.data_client).contains("TotalTimeout"));
         assert!(!format!("{:?}", client.control_client).contains("TotalTimeout"));
     }

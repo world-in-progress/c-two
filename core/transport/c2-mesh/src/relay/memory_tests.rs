@@ -701,7 +701,7 @@ async fn exercise_http_upload(
     close(&detached).await;
     refunded(&state);
 
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http = crate::test_http::client_builder().no_proxy().build().unwrap();
     let response = bounded(
         http.post(format!(
             "http://{address}/_c2/calls/call?route=http&method=probe"

@@ -56,7 +56,7 @@ runs:
         c2_report_compiler_cache_on_exit /io/artifacts/compiler-cache
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
         source "$HOME/.cargo/env"
-        cargo build --manifest-path /io/cli/Cargo.toml --release --target "$CARGO_TARGET"
+        cargo build --locked --manifest-path /io/cli/Cargo.toml --release --target "$CARGO_TARGET"
         EOF
         docker run --rm \
           -v "$PWD:/io" \
@@ -79,7 +79,7 @@ runs:
       shell: bash
       env:
         FASTDB_PAYLOAD_LINK_MODE: source
-      run: cargo build --manifest-path cli/Cargo.toml --release --target ${{ inputs.target }}
+      run: cargo build --locked --manifest-path cli/Cargo.toml --release --target ${{ inputs.target }}
 
     - name: Build c3 (native Windows MSVC)
       if: runner.os == 'Windows'
@@ -88,7 +88,7 @@ runs:
         FASTDB_PAYLOAD_LINK_MODE: source
         CMAKE_GENERATOR: Ninja
       run: |
-        cargo build --manifest-path cli/Cargo.toml --release --target ${{ inputs.target }}
+        cargo build --locked --manifest-path cli/Cargo.toml --release --target ${{ inputs.target }}
         if ($LASTEXITCODE -ne 0) { exit 1 }
 
     - name: Package and execute the packaged c3 (unix)

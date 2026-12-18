@@ -1,6 +1,8 @@
 //! Real HTTP exchanges for the explicit per-call control seam.
 
 mod support;
+#[path = "support/http.rs"]
+mod test_http;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1709,7 +1711,7 @@ async fn relay_control_error_declared_length_above_protocol_limit_rejects_before
                 limit + 1,
             ).as_bytes()).await.unwrap();
         });
-        let response = reqwest::Client::builder()
+        let response = test_http::client_builder()
             .no_proxy()
             .build()
             .unwrap()
@@ -1857,7 +1859,7 @@ async fn response_content_length_metadata_can_exceed_limit_for_legal_empty_body(
             .await
             .unwrap();
     });
-    let response = reqwest::Client::builder()
+    let response = test_http::client_builder()
         .no_proxy()
         .build()
         .unwrap()

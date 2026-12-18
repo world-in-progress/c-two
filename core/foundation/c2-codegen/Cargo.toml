@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Language-neutral SDK code generation for C-Two contracts"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 c2-contract = { version = "0.1.0", path = "../c2-contract" }
 c2-error = { version = "0.1.0", path = "../c2-error" }
 fastdb = "=0.4.1"

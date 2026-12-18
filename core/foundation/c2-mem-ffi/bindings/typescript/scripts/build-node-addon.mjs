@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
-import { runCargo } from './cargo-tools.mjs';
+import { buildReleaseLibrary } from './cargo-tools.mjs';
 import { nativeLibraryName } from './platform.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
@@ -20,30 +20,16 @@ const nodeApiInclude = nodeApiHeaders.include_dir;
 
 mkdirSync(distNative, { recursive: true });
 
-let metadata;
+let releaseDirectory;
 try {
-  runCargo([
-    'build',
-    '--manifest-path',
-    resolve(crateRoot, 'Cargo.toml'),
-  ], {
-    stdio: 'inherit',
-  });
-  metadata = runCargo([
-    'metadata',
-    '--manifest-path',
-    resolve(crateRoot, 'Cargo.toml'),
-    '--format-version=1',
-    '--no-deps',
-  ]);
+  releaseDirectory = buildReleaseLibrary();
 } catch (error) {
   console.error(error.message);
   process.exit(1);
 }
 
-const targetDirectory = JSON.parse(metadata.stdout).target_directory;
 const libraryName = nativeLibraryName();
-copyFileSync(resolve(targetDirectory, 'debug', libraryName), resolve(distNative, libraryName));
+copyFileSync(resolve(releaseDirectory, libraryName), resolve(distNative, libraryName));
 
 if (process.platform === 'win32') {
   const msvcMachines = { x64: 'X64', arm64: 'ARM64', ia32: 'X86' };

@@ -659,7 +659,7 @@ async fn force_leave_three_relay_mesh(c_has_seed: bool) {
         .await;
         (a, b, c)
     };
-    let http = reqwest::Client::builder()
+    let http = crate::test_http::client_builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
