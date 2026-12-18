@@ -38,3 +38,9 @@ c2-ipc = { version = "0.1.0", path = "../../../core/transport/c2-ipc" }
 # script drive source-mode CMake builds.
 [patch.crates-io]
 fastdb-sys = { git = "https://github.com/world-in-progress/fastdb", rev = "9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

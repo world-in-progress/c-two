@@ -294,7 +294,12 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
     };
     let (a, url, seed) = start("relay-a", None);
     let (mut b, b_url, identity) = start("relay-b", Some(&seed));
-    let http = Client::builder().no_proxy().build().unwrap();
+    let tls = c2_http::relay_tls_config(&c2_config::RelayTlsTrust::SystemDefault).unwrap();
+    let http = Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .build()
+        .unwrap();
     let old_port = timeout(Duration::from_secs(20), async {
         let port = probe_and_call(&http, &url, None, "before").await;
         wait_for_direct_lanes(&http, &url).await;

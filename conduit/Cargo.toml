@@ -25,5 +25,12 @@ assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
 c2-server = { version = "0.1.0", path = "../core/transport/c2-server" }
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+c2-http = { version = "0.1.0", path = "../core/transport/c2-http" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

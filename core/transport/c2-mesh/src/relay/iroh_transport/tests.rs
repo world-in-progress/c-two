@@ -1106,7 +1106,7 @@ async fn peer_leave_and_force_leave_revoke_mesh_grants_and_close_connections() {
 
     let peer_id = "relay-peer";
     let join_peer = join(peer_id, peer_address.clone());
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http = crate::test_http::client_builder().no_proxy().build().unwrap();
     for removal in ["leave", "admin force-leave", "peer force-leave"] {
         assert_eq!(
             mesh_peer_request(&peer, &address, "/_peer/join", &join_peer)
@@ -1782,7 +1782,7 @@ async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_pe
         .unwrap();
     wait_for_connections(mesh, peer_addr.id, 4).await;
 
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http = crate::test_http::client_builder().no_proxy().build().unwrap();
     let raw: serde_json::Value = bounded(async {
         http.get(format!("http://{}/_peers", relay.local_addr()))
             .send()

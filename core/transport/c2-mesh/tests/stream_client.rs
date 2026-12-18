@@ -1,4 +1,6 @@
 mod support;
+#[path = "support/http.rs"]
+mod test_http;
 
 use axum::{
     Router,
@@ -61,7 +63,7 @@ async fn failure_records_are_uncertain_for_receive_and_close() {
             }),
         );
         let (base, server) = serve(router).await;
-        let client = reqwest::Client::new();
+        let client = test_http::client_builder().build().unwrap();
         let response = client.post(format!("{base}/call")).send().await.unwrap();
         let mut stream = HttpResponseStream::start(
             response,
@@ -127,7 +129,7 @@ async fn shared_sequences_preserve_partial_failure_and_reject_malformed_items() 
             }),
         );
         let (base, server) = serve(router).await;
-        let client = reqwest::Client::new();
+        let client = test_http::client_builder().build().unwrap();
         let response = client.post(format!("{base}/call")).send().await.unwrap();
         let budget = support::memory_only_budget(32);
         let mut stream = HttpResponseStream::start(
@@ -199,7 +201,7 @@ async fn oversized_terminal_header_is_rejected_before_allocation_or_body_read() 
             }),
         );
         let (base, server) = serve(router).await;
-        let client = reqwest::Client::new();
+        let client = test_http::client_builder().build().unwrap();
         let response = client.post(format!("{base}/call")).send().await.unwrap();
         let budget = support::memory_only_budget(0);
         let stream = HttpResponseStream::start(
@@ -251,7 +253,7 @@ async fn terminal_count_mismatch_keeps_previous_item_but_refuses_success_or_fail
             }),
         );
         let (base, server) = serve(router).await;
-        let client = reqwest::Client::new();
+        let client = test_http::client_builder().build().unwrap();
         let response = client.post(format!("{base}/call")).send().await.unwrap();
         let mut stream = HttpResponseStream::start(
             response,
@@ -295,7 +297,7 @@ async fn not_executed_terminal_projects_pre_dispatch_for_receive_and_receipt() {
         }),
     );
     let (base, server) = serve(router).await;
-    let client = reqwest::Client::new();
+    let client = test_http::client_builder().build().unwrap();
     let response = client.post(format!("{base}/call")).send().await.unwrap();
     let mut stream = HttpResponseStream::start(
         response,
@@ -343,7 +345,7 @@ async fn complete_items_hold_budget_until_each_owner_drops() {
         }),
     );
     let (base, server) = serve(router).await;
-    let client = reqwest::Client::new();
+    let client = test_http::client_builder().build().unwrap();
     let response = client.post(format!("{base}/call")).send().await.unwrap();
     let budget = support::memory_only_budget(12);
     let mut stream = HttpResponseStream::start(
@@ -385,7 +387,7 @@ async fn empty_stream_finishes_with_one_byte_payload_budget() {
         }),
     );
     let (base, server) = serve(router).await;
-    let client = reqwest::Client::new();
+    let client = test_http::client_builder().build().unwrap();
     let response = client.post(format!("{base}/call")).send().await.unwrap();
     let budget = support::memory_only_budget(1);
     let mut stream = HttpResponseStream::start(
@@ -424,7 +426,7 @@ async fn incomplete_item_is_not_published_and_earlier_item_remains_owned() {
         }),
     );
     let (base, server) = serve(router).await;
-    let client = reqwest::Client::new();
+    let client = test_http::client_builder().build().unwrap();
     let response = client.post(format!("{base}/call")).send().await.unwrap();
     let budget = support::memory_only_budget(16);
     let mut stream = HttpResponseStream::start(
@@ -466,7 +468,7 @@ async fn oversized_item_refuses_local_delivery_but_keeps_post_terminal() {
         }),
     );
     let (base, server) = serve(router).await;
-    let client = reqwest::Client::new();
+    let client = test_http::client_builder().build().unwrap();
     let response = client.post(format!("{base}/call")).send().await.unwrap();
     let mut stream = HttpResponseStream::start(
         response,
@@ -535,7 +537,7 @@ async fn delete_submits_intent_and_original_post_reports_terminal() {
             }),
         );
     let (base, server) = serve(router).await;
-    let client = reqwest::Client::new();
+    let client = test_http::client_builder().build().unwrap();
     let response = client.post(format!("{base}/call")).send().await.unwrap();
     let cancellation = HttpStreamCancellation::new();
     let stream = HttpResponseStream::start(
@@ -621,7 +623,7 @@ async fn cancellation_mid_item_discards_remainder_then_reads_call_end() {
             }),
         );
     let (base, server) = serve(router).await;
-    let client = reqwest::Client::new();
+    let client = test_http::client_builder().build().unwrap();
     let response = client.post(format!("{base}/call")).send().await.unwrap();
     let cancellation = HttpStreamCancellation::new();
     let mut stream = HttpResponseStream::start(
@@ -671,7 +673,7 @@ async fn close_discards_queued_items_while_delivered_holds_remain_charged() {
         }),
     );
     let (base, server) = serve(router).await;
-    let client = reqwest::Client::new();
+    let client = test_http::client_builder().build().unwrap();
     let response = client.post(format!("{base}/call")).send().await.unwrap();
     let budget = support::memory_only_budget(16);
     let mut stream = HttpResponseStream::start(

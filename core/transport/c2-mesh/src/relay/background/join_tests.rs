@@ -111,7 +111,7 @@ async fn one_or_both_dead_peer_probes_reveal_conflicts_on_both_relays() {
                 .contains_key(&("gone".into(), "left".into(), true))
         })
         .await;
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = crate::test_http::client_builder().no_proxy().build().unwrap();
         for server in &relays {
             let response = http.get(format!("http://{}/_resolve?route=grid&crm_ns=test.echo&crm_name=Echo&crm_ver=0.1.0&abi_hash={TEST_ABI_HASH}&signature_hash={TEST_SIGNATURE_HASH}", server.local_addr()))
                 .send().await.unwrap();

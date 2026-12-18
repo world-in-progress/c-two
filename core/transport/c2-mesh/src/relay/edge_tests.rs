@@ -162,7 +162,7 @@ fn explicit_edge_certificate_supports_ca_and_der_pin_with_h2_and_http1() {
 fn plaintext_listeners_accept_h2_prior_knowledge() {
     let mut relay = start(edge_config("127.0.0.1:0"));
     runtime().block_on(async {
-        let client = Client::builder()
+        let client = crate::test_http::client_builder()
             .no_proxy()
             .timeout(WAIT)
             .http2_prior_knowledge()

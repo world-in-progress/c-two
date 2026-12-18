@@ -1418,7 +1418,7 @@ impl Fixture {
         });
         let acquired = AssertUnwindSafe(async {
             bounded(server.wait_until_responsive(Duration::from_secs(2))).await.unwrap();
-            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let http = crate::test_http::client_builder().no_proxy().build().unwrap();
             let registered = bounded(http.post(format!("{url}/_register")).json(&serde_json::json!({"name":"grid", "server_id":id, "server_instance_id":format!("{id}-instance"), "address":address, "max_payload_size":server.config().max_payload_size})).send()).await.unwrap();
             assert_eq!(registered.status(), StatusCode::CREATED);
             bounded(registered.bytes()).await.unwrap();
@@ -3067,7 +3067,7 @@ async fn active_edge_h1_and_h2_unary_calls_outlive_upload_and_edge_idle_timeouts
         .into_iter()
         .enumerate()
         {
-            let builder = reqwest::Client::builder().no_proxy().timeout(STEP);
+            let builder = crate::test_http::client_builder().no_proxy().timeout(STEP);
             let client = if version == http::Version::HTTP_2 {
                 builder.http2_prior_knowledge()
             } else {

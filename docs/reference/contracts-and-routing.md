@@ -143,7 +143,7 @@ The relay does not know a method's mode. It writes the mode the `Accept` header 
 
 `DELETE /_calls/{token}` submits cancellation for that one call and answers `204`; it answers `404` for an unknown token or once the relay has finished forwarding the call. The original response stays readable and ends with the real terminal and its count of complete items. The token is 128 random bits written as hexadecimal, valid only while the relay forwards the call, and gives no query, resumption or replay. A client that drops the response or closes its connection makes the relay submit the same cancellation, and that client reads no terminal; a client that only stops reading cancels nothing. Other calls on the same upstream connection are not affected. For a forwarded stream, the anchor binds its cancellation token to the selected source before sending the response headers and remembers cancellation that arrives before the source token. It sends the cancellation to that same source with `cause=consumer` or `cause=lifecycle`. HTTP 204 acknowledges submission; the original stream carries the terminal `CallCancelled` (718) with its cause and complete item count.
 
-The `c2-http` crate provides the registry JSON types and TLS configuration to c3 without enabling its default `rpc` feature. The relay and SDK clients enable that feature for request, response and stream transport.
+The `c2-http` crate provides registry JSON types and TLS configuration to `c3`, and HTTP request, response and stream transport to the relay and SDK clients.
 
 The Python SDK does not embed or start a relay server. Start `c4 relay` outside the SDK, through the CLI, Docker Compose, Kubernetes, or other orchestration. Do not add SDK APIs that embed, start, or manage relay-server lifecycle.
 

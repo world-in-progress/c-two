@@ -245,7 +245,7 @@ async fn run_mesh_forwarding(relay_only: bool, compression_enabled: bool) {
     let anchor_url = format!("http://{}", anchor.local_addr());
     let anchor_domain = anchor.state_for_test().forwarding.budget().domain_id();
     let origin_domain = origin.state_for_test().forwarding.budget().domain_id();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = crate::test_http::client_builder().no_proxy().build().unwrap();
     let resolve_url = format!(
         "{anchor_url}/_resolve?route=grid&crm_ns=test.echo&crm_name=Echo&crm_ver=0.1.0&abi_hash={TEST_ABI_HASH}&signature_hash={TEST_SIGNATURE_HASH}"
     );
@@ -826,7 +826,7 @@ async fn three_relay_iroh_route_conflict_and_withdrawal_recovery() {
     super::gossip::broadcast_route_announce(&origin_b.state_for_test(), &entry_b);
 
     let anchor_url = format!("http://{}", anchor.local_addr());
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = crate::test_http::client_builder().no_proxy().build().unwrap();
     let resolve_url = format!(
         "{anchor_url}/_resolve?route=grid&crm_ns=test.echo&crm_name=Echo&crm_ver=0.1.0&abi_hash={TEST_ABI_HASH}&signature_hash={TEST_SIGNATURE_HASH}"
     );
@@ -1036,7 +1036,7 @@ async fn iroh_control_lane_stays_responsive_during_blocked_data_call() {
     .unwrap();
 
     let anchor_url = format!("http://{}", anchor.local_addr());
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = crate::test_http::client_builder().no_proxy().build().unwrap();
     let resolve_url = format!(
         "{anchor_url}/_resolve?route=grid&crm_ns=test.echo&crm_name=Echo&crm_ver=0.1.0&abi_hash={TEST_ABI_HASH}&signature_hash={TEST_SIGNATURE_HASH}"
     );

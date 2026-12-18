@@ -1,3 +1,6 @@
+#[path = "support/http.rs"]
+mod test_http;
+
 use axum::{Router, body::Body, response::IntoResponse, routing::get};
 use c2_error::{C2Error, ErrorCode};
 use c2_http::client::{HttpError, HttpStreamCancellation, HttpTopicSubscription};
@@ -36,7 +39,13 @@ async fn ready_sequence_payload_and_terminal_are_observed_in_order() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+    let response = test_http::client_builder()
+        .build()
+        .unwrap()
+        .get(format!("http://{address}/"))
+        .send()
+        .await
+        .unwrap();
     let completed = Arc::new(AtomicBool::new(false));
     let limits = c2_config::DomainLimits {
         memory_budget_bytes: 1024,
@@ -44,7 +53,7 @@ async fn ready_sequence_payload_and_terminal_are_observed_in_order() {
     };
     let mut sub = HttpTopicSubscription::start(
         response,
-        reqwest::Client::new(),
+        test_http::client_builder().build().unwrap(),
         format!("http://{address}"),
         "00000000000000000000000000000000".into(),
         DomainBudget::from_limits(&limits),
@@ -107,7 +116,7 @@ async fn interrupted_http_body_reports_transport_failure_without_partial_deliver
         // Drop without the terminating HTTP chunk, just as a relay closes
         // the blocked connection while an item is incomplete.
     });
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = test_http::client_builder().no_proxy().build().unwrap();
     let response = client
         .get(format!("http://{address}/"))
         .send()
@@ -161,7 +170,7 @@ async fn topic_reader_rejects_a_terminal_length_above_the_inline_limit() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = test_http::client_builder().no_proxy().build().unwrap();
     let response = client
         .get(format!("http://{address}/"))
         .send()
@@ -207,10 +216,16 @@ async fn final_u64_sequence_is_delivered_before_terminal() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+    let response = test_http::client_builder()
+        .build()
+        .unwrap()
+        .get(format!("http://{address}/"))
+        .send()
+        .await
+        .unwrap();
     let mut sub = HttpTopicSubscription::start(
         response,
-        reqwest::Client::new(),
+        test_http::client_builder().build().unwrap(),
         format!("http://{address}"),
         "00000000000000000000000000000000".into(),
         DomainBudget::from_limits(&c2_config::DomainLimits::default()),

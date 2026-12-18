@@ -44,6 +44,13 @@ export function runCargo(args, options = {}) {
   return result;
 }
 
+export function buildReleaseLibrary() {
+  const manifest = resolve(coreRoot, 'foundation/c2-mem-ffi/Cargo.toml');
+  runCargo(['build', '--locked', '--release', '--manifest-path', manifest], { stdio: 'inherit' });
+  const { stdout } = runCargo(['metadata', '--locked', '--manifest-path', manifest, '--format-version=1', '--no-deps']);
+  return resolve(JSON.parse(stdout).target_directory, 'release');
+}
+
 // The tests' native IPC peer is a Core workspace member, so it builds from
 // core/Cargo.lock as committed. Concurrent test files only wait on Cargo's
 // build-directory lock; none of them writes a shared file.

@@ -764,7 +764,7 @@ impl Fixture {
         path: &str,
         query: &str,
     ) -> reqwest::RequestBuilder {
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = crate::test_http::client_builder().no_proxy().build().unwrap();
         client
             .request(
                 method,
@@ -1137,7 +1137,7 @@ async fn topic_clients_share_one_upstream_and_cancel_independently() {
     let fixture = Fixture::start_with_topics(1024 * 1024, None, true).await;
     let topics = fixture.topics.as_ref().unwrap().clone();
     let publisher = topics.publisher("state").unwrap();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = crate::test_http::client_builder().no_proxy().build().unwrap();
     let budget = crate::test_support::memory_only_budget(1024 * 1024);
     let open = || async {
         let response = bounded(
@@ -1486,7 +1486,7 @@ async fn item_write_range_failure_keeps_real_terminal_and_http_ends_normally() {
         let budget = crate::test_support::memory_only_budget(16 * 1024);
         let mut receiver = c2_http::client::HttpResponseStream::start(
             response,
-            reqwest::Client::builder().no_proxy().build().unwrap(),
+            crate::test_http::client_builder().no_proxy().build().unwrap(),
             format!("http://{}", fixture.socket),
             token,
             budget.clone(),
@@ -1851,7 +1851,7 @@ async fn closed_outcome_route_returns_707_when_relay_memory_is_full() {
     .await;
     let budget = fixture.state.forwarding.budget();
     let occupied = budget.try_reserve_memory(fixture.budget_bytes).unwrap();
-    let request = reqwest::Client::builder()
+    let request = crate::test_http::client_builder()
         .no_proxy()
         .build()
         .unwrap()

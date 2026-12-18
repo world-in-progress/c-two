@@ -714,7 +714,7 @@ async fn run_mesh_streams(relay_only: bool) {
     });
 
     let client = AnchorClient {
-        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        http: crate::test_http::client_builder().no_proxy().build().unwrap(),
         url: format!("http://{}", anchor.local_addr()),
         expected: host.expected.clone(),
     };
@@ -803,7 +803,7 @@ async fn tight_128k_anchor_serves_unary_alongside_open_topics_and_stream() {
     });
 
     let client = AnchorClient {
-        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        http: crate::test_http::client_builder().no_proxy().build().unwrap(),
         url: format!("http://{}", anchor.local_addr()),
         expected: host.expected.clone(),
     };
@@ -932,7 +932,7 @@ async fn compressed_iroh_topic_evicts_a_stopped_subscriber_without_stopping_a_re
         ..base
     });
     let ready = AnchorClient {
-        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        http: crate::test_http::client_builder().no_proxy().build().unwrap(),
         url: format!("http://{}", anchor.local_addr()),
         expected: host.expected.clone(),
     };
