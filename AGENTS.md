@@ -28,7 +28,7 @@ C-Two resources hold state, and their calls are often non-idempotent and ordered
 
 ## Build, Test, And Run
 
-Use `uv` and `maturin` to build the PyO3 extension. Source builds require Rust 1.95 or newer, declared by each user-facing Rust package.
+Use `uv` (not direct `pip`) and `maturin` to build the PyO3 extension. Source builds require Rust 1.95 or newer, declared by each user-facing Rust package.
 
 Native Rust tests embed Python and import the real public exception class. After building the extension, run `uv run python tools/dev/test_native.py`; this forwards that interpreter's library and installed-package paths to Cargo. CI and local runners use it.
 
