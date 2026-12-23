@@ -219,6 +219,7 @@ fn loopback_edge_omits_local_control_and_ipc_discovery() {
             (reqwest::Method::POST, "/_admin/unregister"),
             (reqwest::Method::POST, "/_admin/force-leave"),
             (reqwest::Method::GET, "/_peers"),
+            (reqwest::Method::GET, "/_mesh"),
             (reqwest::Method::GET, "/_routes"),
             (reqwest::Method::POST, "/_peer/join"),
         ] {
@@ -227,6 +228,9 @@ fn loopback_edge_omits_local_control_and_ipc_discovery() {
         }
         let routes = client.get(format!("{local}/_routes")).send().await.unwrap();
         assert_eq!(routes.status(), StatusCode::OK);
+        let mesh = client.get(format!("{local}/_mesh"))
+            .send().await.unwrap().error_for_status().unwrap();
+        assert_eq!(mesh.json::<c2_http::MeshDiagnostics>().await.unwrap(), c2_http::MeshDiagnostics::default());
         for (base, expected) in [
             (&local, serde_json::json!({"status": "ok", "routes": ["grid"]})),
             (&edge, serde_json::json!({"status": "ok"})),

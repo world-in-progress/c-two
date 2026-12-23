@@ -179,7 +179,7 @@ async fn restarted_peer_rejoin_closes_active_data_and_replaces_its_selected_path
     }
     let diagnostics = || mesh.peer_connection_diagnostics(remote.id);
     assert!(diagnostics().iter().any(|entry| {
-        entry.connection_id == old_data.stable_id() && entry.selected_path.is_some()
+        entry.connection_id == old_data.stable_id() && entry.selected_path().is_some()
     }));
     let control = bounded(peer.transport.connection(MeshLane::Control, &address))
         .await

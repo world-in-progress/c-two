@@ -13,6 +13,10 @@ use std::{
 };
 
 use c2_config::LocalEndpointContext;
+use c2_http::{
+    MeshDiagnostics, PeerConnectionDiagnostics, PeerConnectionLane, PeerConnectionSide,
+    PeerPathKind,
+};
 use c2_server::{
     ConcurrencyMode, CrmCallback, CrmError, ResponseMeta, ResponsePool, RouteBuildSpec,
     SchedulerLimits, Server, ServerIdentity, ServerIpcConfig,
@@ -138,6 +142,31 @@ async fn peer(http: &Client, url: &str) -> Value {
         .unwrap_or_default()
 }
 
+async fn bound_mesh_ports(http: &Client, url: &str) -> Vec<u16> {
+    let mesh = http
+        .get(format!("{url}/_mesh"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<MeshDiagnostics>()
+        .await
+        .unwrap();
+    assert!(mesh.enabled);
+    assert!(!mesh.portmapper_enabled);
+    assert!(mesh.socket_metrics.is_some());
+    assert!(!mesh.bound_sockets.is_empty());
+    mesh.bound_sockets
+        .iter()
+        .map(|socket| {
+            let addr: SocketAddr = socket.parse().unwrap();
+            assert_ne!(addr.port(), 0);
+            addr.port()
+        })
+        .collect()
+}
+
 fn port(view: &Value) -> Option<u16> {
     view["address"]["iroh"]["direct_addrs"][0]
         .as_str()?
@@ -188,20 +217,26 @@ async fn probe_and_call(
 async fn wait_for_direct_lanes(http: &Client, url: &str) {
     loop {
         let view = peer(http, url).await;
-        if let Some(connections) = view["connections"].as_array()
-            && connections.iter().all(|c| !c["selected_path"].is_null())
-            && ["control", "data"].iter().all(|lane| {
-                connections.iter().any(|c| {
-                    c["lane"] == *lane
-                        && c["side"] == "initiator"
-                        && matches!(
-                            c["selected_path"]["kind"].as_str(),
-                            Some("direct_ipv4" | "direct_ipv6")
-                        )
-                })
-            })
-        {
-            return;
+        if let Some(connections) = view.get("connections") {
+            let connections: Vec<PeerConnectionDiagnostics> =
+                serde_json::from_value(connections.clone()).unwrap();
+            let both_direct = [PeerConnectionLane::Control, PeerConnectionLane::Data]
+                .into_iter()
+                .all(|lane| {
+                    connections.iter().any(|conn| {
+                        conn.lane == lane
+                            && conn.side == PeerConnectionSide::Initiator
+                            && conn.selected_path().is_some_and(|path| {
+                                matches!(
+                                    path.kind,
+                                    PeerPathKind::DirectIpv4 | PeerPathKind::DirectIpv6
+                                )
+                            })
+                    })
+                });
+            if both_direct && connections.iter().all(|conn| conn.selected_path().is_some()) {
+                return;
+            }
         }
         sleep(Duration::from_millis(20)).await;
     }
@@ -277,6 +312,7 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
             id,
             "--bridge",
             &bridge_url,
+            "--disable-portmapper",
             "--bridge-token",
             TOKEN,
             "--cluster-secret",
@@ -300,6 +336,8 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
         .no_proxy()
         .build()
         .unwrap();
+    bound_mesh_ports(&http, &url).await;
+    let old_ports = bound_mesh_ports(&http, &b_url).await;
     let old_port = timeout(Duration::from_secs(20), async {
         let port = probe_and_call(&http, &url, None, "before").await;
         wait_for_direct_lanes(&http, &url).await;
@@ -307,6 +345,7 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
     })
     .await
     .expect("failed to warm up both direct lanes");
+    assert!(old_ports.contains(&old_port));
     let instance_id = async |b_url: &str| {
         let snapshot: Value = http
             .get(format!("{b_url}/_peer/sync"))
@@ -369,6 +408,7 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
     .await
     .expect("held call and fresh RPC did not settle within 5 seconds of the kill");
     assert!(started.elapsed() < REJOIN_WAIT);
+    bound_mesh_ports(&http, &b_url).await;
     assert_ne!(old_instance, instance_id(&b_url).await);
     assert_eq!(echo.calls.load(Ordering::SeqCst), 3);
     timeout(WAIT, wait_for_direct_lanes(&http, &url))

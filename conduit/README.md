@@ -79,6 +79,7 @@ Useful options:
 | `--insecure-plaintext` | `C2_RELAY_INSECURE_PLAINTEXT` | false | Explicitly allow a non-loopback plaintext edge. |
 | `--seeds`, `-s` | `C2_RELAY_SEEDS` | empty | Comma-separated loopback HTTP URLs or `iroh://<endpoint-id>[@<ip:port>]` seed addresses. |
 | `--bridge` | `C2_RELAY_BRIDGE` | unset | Private HTTPS bridge URL with optional certificate pin and QUIC address discovery port. |
+| `--disable-portmapper` | `C2_RELAY_DISABLE_PORTMAPPER` | false | Disable UPnP, PCP and NAT-PMP gateway probes. Port mapping requires a bridge. |
 | `--bridge-token` | `C2_RELAY_BRIDGE_TOKEN` | unset | Required with a bridge. Printable ASCII without whitespace. |
 | `--cluster-secret` | `C2_RELAY_CLUSTER_SECRET` | unset | Shared secret for iroh peer authentication. Required with a bridge or iroh seed. Use at least 32 printable ASCII characters without whitespace and a value distinct from the bridge token. |
 | `--relay-id` | `C2_RELAY_ID` | generated | Stable relay identifier. With iroh enabled, the default derives from the persistent endpoint key. |
@@ -104,7 +105,7 @@ Loopback edge listeners default to plaintext for a same-host reverse proxy. Clea
 
 Automatic TLS generates `edge-cert.pem` and `edge-key.pem` in the state directory. The directory and generated files use Unix modes `0700` and `0600` or a protected Windows DACL for the current TokenUser. On Windows, a pre-existing directory fails verification if it carries inherited ACEs (such as `SYSTEM` or `Administrators`); pre-create a trusted parent directory and pass a non-existent dedicated leaf subdirectory as `--state-dir` so `c4` creates it with the required protected TokenUser-only DACL and reuses it across restarts. Each relay needing a distinct identity uses a separate state directory. The leaf certificate includes the advertised host, configured SANs, the non-wildcard edge IP and loopback names and addresses. Subsequent starts reuse the files and print the same leaf DER fingerprint. Configure clients with `C2_RELAY_CERT_SHA256=sha256:<hex>` for a pinned identity or `C2_RELAY_CA_CERT` for a custom PEM trust root. Configure Host registration with the loopback URL.
 
-Use `--dry-run` to validate and print the resolved listener and TLS options, budgets, slot limit, request body idle timeout and control timeout. Both timeouts are printed with or without `--edge-bind`. Dry-run keeps configured ports, including `0`, and exits before opening listeners, loading or generating certificates, or registering upstreams.
+Use `--dry-run` to validate and print the resolved listener and TLS options, budgets, slot limit, request body idle timeout, control timeout and effective `portmapper=enabled` or `portmapper=disabled` setting. Both timeouts are printed with or without `--edge-bind`. Dry-run keeps configured ports, including `0`, and exits before opening listeners, loading or generating certificates, or registering upstreams.
 
 `--control-timeout-secs` accepts positive finite seconds, including fractions that round to at least one nanosecond. Each relay applies its own control timeout independently of the client's deadline. A client with a longer deadline can receive HTTP `502` when a relay's control wait expires. [Relay configuration](../docs/reference/configuration.md#relay-and-bridge)
 
@@ -139,6 +140,8 @@ Run `c4 bridge` on a reachable machine to give relay endpoints a common place to
 | `--token` | `C2_BRIDGE_TOKEN` | Generated and persisted; an explicit token must be printable ASCII without whitespace |
 
 Startup prints the `--bridge` URL, certificate fingerprint and the path to the owner-only `bridge-token` file. Explicit token configuration prints `Bridge token: using configured value`. Stdout never includes the token value. Replace `<HOST>` in the URL with a reachable address when present. A generated identity uses `bridge-cert.pem` and `bridge-key.pem`, and the token file contains 64 lowercase hex digits. The private directory and files persist across restarts; on Windows, pre-create a trusted parent directory and pass a non-existent dedicated leaf subdirectory as `--state-dir` so `c4` creates it with the required protected TokenUser-only DACL (pre-existing directories carrying inherited ACEs fail verification). Supply `--dry-run` to resolve settings without opening sockets or generating files. Dry-run prints `token=explicit` or `token=auto`. Ctrl+C stops the server.
+
+The bridge samples packet drops every five seconds. When drops increase, it logs the increment and running total for each of the two counters, packet drops during delivery and drops at the recipient queue.
 
 Treat `bridge_token` as a private operational credential and share it securely with authorized relay operators. To rotate an automatic token, stop the bridge, remove only `bridge-token` and restart it to generate a replacement. For an explicit token, update `--token` or `C2_BRIDGE_TOKEN` and restart the bridge. Update `--bridge-token` or `C2_RELAY_BRIDGE_TOKEN` and restart every relay using the bridge.
 

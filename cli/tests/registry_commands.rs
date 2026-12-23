@@ -1,17 +1,22 @@
 use assert_cmd::Command;
+use c2_http::{MeshDiagnostics, MeshSocketMetrics, PeerConnectionStats};
 use predicates::prelude::*;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 
 const ENDPOINT_ID: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
-fn relay_returning(body: &str) -> String {
+fn relay_returning(path: &str, body: &str) -> String {
+    let expected = format!("GET {path} HTTP/1.1\r\n");
     let body = body.to_owned();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = BufReader::new(stream.try_clone().unwrap());
+        let mut first_line = String::new();
+        request.read_line(&mut first_line).unwrap();
+        assert_eq!(first_line, expected);
         loop {
             let mut line = String::new();
             if request.read_line(&mut line).unwrap() == 0 {
@@ -32,7 +37,13 @@ fn relay_returning(body: &str) -> String {
 }
 
 fn registry_command(subcommand: &str, body: &str) -> Command {
-    let relay = relay_returning(body);
+    let path = match subcommand {
+        "list-routes" => "/_routes",
+        "peers" => "/_peers",
+        "mesh" => "/_mesh",
+        _ => panic!("unknown registry list command"),
+    };
+    let relay = relay_returning(path, body);
     let mut cmd = Command::cargo_bin("c3").unwrap();
     cmd.args(["registry", subcommand, "--relay", &relay])
         .env("C2_RELAY_USE_PROXY", "0");
@@ -47,6 +58,7 @@ fn registry_help_lists_subcommands() {
         .success()
         .stdout(predicate::str::contains("list-routes"))
         .stdout(predicate::str::contains("resolve").not())
+        .stdout(predicate::str::contains("mesh"))
         .stdout(predicate::str::contains("peers"));
 }
 
@@ -225,6 +237,19 @@ fn registry_displays_iroh_only_routes_and_prefers_http_for_dual_address_peers() 
 
 #[test]
 fn peers_displays_live_connection_diagnostics_and_handles_missing_selected_path() {
+    let stats = PeerConnectionStats {
+        sent_bytes: 49_000,
+        sent_packets: 43,
+        lost_packets: 1,
+        lost_bytes: 1200,
+        add_address_tx: 2,
+        path_response_rx: 7,
+        max_data_rx: 4,
+        ..Default::default()
+    };
+    let mut selected = peer_path();
+    selected["path_id"] = 2.into();
+    selected["selected"] = true.into();
     let peers = serde_json::json!([
         {
             "relay_id": "nat-relay",
@@ -236,22 +261,14 @@ fn peers_displays_live_connection_diagnostics_and_handles_missing_selected_path(
                     "lane": "control",
                     "connection_id": 2,
                     "side": "responder",
-                    "selected_path": null
+                    "stats": PeerConnectionStats::default()
                 },
                 {
                     "lane": "data",
                     "connection_id": 7,
                     "side": "initiator",
-                    "selected_path": {
-                        "path_id": 0,
-                        "kind": "direct_ipv4",
-                        "rtt_ms": 110.25,
-                        "cwnd_bytes": 65536,
-                        "current_mtu": 1200,
-                        "sent_packets": 42,
-                        "lost_packets": 1,
-                        "sent_bytes": 48000
-                    }
+                    "paths": [peer_path(), selected],
+                    "stats": stats
                 }
             ]
         }
@@ -259,58 +276,143 @@ fn peers_displays_live_connection_diagnostics_and_handles_missing_selected_path(
     registry_command("peers", &peers.to_string())
         .assert()
         .success()
-        .stdout(format!(
-            concat!(
-                "nat-relay (iroh://{0}) - Alive\n",
-                "  control#2 (responder): no selected path\n",
-                "  data#7 (initiator): direct_ipv4 path=0 rtt=110.25ms cwnd=65536B mtu=1200 sent=48000B (42 pkts, lost=1)\n"
-            ),
-            ENDPOINT_ID
-        ));
+        .stdout(predicate::str::contains(format!(
+            "nat-relay (iroh://{ENDPOINT_ID}) - Alive"
+        )))
+        .stdout(predicate::str::contains(
+            "control#2 (responder)\n    No open paths.",
+        ))
+        .stdout(predicate::str::contains(
+            "data#7 (initiator)\n    standby direct_ipv4 path=0",
+        ))
+        .stdout(predicate::str::contains(
+            "selected direct_ipv4 path=2 rtt=110.25ms",
+        ))
+        .stdout(predicate::str::contains(
+            "QUIC sent=49000B/43 packets lost=1200B/1 packets",
+        ))
+        .stdout(predicate::str::contains("add_address tx=2 rx=0"))
+        .stdout(predicate::str::contains("path_response tx=0 rx=7"))
+        .stdout(predicate::str::contains("max_data tx=0 rx=4"))
+        .stdout(predicate::str::contains("remove_address").not());
+}
+
+fn peer_path() -> serde_json::Value {
+    serde_json::json!({
+        "path_id": 0, "kind": "direct_ipv4", "selected": false, "rtt_ms": 110.25,
+        "cwnd_bytes": 65536, "current_mtu": 1200, "sent_packets": 42,
+        "lost_packets": 1, "sent_bytes": 48000, "lost_bytes": 1200,
+        "congestion_events": 2, "spurious_congestion_events": 0
+    })
 }
 
 #[test]
 fn peers_rejects_malformed_connection_diagnostics() {
-    for connections in [
-        serde_json::json!([{"lane": "auth", "connection_id": 1, "side": "initiator", "selected_path": null}]),
-        serde_json::json!([{"lane": "data", "connection_id": 1, "side": "initiator", "selected_path": null, "extra": 1}]),
-        serde_json::json!([{
-            "lane": "data", "connection_id": 1, "side": "initiator",
-            "selected_path": {
-                "path_id": 0, "kind": "tcp", "rtt_ms": 1.0,
-                "cwnd_bytes": 12000, "current_mtu": 1200,
-                "sent_packets": 1, "lost_packets": 0, "sent_bytes": 100
-            }
-        }]),
-        serde_json::json!([{
-            "lane": "data", "connection_id": 1, "side": "initiator",
-            "selected_path": {
-                "path_id": 0, "kind": "direct_ipv4", "rtt_ms": -1.0,
-                "cwnd_bytes": 12000, "current_mtu": 1200,
-                "sent_packets": 1, "lost_packets": 0, "sent_bytes": 100
-            }
-        }]),
-        serde_json::json!([{
-            "lane": "data", "connection_id": 1, "side": "initiator",
-            "selected_path": {
-                "path_id": 0, "kind": "direct_ipv4", "rtt_ms": 1.0,
-                "cwnd_bytes": 12000, "current_mtu": 1200,
-                "sent_packets": 1, "lost_packets": 0, "sent_bytes": 100, "extra": true
-            }
-        }]),
+    let base = serde_json::json!({
+        "lane": "data", "connection_id": 1, "side": "initiator",
+        "paths": [peer_path()], "stats": PeerConnectionStats::default()
+    });
+    let mut old = base.clone();
+    old["selected_path"] = peer_path();
+    old.as_object_mut().unwrap().remove("paths");
+    let mut no_stats = base.clone();
+    no_stats.as_object_mut().unwrap().remove("stats");
+    let mut invalid_lane = base.clone();
+    invalid_lane["lane"] = "auth".into();
+    let mut invalid = vec![old, no_stats, invalid_lane];
+    for (field, value) in [
+        ("kind", "tcp".into()),
+        ("rtt_ms", (-1.0).into()),
+        ("extra", true.into()),
     ] {
+        let mut conn = base.clone();
+        conn["paths"][0][field] = value;
+        invalid.push(conn);
+    }
+    let mut unknown_counter = base;
+    unknown_counter["stats"]["extra"] = 1.into();
+    invalid.push(unknown_counter);
+    for conn in invalid {
         let peers = serde_json::json!([{
             "relay_id": "nat-relay",
             "address": {"iroh": {"endpoint_id": ENDPOINT_ID}},
             "route_count": 0,
             "status": "Alive",
-            "connections": connections
+            "connections": [conn]
         }]);
         registry_command("peers", &peers.to_string())
             .assert()
             .failure()
             .stderr(predicate::str::contains("invalid JSON"));
     }
+}
+
+#[test]
+fn mesh_displays_local_endpoint_report_and_counters() {
+    let mesh = serde_json::json!({
+        "enabled": true,
+        "endpoint_id": ENDPOINT_ID,
+        "portmapper_enabled": false,
+        "bound_sockets": ["127.0.0.1:7878"],
+        "direct_addrs": ["127.0.0.1:7878"],
+        "home_relays": [{
+            "url": "https://bridge.example/",
+            "connected": false,
+            "last_error": "rejected",
+            "auth_denied_reason": "invalid bridge token"
+        }],
+        "net_report": {
+            "udp_v4": true,
+            "udp_v6": false,
+            "global_v4": "192.0.2.1:7878",
+            "global_v6": null,
+            "mapping_varies_by_dest_ipv4": true,
+            "mapping_varies_by_dest_ipv6": null,
+            "preferred_relay": "https://bridge.example/",
+            "relay_latencies": [{
+                "url": "https://bridge.example/", "ipv4_ms": 11.5, "ipv6_ms": null, "https_ms": 16.0
+            }]
+        },
+        "socket_metrics": MeshSocketMetrics { holepunch_attempts: 2, ..Default::default() }
+    });
+    registry_command("mesh", &mesh.to_string())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Endpoint ID {ENDPOINT_ID}"
+        )))
+        .stdout(predicate::str::contains("Port mapping disabled"))
+        .stdout(predicate::str::contains("Bound sockets 127.0.0.1:7878"))
+        .stdout(predicate::str::contains("Direct addresses 127.0.0.1:7878"))
+        .stdout(predicate::str::contains(
+            "Home relay https://bridge.example/ (disconnected)",
+        ))
+        .stdout(predicate::str::contains(
+            "Authentication denied (invalid bridge token)",
+        ))
+        .stdout(predicate::str::contains(
+            "IPv4=11.50ms IPv6=unavailable HTTPS=16.00ms",
+        ))
+        .stdout(predicate::str::contains("holepunch_attempts=2"));
+
+    let mut invalid = mesh;
+    invalid["net_report"]["relay_latencies"][0]["https_ms"] = (-1.0).into();
+    registry_command("mesh", &invalid.to_string())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("invalid JSON"));
+}
+
+#[test]
+fn mesh_reports_when_disabled() {
+    let body = serde_json::to_string(&MeshDiagnostics::default()).unwrap();
+    let relay = relay_returning("/_mesh", &body);
+    let mut cmd = Command::cargo_bin("c3").unwrap();
+    cmd.args(["registry", "mesh", "-r", &relay])
+        .env("C2_RELAY_USE_PROXY", "0")
+        .assert()
+        .success()
+        .stdout("Mesh disabled.\n");
 }
 
 #[test]

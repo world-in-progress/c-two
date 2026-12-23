@@ -59,6 +59,7 @@ pub struct RelayConfig {
     /// A configured identity takes precedence over the persistent endpoint identity.
     pub relay_id_explicit: bool,
     pub bridge: Option<String>,
+    pub disable_portmapper: bool,
     pub bridge_token: Option<String>,
     pub cluster_secret: Option<String>,
     /// Publicly reachable URL of this relay (e.g. "http://node1:8080").
@@ -98,6 +99,7 @@ impl Default for RelayConfig {
             relay_id: Self::generate_relay_id(),
             relay_id_explicit: false,
             bridge: None,
+            disable_portmapper: false,
             bridge_token: None,
             cluster_secret: None,
             advertise_url: String::new(),
@@ -127,6 +129,10 @@ impl fmt::Debug for RelayConfig {
 impl RelayConfig {
     pub fn effective_edge_handshake_timeout(&self) -> Duration {
         self.edge_idle_timeout.min(EDGE_HANDSHAKE_TIMEOUT)
+    }
+
+    pub fn effective_portmapper_enabled(&self) -> bool {
+        self.bridge.is_some() && !self.disable_portmapper
     }
 
     pub fn iroh_enabled(&self) -> bool {
@@ -414,6 +420,7 @@ pub struct RelayConfigOverrides {
     pub insecure_plaintext: Option<bool>,
     pub relay_id: Option<String>,
     pub bridge: Option<String>,
+    pub disable_portmapper: Option<bool>,
     pub bridge_token: Option<String>,
     pub cluster_secret: Option<String>,
     pub advertise_url: Option<String>,
@@ -452,6 +459,7 @@ const RELAY_ID: &str = "C2_RELAY_ID";
 const RELAY_ADVERTISE_URL: &str = "C2_RELAY_ADVERTISE_URL";
 const RELAY_SEEDS: &str = "C2_RELAY_SEEDS";
 const RELAY_BRIDGE: &str = "C2_RELAY_BRIDGE";
+const RELAY_DISABLE_PORTMAPPER: &str = "C2_RELAY_DISABLE_PORTMAPPER";
 const RELAY_BRIDGE_TOKEN: &str = "C2_RELAY_BRIDGE_TOKEN";
 const RELAY_CLUSTER_SECRET: &str = "C2_RELAY_CLUSTER_SECRET";
 
@@ -473,6 +481,7 @@ pub const RELAY_ENV_KEYS: &[&str] = &[
     RELAY_ADVERTISE_URL,
     RELAY_SEEDS,
     RELAY_BRIDGE,
+    RELAY_DISABLE_PORTMAPPER,
     RELAY_BRIDGE_TOKEN,
     RELAY_CLUSTER_SECRET,
 ];
@@ -541,6 +550,8 @@ pub fn resolve_relay_server(
         relay_id_explicit: relay_id.is_some(),
         relay_id: relay_id.unwrap_or(defaults.relay_id),
         bridge: catalog.raw_or(RELAY_BRIDGE, overrides.bridge)?,
+        disable_portmapper: catalog
+            .bool_or(RELAY_DISABLE_PORTMAPPER, overrides.disable_portmapper)?,
         bridge_token: catalog.raw_or(RELAY_BRIDGE_TOKEN, overrides.bridge_token)?,
         cluster_secret: catalog.raw_or(RELAY_CLUSTER_SECRET, overrides.cluster_secret)?,
         advertise_url,

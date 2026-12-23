@@ -14,8 +14,9 @@ pub mod outcome_wire;
 pub mod payload;
 pub mod peer_wire;
 pub use peer_wire::{
-    IrohPeerAddr, PeerAddress, PeerConnectionDiagnostics, PeerConnectionLane, PeerConnectionSide,
-    PeerPathDiagnostics, PeerPathKind,
+    IrohPeerAddr, MeshDiagnostics, MeshHomeRelayStatus, MeshNetReport, MeshRelayLatency,
+    MeshSocketMetrics, PeerAddress, PeerConnectionDiagnostics, PeerConnectionLane,
+    PeerConnectionSide, PeerConnectionStats, PeerPathDiagnostics, PeerPathKind,
 };
 pub mod send_budget;
 pub mod stream_wire;

@@ -1,16 +1,35 @@
 use std::{
     io::{self, Write},
     path::PathBuf,
+    time::Duration,
 };
 
 use anyhow::{Result, anyhow};
 use c2_config::{ConfigSources, EnvCatalog};
-use c2_mesh::bridge::{BRIDGE_ENV_KEYS, BridgeConfigOverrides, BridgeServer, resolve_bridge};
+use c2_mesh::bridge::{
+    BRIDGE_ENV_KEYS, BridgeConfigOverrides, BridgeMetricsSnapshot, BridgeServer, resolve_bridge,
+};
 use clap::Args;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tracing_subscriber::EnvFilter;
+
+const DROP_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 fn default_bridge_log_filter() -> EnvFilter {
     EnvFilter::new("info,iroh_relay::server::http_server=off,iroh_relay::protos::streams=off")
+}
+
+fn packet_drop_delta(
+    previous: BridgeMetricsSnapshot,
+    current: BridgeMetricsSnapshot,
+) -> Option<(u64, u64)> {
+    let dropped = current
+        .send_packets_dropped
+        .saturating_sub(previous.send_packets_dropped);
+    let recipient_queue = current
+        .send_packets_dropped_recipient_queue
+        .saturating_sub(previous.send_packets_dropped_recipient_queue);
+    (dropped != 0 || recipient_queue != 0).then_some((dropped, recipient_queue))
 }
 
 #[derive(Args)]
@@ -118,9 +137,27 @@ pub fn run(args: BridgeArgs) -> Result<()> {
             }
             println!("Press Ctrl+C to stop.");
             io::stdout().flush()?;
-            tokio::select! {
-                result = bridge.wait() => result.map_err(anyhow::Error::msg),
-                _ = rx.recv() => bridge.stop().await.map_err(anyhow::Error::msg),
+            let mut previous = bridge.metrics_snapshot();
+            let mut sample = interval_at(Instant::now() + DROP_SAMPLE_INTERVAL, DROP_SAMPLE_INTERVAL);
+            sample.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    result = bridge.wait() => return result.map_err(anyhow::Error::msg),
+                    _ = rx.recv() => return bridge.stop().await.map_err(anyhow::Error::msg),
+                    _ = sample.tick() => {
+                        let current = bridge.metrics_snapshot();
+                        if let Some((dropped, recipient_queue)) = packet_drop_delta(previous, current) {
+                            tracing::warn!(
+                                send_packets_dropped_delta = dropped,
+                                send_packets_dropped = current.send_packets_dropped,
+                                send_packets_dropped_recipient_queue_delta = recipient_queue,
+                                send_packets_dropped_recipient_queue = current.send_packets_dropped_recipient_queue,
+                                "bridge dropped packets"
+                            );
+                        }
+                        previous = current;
+                    }
+                }
             }
         })
 }
@@ -128,6 +165,32 @@ pub fn run(args: BridgeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_drop_delta_reports_each_counter_only_when_it_increases() {
+        let previous = BridgeMetricsSnapshot {
+            send_packets_dropped: 4,
+            send_packets_dropped_recipient_queue: 9,
+            ..Default::default()
+        };
+        let mut current = BridgeMetricsSnapshot {
+            bytes_recv: 1200,
+            ..previous
+        };
+        assert_eq!(packet_drop_delta(previous, current), None);
+        current.send_packets_dropped = 7;
+        assert_eq!(packet_drop_delta(previous, current), Some((3, 0)));
+        current.send_packets_dropped = 4;
+        current.send_packets_dropped_recipient_queue = 11;
+        assert_eq!(packet_drop_delta(previous, current), Some((0, 2)));
+        current.send_packets_dropped = 7;
+        assert_eq!(packet_drop_delta(previous, current), Some((3, 2)));
+        assert_eq!(packet_drop_delta(current, current), None);
+        assert_eq!(
+            packet_drop_delta(current, BridgeMetricsSnapshot::default()),
+            None
+        );
+    }
 
     #[test]
     fn default_bridge_log_filter_keeps_c2_diagnostics_and_suppresses_noisy_targets() {

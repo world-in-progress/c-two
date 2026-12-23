@@ -17,6 +17,57 @@ fn catalog(entries: &[(&str, &str)]) -> EnvCatalog {
 }
 
 #[test]
+fn portmapper_requires_a_bridge_and_respects_overrides() {
+    let bridge = [
+        (RELAY_BRIDGE, "https://127.0.0.1:8443?quic=off"),
+        (RELAY_BRIDGE_TOKEN, "fixture-bridge-token"),
+        (
+            RELAY_CLUSTER_SECRET,
+            "fixture-cluster-secret-0123456789abcdef",
+        ),
+    ];
+    let resolve = |entries: &[(&str, &str)], disable_portmapper| {
+        resolve_relay_server(
+            RelayConfigOverrides {
+                disable_portmapper,
+                ..Default::default()
+            },
+            &catalog(entries),
+        )
+    };
+    let standalone = resolve(&[], None).unwrap();
+    assert!(!standalone.disable_portmapper);
+    assert!(!standalone.effective_portmapper_enabled());
+    let standalone = resolve(&[(RELAY_DISABLE_PORTMAPPER, "1")], None).unwrap();
+    assert!(standalone.disable_portmapper);
+    assert!(!standalone.effective_portmapper_enabled());
+    assert!(
+        resolve(&bridge, None)
+            .unwrap()
+            .effective_portmapper_enabled()
+    );
+
+    let mut disabled = bridge.to_vec();
+    disabled.push((RELAY_DISABLE_PORTMAPPER, "1"));
+    assert!(
+        !resolve(&disabled, None)
+            .unwrap()
+            .effective_portmapper_enabled()
+    );
+    assert!(
+        resolve(&disabled, Some(false))
+            .unwrap()
+            .effective_portmapper_enabled()
+    );
+    assert!(
+        !resolve(&bridge, Some(true))
+            .unwrap()
+            .effective_portmapper_enabled()
+    );
+    assert!(resolve(&[(RELAY_DISABLE_PORTMAPPER, "maybe")], None).is_err());
+}
+
+#[test]
 fn relay_and_client_share_one_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("runtime.env");
