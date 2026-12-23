@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -22,11 +22,10 @@ pub(crate) fn peer_address_from_iroh(
         iroh: Some(IrohPeerAddr {
             endpoint_id: hex::encode(endpoint.id.as_bytes()),
             bridge_url,
-            direct_addrs: endpoint
-                .ip_addrs()
-                .filter(|addr| is_dialable_direct_addr(addr))
+            direct_addrs: sorted_direct_addrs(endpoint.ip_addrs().copied())
+                .into_iter()
                 .take(MAX_DIRECT_ADDRS)
-                .map(ToString::to_string)
+                .map(|addr| addr.to_string())
                 .collect(),
         }),
     }
@@ -81,8 +80,50 @@ pub(crate) fn valid_mesh_peer_address(address: &PeerAddress) -> bool {
     address.is_valid() && (address.iroh.is_none() || address.endpoint_id().is_some())
 }
 
-fn is_dialable_direct_addr(addr: &SocketAddr) -> bool {
-    addr.port() != 0 && !addr.ip().to_canonical().is_unspecified()
+pub(crate) fn sorted_direct_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut addrs: Vec<_> = addrs
+        .into_iter()
+        .filter(|addr| {
+            let ip = addr.ip().to_canonical();
+            addr.port() != 0
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && ip != std::net::Ipv4Addr::BROADCAST
+        })
+        .collect();
+    addrs.sort_unstable_by_key(|addr| (!is_globally_routable(addr.ip()), *addr));
+    addrs.dedup();
+    addrs
+}
+
+fn is_globally_routable(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => match ip.octets() {
+            // PCP and TURN anycast within the IETF protocol assignments.
+            [192, 0, 0, 9 | 10] => true,
+            [0 | 10 | 127, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 0, 0 | 2, _]
+            | [192, 88, 99, _]
+            | [192, 168, ..]
+            | [198, 18 | 19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+            | [224..=255, ..] => false,
+            _ => true,
+        },
+        IpAddr::V6(ip) => match ip.segments() {
+            // Globally reachable allocations within the IETF protocol assignments.
+            [0x2001, 1, 0, 0, 0, 0, 0, 1..=3] | [0x2001, 3, ..] | [0x2001, 4, 0x112, ..] => true,
+            // Protocol assignments, documentation and 6to4.
+            [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0xfff, ..] => false,
+            // Global unicast allocation. This excludes ULA, link-local and loopback.
+            [0x2000..=0x3fff, ..] => true,
+            _ => false,
+        },
+    }
 }
 
 /// Locality of a route entry relative to this relay.
@@ -752,6 +793,57 @@ mod tests {
             !serde_json::from_value::<PeerAddress>(serde_json::json!({}))
                 .unwrap()
                 .is_valid()
+        );
+    }
+
+    #[test]
+    fn mesh_peer_address_keeps_public_ipv4_and_ipv6_before_truncating() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let public_v4 = SocketAddr::from((Ipv4Addr::from_bits(80 << 24), 7878));
+        let public_v6 = SocketAddr::from((Ipv6Addr::from_bits(0x2000 << 112), 7878));
+        let mut addrs = (1..=20)
+            .map(|host| SocketAddr::from(([127, 0, 0, host], 7878)))
+            .collect::<Vec<_>>();
+        addrs.extend([
+            public_v6,
+            "10.0.0.1:7878".parse().unwrap(),
+            "100.64.0.1:7878".parse().unwrap(),
+            "192.0.2.1:7878".parse().unwrap(),
+            "[fc00::1]:7878".parse().unwrap(),
+            "[fe80::1%1]:7878".parse().unwrap(),
+            "[2001:db8::1]:7878".parse().unwrap(),
+            "[3fff::1]:7878".parse().unwrap(),
+            "0.0.0.0:7878".parse().unwrap(),
+            "[::1]:0".parse().unwrap(),
+            public_v4,
+            public_v6,
+        ]);
+        let sorted = sorted_direct_addrs(addrs.iter().copied().rev());
+        assert_eq!(sorted[..2], [public_v4, public_v6]);
+        assert_eq!(sorted.len(), addrs.len() - 3);
+        assert!(
+            sorted[2..]
+                .iter()
+                .all(|addr| !is_globally_routable(addr.ip()))
+        );
+
+        let endpoint_id = iroh::SecretKey::from_bytes(&[11; 32]).public();
+        let endpoint = addrs
+            .into_iter()
+            .fold(iroh::EndpointAddr::new(endpoint_id), |endpoint, addr| {
+                endpoint.with_ip_addr(addr)
+            });
+        let direct = peer_address_from_iroh(endpoint, None)
+            .iroh
+            .unwrap()
+            .direct_addrs;
+        assert_eq!(
+            direct,
+            sorted[..MAX_DIRECT_ADDRS]
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
         );
     }
 

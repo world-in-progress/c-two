@@ -13,6 +13,7 @@ use std::{
 };
 
 use c2_config::LocalEndpointContext;
+use c2_http::{PeerConnectionDiagnostics, PeerConnectionLane, PeerConnectionSide, PeerPathKind};
 use c2_server::{
     ConcurrencyMode, CrmCallback, CrmError, ResponseMeta, ResponsePool, RouteBuildSpec,
     SchedulerLimits, Server, ServerIdentity, ServerIpcConfig,
@@ -188,20 +189,26 @@ async fn probe_and_call(
 async fn wait_for_direct_lanes(http: &Client, url: &str) {
     loop {
         let view = peer(http, url).await;
-        if let Some(connections) = view["connections"].as_array()
-            && connections.iter().all(|c| !c["selected_path"].is_null())
-            && ["control", "data"].iter().all(|lane| {
-                connections.iter().any(|c| {
-                    c["lane"] == *lane
-                        && c["side"] == "initiator"
-                        && matches!(
-                            c["selected_path"]["kind"].as_str(),
-                            Some("direct_ipv4" | "direct_ipv6")
-                        )
-                })
-            })
-        {
-            return;
+        if let Some(connections) = view.get("connections") {
+            let connections: Vec<PeerConnectionDiagnostics> =
+                serde_json::from_value(connections.clone()).unwrap();
+            let both_direct = [PeerConnectionLane::Control, PeerConnectionLane::Data]
+                .into_iter()
+                .all(|lane| {
+                    connections.iter().any(|conn| {
+                        conn.lane == lane
+                            && conn.side == PeerConnectionSide::Initiator
+                            && conn.selected_path().is_some_and(|path| {
+                                matches!(
+                                    path.kind,
+                                    PeerPathKind::DirectIpv4 | PeerPathKind::DirectIpv6
+                                )
+                            })
+                    })
+                });
+            if both_direct && connections.iter().all(|conn| conn.selected_path().is_some()) {
+                return;
+            }
         }
         sleep(Duration::from_millis(20)).await;
     }
@@ -277,6 +284,7 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
             id,
             "--bridge",
             &bridge_url,
+            "--disable-portmapper",
             "--bridge-token",
             TOKEN,
             "--cluster-secret",

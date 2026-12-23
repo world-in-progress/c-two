@@ -51,6 +51,7 @@ async fn bridge(dir: &std::path::Path, qad: bool) -> BridgeServer {
 fn config(bridge: &BridgeServer, secret: &str) -> RelayConfig {
     RelayConfig {
         bridge: Some(bridge.bridge_url_template()),
+        disable_portmapper: true,
         bridge_token: Some(bridge.read_token_for_test()),
         cluster_secret: Some(secret.to_owned()),
         domain_limits: DomainLimits {
@@ -391,6 +392,7 @@ async fn raw_mesh_endpoint(bridge: &BridgeServer) -> Endpoint {
         .with_auth_token(bridge.read_token_for_test());
     let endpoint = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
+        .portmapper_config(PortmapperConfig::Disabled)
         .relay_mode(RelayMode::Custom(relay.into()))
         .net_report_config(mesh_net_report_config())
         .ca_tls_config(CaTlsConfig::custom_server_cert_verifier(Arc::new(
@@ -918,6 +920,7 @@ async fn responder_proof_stop_sending_and_initiator_cancel_emit_exact_close_and_
         .with_auth_token(bridge.read_token_for_test());
     let peer = Endpoint::builder(presets::Minimal)
         .clear_ip_transports()
+        .portmapper_config(PortmapperConfig::Disabled)
         .alpns(vec![MESH_AUTH_ALPN.to_vec()])
         .relay_mode(RelayMode::Custom(relay.into()))
         .net_report_config(mesh_net_report_config())
@@ -1488,12 +1491,14 @@ async fn surface_c_isolated_and_refusals_finish_before_stopping_upload() {
         (MeshLane::Control, "POST", "/_unregister", 404),
         (MeshLane::Control, "POST", "/_admin/force-leave", 404),
         (MeshLane::Control, "GET", "/_peers", 404),
+        (MeshLane::Control, "GET", "/_mesh", 404),
         (MeshLane::Control, "GET", "/_resolve?route=grid", 404),
         (MeshLane::Control, "GET", "/_routes", 404),
         (MeshLane::Control, "GET", "/health", 200),
         (MeshLane::Control, "GET", "/_peer/sync", 200),
         (MeshLane::Control, "POST", c2_http::CALL_PATH, 404),
         (MeshLane::Data, "GET", "/health", 404),
+        (MeshLane::Data, "GET", "/_mesh", 404),
         (MeshLane::Data, "GET", "/_peer/sync", 404),
         (MeshLane::Data, "POST", "/_peer/join", 404),
     ] {
@@ -1708,6 +1713,7 @@ fn relay_server_owns_mesh_lifetime_and_reuses_endpoint_identity() {
     let cfg = RelayConfig {
         bind: "127.0.0.1:0".into(),
         cluster_secret: Some("local-mesh-fixture-0123456789abcdef".into()),
+        disable_portmapper: true,
         state_dir: Some(dir.path().join("mesh")),
         ..RelayConfig::default()
     };
@@ -1782,7 +1788,31 @@ async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_pe
         .unwrap();
     wait_for_connections(mesh, peer_addr.id, 4).await;
 
-    let http = crate::test_http::client_builder().no_proxy().build().unwrap();
+    let http = crate::test_http::client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
+    let local_mesh: MeshDiagnostics = bounded(async {
+        http.get(format!("http://{}/_mesh", relay.local_addr()))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    })
+    .await;
+    assert!(local_mesh.enabled);
+    assert!(!local_mesh.portmapper_enabled);
+    assert_eq!(
+        local_mesh.endpoint_id,
+        Some(hex::encode(relay_addr.id.as_bytes()))
+    );
+    assert!(local_mesh.bound_sockets.is_empty());
+    assert!(local_mesh.home_relays.iter().any(|home| home.connected));
+
     let raw: serde_json::Value = bounded(async {
         http.get(format!("http://{}/_peers", relay.local_addr()))
             .send()
@@ -1820,15 +1850,23 @@ async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_pe
     }));
     for conn in &view.connections {
         let path = conn
-            .selected_path
-            .as_ref()
+            .selected_path()
             .expect("active bridge connection should have a selected path");
+        assert_eq!(conn.paths.iter().filter(|path| path.selected).count(), 1);
+        assert!(
+            conn.paths
+                .windows(2)
+                .all(|pair| pair[0].path_id < pair[1].path_id)
+        );
         assert_eq!(path.kind, PeerPathKind::Bridge);
         assert!(path.rtt_ms.is_finite() && path.rtt_ms >= 0.0);
         assert!(path.cwnd_bytes > 0);
         assert!(path.current_mtu >= 1200);
         assert!(path.sent_packets > 0);
         assert!(path.sent_bytes > 0);
+        assert!(conn.stats.sent_packets >= path.sent_packets);
+        assert!(conn.stats.sent_bytes >= path.sent_bytes);
+        assert!(conn.stats.udp_rx_datagrams > 0);
     }
 
     // Mesh sync PeerSnapshot must stay clean and reject local diagnostic fields.
@@ -1892,10 +1930,7 @@ async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_pe
         .find(|conn| conn.lane == PeerConnectionLane::Data)
         .expect("sender data connection diagnostics");
     assert_eq!(data_diag.side, PeerConnectionSide::Initiator);
-    let path = data_diag
-        .selected_path
-        .as_ref()
-        .expect("selected direct path");
+    let path = data_diag.selected_path().expect("selected direct path");
     assert!(matches!(
         path.kind,
         PeerPathKind::DirectIpv4 | PeerPathKind::DirectIpv6

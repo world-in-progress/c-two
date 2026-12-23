@@ -186,6 +186,7 @@ async fn run_mesh_forwarding(relay_only: bool, compression_enabled: bool) {
     let base = RelayConfig {
         bind: "127.0.0.1:0".into(),
         bridge: Some(bridge.bridge_url_template()),
+        disable_portmapper: true,
         bridge_token: Some(bridge.read_token_for_test()),
         cluster_secret: Some("mesh-forward-test-fixture-0123456789abcdef".into()),
         seed_retry_interval: Duration::from_millis(200),
@@ -736,6 +737,7 @@ async fn three_relay_iroh_route_conflict_and_withdrawal_recovery() {
     let base = RelayConfig {
         bind: "127.0.0.1:0".into(),
         bridge: Some(bridge.bridge_url_template()),
+        disable_portmapper: true,
         bridge_token: Some(bridge.read_token_for_test()),
         cluster_secret: Some("mesh-conflict-secret-fixture-0123456789abcdef".into()),
         seed_retry_interval: Duration::from_millis(200),
@@ -999,6 +1001,7 @@ async fn iroh_control_lane_stays_responsive_during_blocked_data_call() {
     let base = RelayConfig {
         bind: "127.0.0.1:0".into(),
         bridge: Some(bridge.bridge_url_template()),
+        disable_portmapper: true,
         bridge_token: Some(bridge.read_token_for_test()),
         cluster_secret: Some("mesh-ctrl-secret-fixture-0123456789abcdef".into()),
         seed_retry_interval: Duration::from_millis(200),

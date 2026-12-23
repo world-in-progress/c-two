@@ -31,6 +31,7 @@ fn relay_help_exposes_current_options() {
         "--insecure-plaintext",
         "--seeds",
         "--bridge",
+        "--disable-portmapper",
         "--bridge-token",
         "--cluster-secret",
         "--relay-id",
@@ -252,6 +253,39 @@ fn relay_dry_run_respects_custom_env_file() {
         .assert()
         .success()
         .stdout(predicate::str::contains("bind=127.0.0.1:9292"));
+}
+
+#[test]
+fn relay_dry_run_reports_effective_portmapper() {
+    let bridge_args = [
+        "--bridge",
+        "https://127.0.0.1:8443?quic=off",
+        "--bridge-token",
+        "fixture-bridge-token",
+        "--cluster-secret",
+        "fixture-cluster-secret-0123456789abcdef",
+    ];
+    isolated_relay_command()
+        .args(["relay", "--dry-run", "--disable-portmapper"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("portmapper=disabled"));
+    isolated_relay_command()
+        .args(["relay", "--dry-run"])
+        .args(bridge_args)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("portmapper=enabled"));
+    for (value, args) in [("1", &[][..]), ("0", &["--disable-portmapper"][..])] {
+        isolated_relay_command()
+            .env("C2_RELAY_DISABLE_PORTMAPPER", value)
+            .args(["relay", "--dry-run"])
+            .args(bridge_args)
+            .args(args)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("portmapper=disabled"));
+    }
 }
 
 #[test]

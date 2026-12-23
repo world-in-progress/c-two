@@ -132,3 +132,11 @@ Mesh 12（`PROTOCOL_VERSION = 12`）替换 Mesh 11，不保留兼容路径。认
 每个 `c4 relay` 进程启动时在内存中生成随机 32 位小写十六进制 `instance_id`（不落盘、重启即变化），仅在直接互证的成员消息中携带：`RelayJoin` 必填 `instance_id`，`FullSyncEnvelope` 必填 `sender_instance_id`；`PeerSnapshot` 等第三方流言不携带实例标识，避免第三方转述误判对端重启。
 
 同一 `EndpointId` 携带新的 `instance_id` 重入或应答入网时，对端获得其旧进程已终止的密码学认证证据，立即淘汰并关闭旧进程遗留的全部入站与出站连接（含在途活跃 `c2/mesh-data/12` 流与主题上游），并清除过期选路状态；若 `instance_id` 未变，证明对端仍为同一存活进程重连控制面，继续保留在途 `c2/mesh-data/12` 排空，不中断存活调用。同网段 relay 须同步升级至 Mesh 12；Mesh 11 对端与 ALPN 被明确拒绝。
+
+## 2026-12-23 修订：端口映射与本机 Mesh 诊断
+
+配置 bridge 时，iroh 默认尝试 UPnP、PCP 或 NAT-PMP 端口映射。通过 `--disable-portmapper` 或 `C2_RELAY_DISABLE_PORTMAPPER=1` 关闭。通告地址先去重并把公网可路由地址排到前面，再保留最多 16 个直连地址。
+
+仅本机控制监听器提供 `GET /_mesh` 和 `GET /_peers`，可通过 `c3 registry mesh` 和 `c3 registry peers` 查看。前者读取端点身份、绑定地址、直连地址、bridge 状态与最近一次网络报告，后者读取各连接的 QUIC 总计数和所有开放路径。路径按 ID 排序，并用 `selected` 标出当前选路。连接对象中的 `selected_path` 字段移除。诊断请求只读取快照，PublicEdge 和 MeshLane 均对 `/_mesh` 返回 HTTP 404。
+
+`c4 bridge` 每 5 秒采样一次丢包计数。任意一种丢包增加时，单条结构化告警同时给出两类计数的增量与总量。

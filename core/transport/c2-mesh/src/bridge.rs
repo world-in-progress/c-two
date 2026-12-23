@@ -91,6 +91,18 @@ pub struct BridgeServer {
     self_signed: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeMetricsSnapshot {
+    pub bytes_sent: u64,
+    pub bytes_recv: u64,
+    pub send_packets_sent: u64,
+    pub send_packets_recv: u64,
+    pub send_packets_dropped: u64,
+    pub send_packets_dropped_recipient_queue: u64,
+    pub accepts: u64,
+    pub disconnects: u64,
+}
+
 impl BridgeServer {
     pub async fn start(config: BridgeConfig) -> Result<Self, String> {
         let (bind, quic_bind) = config.validated_listen_addresses()?;
@@ -173,6 +185,22 @@ impl BridgeServer {
         self.leaf_sha256
     }
 
+    pub fn metrics_snapshot(&self) -> BridgeMetricsSnapshot {
+        let metrics = &self.server.metrics().server;
+        BridgeMetricsSnapshot {
+            bytes_sent: metrics.bytes_sent.get(),
+            bytes_recv: metrics.bytes_recv.get(),
+            send_packets_sent: metrics.send_packets_sent.get(),
+            send_packets_recv: metrics.send_packets_recv.get(),
+            send_packets_dropped: metrics.send_packets_dropped.get(),
+            send_packets_dropped_recipient_queue: metrics
+                .send_packets_dropped_recipient_queue
+                .get(),
+            accepts: metrics.accepts.get(),
+            disconnects: metrics.disconnects.get(),
+        }
+    }
+
     /// Path to the owner-only token file when using a generated token.
     pub fn token_path(&self) -> Option<&Path> {
         self.token_path.as_deref()
@@ -225,7 +253,10 @@ mod tests {
     use crate::relay::RelayBridgeSpec;
     use c2_config::RelayTlsTrust;
     use futures::StreamExt;
-    use iroh::{Endpoint, RelayMode, Watcher, endpoint::presets};
+    use iroh::{
+        Endpoint, NetReportConfig, RelayMode, Watcher,
+        endpoint::{PortmapperConfig, presets},
+    };
     use iroh_relay::tls::CaTlsConfig;
     use tokio::time::timeout;
 
@@ -291,6 +322,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bridge_metrics_distinguish_packet_drop_counters() {
+        let parent = tempfile::tempdir().unwrap();
+        let bridge = BridgeServer::start(bridge_config(parent.path()))
+            .await
+            .unwrap();
+        assert_eq!(bridge.metrics_snapshot(), BridgeMetricsSnapshot::default());
+        let metrics = &bridge.server.metrics().server;
+        metrics.send_packets_dropped.inc_by(2);
+        metrics.send_packets_dropped_recipient_queue.inc_by(5);
+        assert_eq!(
+            bridge.metrics_snapshot(),
+            BridgeMetricsSnapshot {
+                send_packets_dropped: 2,
+                send_packets_dropped_recipient_queue: 5,
+                ..BridgeMetricsSnapshot::default()
+            }
+        );
+        bridge.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn bridge_accepts_only_its_token_over_pinned_tls() {
         let parent = tempfile::tempdir().unwrap();
         let bridge = BridgeServer::start(bridge_config(parent.path()))
@@ -299,12 +351,17 @@ mod tests {
         let spec = RelayBridgeSpec::parse(&bridge.bridge_url_template()).unwrap();
         let expected_pin = spec.cert_sha256().unwrap();
         let token = bridge.read_token_for_test();
+        let mut net_report = NetReportConfig::default();
+        net_report.captive_portal_check = false;
         for candidate in [None, Some("wrong-token"), Some(token.as_str())] {
             let mut relay = iroh::RelayConfig::new(spec.base_url().parse().unwrap(), None);
             if let Some(candidate) = candidate {
                 relay = relay.with_auth_token(candidate);
             }
             let ep = Endpoint::builder(presets::Minimal)
+                .clear_ip_transports()
+                .portmapper_config(PortmapperConfig::Disabled)
+                .net_report_config(net_report.clone())
                 .relay_mode(RelayMode::Custom(relay.into()))
                 .ca_tls_config(CaTlsConfig::custom_server_cert_verifier(Arc::new(
                     move |provider| {

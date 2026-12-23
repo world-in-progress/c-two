@@ -685,6 +685,7 @@ async fn run_mesh_streams(relay_only: bool) {
     let base = RelayConfig {
         bind: "127.0.0.1:0".into(),
         bridge: Some(bridge.bridge_url_template()),
+        disable_portmapper: true,
         bridge_token: Some(bridge.read_token_for_test()),
         cluster_secret: Some("mesh-stream-and-topic-fixture-0123456789abcdef".into()),
         seed_retry_interval: Duration::from_millis(200),
@@ -775,6 +776,7 @@ async fn tight_128k_anchor_serves_unary_alongside_open_topics_and_stream() {
     let base = RelayConfig {
         bind: "127.0.0.1:0".into(),
         bridge: Some(bridge.bridge_url_template()),
+        disable_portmapper: true,
         bridge_token: Some(bridge.read_token_for_test()),
         cluster_secret: Some("mesh-tight-128k-fixture-0123456789abcdef".into()),
         seed_retry_interval: Duration::from_millis(200),
@@ -900,6 +902,7 @@ async fn compressed_iroh_topic_evicts_a_stopped_subscriber_without_stopping_a_re
     let base = RelayConfig {
         bind: "127.0.0.1:0".into(),
         bridge: Some(bridge.bridge_url_template()),
+        disable_portmapper: true,
         bridge_token: Some(bridge.read_token_for_test()),
         cluster_secret: Some("mesh-topic-eviction-fixture-0123456789abcdef".into()),
         seed_retry_interval: Duration::from_millis(200),

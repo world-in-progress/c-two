@@ -52,11 +52,22 @@ fn health(url: &str, trust: RelayTlsTrust) -> Result<reqwest::Response, reqwest:
 
 #[test]
 fn public_edge_defaults_to_tls_and_persists_the_leaf_fingerprint() {
+    let wildcard = edge_config("0.0.0.0:0");
+    assert_eq!(
+        wildcard.edge_tls_mode().unwrap(),
+        Some(super::RelayEdgeTlsMode::AutoSelfSigned)
+    );
+    assert!(
+        wildcard
+            .effective_advertise_url()
+            .starts_with("https://127.0.0.1:")
+    );
     let root = tempfile::tempdir().unwrap();
     let state_dir = root.path().join("relay-state");
     let config = RelayConfig {
         state_dir: Some(state_dir.clone()),
-        ..edge_config("0.0.0.0:0")
+        tls_auto: true,
+        ..edge_config("127.0.0.1:0")
     };
     let mut first = start(config.clone());
     let pin = first.edge_cert_sha256().unwrap();
@@ -84,7 +95,7 @@ fn public_edge_defaults_to_tls_and_persists_the_leaf_fingerprint() {
 
     let mut plaintext = start(RelayConfig {
         insecure_plaintext: true,
-        ..edge_config("0.0.0.0:0")
+        ..edge_config("127.0.0.1:0")
     });
     assert_eq!(plaintext.edge_cert_sha256(), None);
     let response = health(&plaintext.advertise_url(), RelayTlsTrust::SystemDefault).unwrap();
@@ -219,6 +230,7 @@ fn loopback_edge_omits_local_control_and_ipc_discovery() {
             (reqwest::Method::POST, "/_admin/unregister"),
             (reqwest::Method::POST, "/_admin/force-leave"),
             (reqwest::Method::GET, "/_peers"),
+            (reqwest::Method::GET, "/_mesh"),
             (reqwest::Method::GET, "/_routes"),
             (reqwest::Method::POST, "/_peer/join"),
         ] {
@@ -227,6 +239,9 @@ fn loopback_edge_omits_local_control_and_ipc_discovery() {
         }
         let routes = client.get(format!("{local}/_routes")).send().await.unwrap();
         assert_eq!(routes.status(), StatusCode::OK);
+        let mesh = client.get(format!("{local}/_mesh"))
+            .send().await.unwrap().error_for_status().unwrap();
+        assert_eq!(mesh.json::<c2_http::MeshDiagnostics>().await.unwrap(), c2_http::MeshDiagnostics::default());
         for (base, expected) in [
             (&local, serde_json::json!({"status": "ok", "routes": ["grid"]})),
             (&edge, serde_json::json!({"status": "ok"})),

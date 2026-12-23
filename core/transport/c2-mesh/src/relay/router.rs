@@ -827,6 +827,7 @@ pub(crate) fn build_local_router(state: Arc<RelayState>) -> Router {
         .route("/_admin/unregister", post(handle_admin_unregister))
         .route("/_admin/force-leave", post(handle_admin_force_leave))
         .route("/_peers", get(handle_peers))
+        .route("/_mesh", get(handle_mesh))
         .route("/_routes", get(handle_list_routes))
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES));
     finish_router(
@@ -2243,6 +2244,11 @@ fn resolve_route(
 /// `GET /_peers` — list known peer relays with local transport diagnostics.
 async fn handle_peers(State(state): State<Arc<RelayState>>) -> impl IntoResponse {
     Json(state.list_peer_views()).into_response()
+}
+
+/// `GET /_mesh` — the local endpoint's current mesh diagnostics.
+async fn handle_mesh(State(state): State<Arc<RelayState>>) -> impl IntoResponse {
+    Json(state.mesh_diagnostics())
 }
 
 pub(super) struct PreparedUnknownInput {

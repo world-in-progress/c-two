@@ -5,7 +5,7 @@ pub(super) use session::JoinCleanup;
 use session::{AdmittedConnection, ConnectionUse, PeerSession};
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     future::Future,
     net::SocketAddr,
@@ -18,16 +18,22 @@ use std::{
 use crate::relay::{RelayBridgeSpec, RelayConfig};
 use axum::{Router, body::Body};
 use c2_config::RelayTlsTrust;
+use c2_http::{
+    MeshDiagnostics, MeshHomeRelayStatus, MeshNetReport, MeshRelayLatency, PeerConnectionStats,
+};
 use http::{Request, Response};
 use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, NetReportConfig, RelayMode, SecretKey, TransportAddr,
+    Watcher,
     endpoint::{
         AfterHandshakeOutcome, BeforeConnectOutcome, Connection, ConnectionError, EndpointHooks,
-        QuicTransportConfig, Side, StoppedError, VarInt, WeakConnectionHandle, presets,
+        PortmapperConfig, QuicTransportConfig, Side, StoppedError, VarInt, WeakConnectionHandle,
+        presets,
     },
+    unstable_net_report::{NetReport, Probe},
 };
 use iroh_relay::{RelayQuicConfig, tls::CaTlsConfig};
 use parking_lot::Mutex;
@@ -40,7 +46,7 @@ use super::{
     transport::IrohQuicBiStream,
     types::{
         PeerConnectionDiagnostics, PeerConnectionLane, PeerConnectionSide, PeerPathDiagnostics,
-        PeerPathKind,
+        PeerPathKind, sorted_direct_addrs,
     },
 };
 use crate::private_state::{constant_time_eq, persistent_hex32, state_dir};
@@ -100,6 +106,7 @@ type ActiveConnections = HashMap<EndpointId, HashMap<usize, AdmittedConnection>>
 pub struct IrohMeshTransport {
     endpoint: Arc<Endpoint>,
     auth: Arc<MeshAuth>,
+    portmapper_enabled: bool,
     #[cfg(test)]
     pause_dial: Mutex<
         Option<(
@@ -197,6 +204,7 @@ impl IrohMeshTransport {
             .expect("validated mesh secret");
         let auth = Arc::new(MeshAuth::new(secret.as_bytes()));
         let transport = mesh_transport_config(config.domain_limits.memory_budget_bytes);
+        let portmapper_enabled = bridge.is_some() && !config.disable_portmapper;
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(key)
             .alpns(
@@ -205,6 +213,11 @@ impl IrohMeshTransport {
                     .to_vec(),
             )
             .hooks(AuthHook(auth.clone()))
+            .portmapper_config(if portmapper_enabled {
+                PortmapperConfig::default()
+            } else {
+                PortmapperConfig::Disabled
+            })
             .net_report_config(mesh_net_report_config())
             .transport_config(transport);
         if let Some(spec) = bridge {
@@ -231,8 +244,13 @@ impl IrohMeshTransport {
             builder = builder.relay_mode(RelayMode::Disabled);
         }
         #[cfg(test)]
-        if relay_only {
+        {
             builder = builder.clear_ip_transports();
+            if !relay_only {
+                builder = builder
+                    .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
+                    .expect("IPv4 loopback socket");
+            }
         }
         let endpoint = Arc::new(builder.bind().await?);
         auth.endpoint
@@ -241,6 +259,7 @@ impl IrohMeshTransport {
         Ok(Self {
             endpoint,
             auth,
+            portmapper_enabled,
             #[cfg(test)]
             pause_dial: Mutex::default(),
             #[cfg(test)]
@@ -254,6 +273,41 @@ impl IrohMeshTransport {
 
     pub fn endpoint_id(&self) -> EndpointId {
         self.endpoint.id()
+    }
+
+    pub fn mesh_diagnostics(&self) -> MeshDiagnostics {
+        let endpoint = &self.endpoint;
+        let mut bound_sockets = endpoint.bound_sockets();
+        bound_sockets.sort_unstable();
+        let mut home_relays: Vec<_> = endpoint
+            .home_relay_status()
+            .get()
+            .into_iter()
+            .map(|status| MeshHomeRelayStatus {
+                url: status.url().to_string(),
+                connected: status.is_connected(),
+                last_error: status.last_error().map(ToString::to_string),
+                auth_denied_reason: status.auth_denied_reason().map(str::to_owned),
+            })
+            .collect();
+        home_relays.sort_unstable_by(|a, b| a.url.cmp(&b.url));
+        MeshDiagnostics {
+            enabled: true,
+            endpoint_id: Some(hex::encode(endpoint.id().as_bytes())),
+            portmapper_enabled: self.portmapper_enabled,
+            bound_sockets: bound_sockets
+                .into_iter()
+                .map(|addr| addr.to_string())
+                .collect(),
+            direct_addrs: sorted_direct_addrs(endpoint.addr().ip_addrs().copied())
+                .into_iter()
+                .map(|addr| addr.to_string())
+                .collect(),
+            home_relays,
+            net_report: endpoint.net_report().get().map(mesh_net_report),
+            // Iroh 1.7 exposes these counters through the `metrics` feature.
+            socket_metrics: None,
+        }
     }
 
     pub(super) fn detach_peer(&self, endpoint_id: EndpointId) -> RevokedPeerConnections {
@@ -319,10 +373,9 @@ impl IrohMeshTransport {
                 Side::Client => PeerConnectionSide::Initiator,
                 Side::Server => PeerConnectionSide::Responder,
             };
-            let selected_path = conn
+            let mut paths: Vec<_> = conn
                 .paths()
                 .into_iter()
-                .find(|path| path.is_selected())
                 .map(|path| {
                     let stats = path.stats();
                     let kind = match path.remote_addr() {
@@ -339,19 +392,54 @@ impl IrohMeshTransport {
                     PeerPathDiagnostics {
                         path_id,
                         kind,
-                        rtt_ms: (stats.rtt.as_micros() as f64) / 1000.0,
+                        selected: path.is_selected(),
+                        rtt_ms: stats.rtt.as_secs_f64() * 1000.0,
                         cwnd_bytes: stats.cwnd,
                         current_mtu: stats.current_mtu,
                         sent_packets: stats.sent_packets,
                         lost_packets: stats.lost_packets,
                         sent_bytes: stats.sent_bytes,
+                        lost_bytes: stats.lost_bytes,
+                        congestion_events: stats.congestion_events,
+                        spurious_congestion_events: stats.spurious_congestion_events,
                     }
-                });
+                })
+                .collect();
+            paths.sort_unstable_by_key(|path| path.path_id);
+            let stats = conn.stats();
             diagnostics.push(PeerConnectionDiagnostics {
                 lane,
                 connection_id: conn.stable_id(),
                 side,
-                selected_path,
+                paths,
+                stats: PeerConnectionStats {
+                    sent_packets: stats.sent_packets,
+                    lost_packets: stats.lost_packets,
+                    sent_bytes: stats.sent_bytes,
+                    lost_bytes: stats.lost_bytes,
+                    udp_tx_datagrams: stats.udp_tx.datagrams,
+                    udp_rx_datagrams: stats.udp_rx.datagrams,
+                    udp_tx_bytes: stats.udp_tx.bytes,
+                    udp_rx_bytes: stats.udp_rx.bytes,
+                    add_address_tx: stats.frame_tx.add_address,
+                    add_address_rx: stats.frame_rx.add_address,
+                    remove_address_tx: stats.frame_tx.remove_address,
+                    remove_address_rx: stats.frame_rx.remove_address,
+                    reach_out_tx: stats.frame_tx.reach_out,
+                    reach_out_rx: stats.frame_rx.reach_out,
+                    path_challenge_tx: stats.frame_tx.path_challenge,
+                    path_challenge_rx: stats.frame_rx.path_challenge,
+                    path_response_tx: stats.frame_tx.path_response,
+                    path_response_rx: stats.frame_rx.path_response,
+                    path_abandon_tx: stats.frame_tx.path_abandon,
+                    path_abandon_rx: stats.frame_rx.path_abandon,
+                    max_data_tx: stats.frame_tx.max_data,
+                    max_data_rx: stats.frame_rx.max_data,
+                    data_blocked_tx: stats.frame_tx.data_blocked,
+                    data_blocked_rx: stats.frame_rx.data_blocked,
+                    stream_data_blocked_tx: stats.frame_tx.stream_data_blocked,
+                    stream_data_blocked_rx: stats.frame_rx.stream_data_blocked,
+                },
             });
         }
         diagnostics.sort_by_key(|entry| (entry.lane, entry.connection_id));
@@ -576,6 +664,38 @@ fn mesh_net_report_config() -> NetReportConfig {
     let mut config = NetReportConfig::default();
     config.captive_portal_check = false;
     config
+}
+
+fn mesh_net_report(report: NetReport) -> MeshNetReport {
+    let mut relay_latencies = BTreeMap::new();
+    for (probe, url, latency) in report.relay_latency.iter() {
+        let url = url.as_str();
+        let relay = relay_latencies
+            .entry(url)
+            .or_insert_with(|| MeshRelayLatency {
+                url: url.to_owned(),
+                ipv4_ms: None,
+                ipv6_ms: None,
+                https_ms: None,
+            });
+        let ms = Some(latency.as_secs_f64() * 1000.0);
+        match probe {
+            Probe::QadIpv4 => relay.ipv4_ms = ms,
+            Probe::QadIpv6 => relay.ipv6_ms = ms,
+            Probe::Https => relay.https_ms = ms,
+            _ => {}
+        }
+    }
+    MeshNetReport {
+        udp_v4: report.udp_v4,
+        udp_v6: report.udp_v6,
+        global_v4: report.global_v4.map(|addr| addr.to_string()),
+        global_v6: report.global_v6.map(|addr| addr.to_string()),
+        mapping_varies_by_dest_ipv4: report.mapping_varies_by_dest_ipv4,
+        mapping_varies_by_dest_ipv6: report.mapping_varies_by_dest_ipv6,
+        preferred_relay: report.preferred_relay.map(|url| url.to_string()),
+        relay_latencies: relay_latencies.into_values().collect(),
+    }
 }
 
 struct MeshResponseBody {

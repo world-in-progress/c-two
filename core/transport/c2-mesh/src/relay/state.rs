@@ -17,6 +17,7 @@ use crate::relay::RelayConfig;
 use c2_config::LocalEndpointContext;
 #[cfg(test)]
 use c2_config::{ConfigResolver, ConfigSources, DomainLimits, EnvCatalog, LocalEndpointOptions};
+use c2_http::MeshDiagnostics;
 use c2_ipc::{IpcClient, RouteBinding};
 use c2_mem::DomainBudget;
 use parking_lot::RwLock;
@@ -1200,6 +1201,13 @@ impl RelayState {
                 }
             })
             .collect()
+    }
+
+    pub fn mesh_diagnostics(&self) -> MeshDiagnostics {
+        self.peer_client
+            .iroh()
+            .map(|mesh| mesh.mesh_diagnostics())
+            .unwrap_or_default()
     }
 
     pub fn local_route_count(&self) -> u32 {

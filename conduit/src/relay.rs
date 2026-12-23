@@ -74,6 +74,10 @@ pub struct RelayArgs {
     #[arg(long)]
     pub bridge: Option<String>,
 
+    /// Disable UPnP, PCP, and NAT-PMP port mapping for the mesh endpoint.
+    #[arg(long)]
+    pub disable_portmapper: bool,
+
     /// Admission token for the private bridge.
     #[arg(long)]
     pub bridge_token: Option<String>,
@@ -162,6 +166,7 @@ pub fn run(args: RelayArgs) -> Result<()> {
             insecure_plaintext: args.insecure_plaintext.then_some(true),
             relay_id: args.relay_id,
             bridge: args.bridge,
+            disable_portmapper: args.disable_portmapper.then_some(true),
             bridge_token: args.bridge_token,
             cluster_secret: args.cluster_secret,
             advertise_url: args.advertise_url,
@@ -228,6 +233,14 @@ pub fn run(args: RelayArgs) -> Result<()> {
         if let Some(bridge) = &config.bridge {
             println!("bridge={bridge}");
         }
+        println!(
+            "portmapper={}",
+            if config.effective_portmapper_enabled() {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
         println!(
             "bridge_token={}",
             if config.bridge_token.is_some() {
