@@ -248,19 +248,6 @@ impl IrohMeshTransport {
         if relay_only {
             builder = builder.clear_ip_transports();
         }
-        #[cfg(test)]
-        let loopback_only = !relay_only;
-        // The c4 subprocess fixture opts in to a private loopback UDP listener.
-        #[cfg(all(not(test), feature = "test-support"))]
-        let loopback_only = config.disable_portmapper
-            && std::env::var_os("C2_TEST_MESH_LOOPBACK").is_some_and(|value| value == "1");
-        #[cfg(any(test, feature = "test-support"))]
-        if loopback_only {
-            builder = builder
-                .clear_ip_transports()
-                .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
-                .expect("IPv4 loopback socket");
-        }
         let endpoint = Arc::new(builder.bind().await?);
         auth.endpoint
             .set(Arc::downgrade(&endpoint))
