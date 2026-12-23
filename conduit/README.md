@@ -4,19 +4,19 @@
 
 ## Installation
 
-Prebuilt c4 binaries ship as independent GitHub Releases, such as `c4-v0.9.0-rc.7` (aligned with `c-two 0.13.0rc7` and `c3 0.9.0-rc.7`). Each release supports x64 and ARM64 on Linux, macOS, and Windows. The installers select the native target and verify the binary's SHA-256 before installing it.
+Prebuilt c4 binaries ship as independent GitHub Releases, such as `c4-v0.9.0-rc.8` (aligned with `c-two 0.13.0rc8` and `c3 0.9.0-rc.8`). Each release supports x64 and ARM64 on Linux, macOS, and Windows. The installers select the native target and verify the binary's SHA-256 before installing it.
 
 On Linux and macOS:
 
 ```sh
-curl -fsSL https://github.com/world-in-progress/c-two/releases/download/c4-v0.9.0-rc.7/c4-installer.sh | sh -s -- --version 0.9.0-rc.7
+curl -fsSL https://github.com/world-in-progress/c-two/releases/download/c4-v0.9.0-rc.8/c4-installer.sh | sh -s -- --version 0.9.0-rc.8
 ```
 
 On Windows with PowerShell 5.1 or later:
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/world-in-progress/c-two/releases/download/c4-v0.9.0-rc.7/c4-installer.ps1' -OutFile .\c4-installer.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\c4-installer.ps1 -Version 0.9.0-rc.7
+Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/world-in-progress/c-two/releases/download/c4-v0.9.0-rc.8/c4-installer.ps1' -OutFile .\c4-installer.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\c4-installer.ps1 -Version 0.9.0-rc.8
 ```
 
 The Unix installer uses `$HOME/.local/bin` for regular users and `/usr/local/bin` for root. The Windows installer uses `%LOCALAPPDATA%\Programs\c4`. Set a different destination with `--bin-dir` or `-BinDir`. Add the install directory to `PATH` to run `c4 --version` from any directory.
