@@ -1,7 +1,7 @@
 //! Exercise loss of a peer without a leave or QUIC CONNECTION_CLOSE.
 use std::{
     io::{BufRead, BufReader},
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
@@ -13,7 +13,10 @@ use std::{
 };
 
 use c2_config::LocalEndpointContext;
-use c2_http::{PeerConnectionDiagnostics, PeerConnectionLane, PeerConnectionSide, PeerPathKind};
+use c2_http::{
+    MeshDiagnostics, PeerConnectionDiagnostics, PeerConnectionLane, PeerConnectionSide,
+    PeerPathKind,
+};
 use c2_server::{
     ConcurrencyMode, CrmCallback, CrmError, ResponseMeta, ResponsePool, RouteBuildSpec,
     SchedulerLimits, Server, ServerIdentity, ServerIpcConfig,
@@ -47,6 +50,7 @@ impl Process {
         }
         let mut child = command
             .env("C2_ENV_FILE", "")
+            .env("C2_TEST_MESH_LOOPBACK", "1")
             .env("RUST_LOG", "warn")
             .args(args)
             .args(["--bind", "127.0.0.1:0", "--state-dir"])
@@ -137,6 +141,31 @@ async fn peer(http: &Client, url: &str) -> Value {
         .unwrap()
         .pop()
         .unwrap_or_default()
+}
+
+async fn loopback_mesh_socket(http: &Client, url: &str) -> SocketAddr {
+    let mesh = http
+        .get(format!("{url}/_mesh"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<MeshDiagnostics>()
+        .await
+        .unwrap();
+    assert!(mesh.enabled);
+    assert!(!mesh.portmapper_enabled);
+    let [socket] = mesh.bound_sockets.as_slice() else {
+        panic!(
+            "expected one loopback mesh socket, got {:?}",
+            mesh.bound_sockets
+        );
+    };
+    let socket: SocketAddr = socket.parse().unwrap();
+    assert_eq!(socket.ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(socket.port(), 0);
+    socket
 }
 
 fn port(view: &Value) -> Option<u16> {
@@ -308,6 +337,8 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
         .no_proxy()
         .build()
         .unwrap();
+    loopback_mesh_socket(&http, &url).await;
+    let old_socket = loopback_mesh_socket(&http, &b_url).await;
     let old_port = timeout(Duration::from_secs(20), async {
         let port = probe_and_call(&http, &url, None, "before").await;
         wait_for_direct_lanes(&http, &url).await;
@@ -315,6 +346,7 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
     })
     .await
     .expect("failed to warm up both direct lanes");
+    assert_eq!(old_port, old_socket.port());
     let instance_id = async |b_url: &str| {
         let snapshot: Value = http
             .get(format!("{b_url}/_peer/sync"))
@@ -377,6 +409,7 @@ async fn same_identity_after_hard_kill_replaces_both_direct_lanes() {
     .await
     .expect("held call and fresh RPC did not settle within 5 seconds of the kill");
     assert!(started.elapsed() < REJOIN_WAIT);
+    loopback_mesh_socket(&http, &b_url).await;
     assert_ne!(old_instance, instance_id(&b_url).await);
     assert_eq!(echo.calls.load(Ordering::SeqCst), 3);
     timeout(WAIT, wait_for_direct_lanes(&http, &url))

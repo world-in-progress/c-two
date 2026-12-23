@@ -19,7 +19,8 @@ use crate::relay::{RelayBridgeSpec, RelayConfig};
 use axum::{Router, body::Body};
 use c2_config::RelayTlsTrust;
 use c2_http::{
-    MeshDiagnostics, MeshHomeRelayStatus, MeshNetReport, MeshRelayLatency, PeerConnectionStats,
+    MeshDiagnostics, MeshHomeRelayStatus, MeshNetReport, MeshRelayLatency, MeshSocketMetrics,
+    PeerConnectionStats,
 };
 use http::{Request, Response};
 use hyper::body::Incoming;
@@ -244,13 +245,21 @@ impl IrohMeshTransport {
             builder = builder.relay_mode(RelayMode::Disabled);
         }
         #[cfg(test)]
-        {
+        if relay_only {
             builder = builder.clear_ip_transports();
-            if !relay_only {
-                builder = builder
-                    .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
-                    .expect("IPv4 loopback socket");
-            }
+        }
+        #[cfg(test)]
+        let loopback_only = !relay_only;
+        // The c4 subprocess fixture opts in to a private loopback UDP listener.
+        #[cfg(all(not(test), feature = "test-support"))]
+        let loopback_only = config.disable_portmapper
+            && std::env::var_os("C2_TEST_MESH_LOOPBACK").is_some_and(|value| value == "1");
+        #[cfg(any(test, feature = "test-support"))]
+        if loopback_only {
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .expect("IPv4 loopback socket");
         }
         let endpoint = Arc::new(builder.bind().await?);
         auth.endpoint
@@ -291,6 +300,7 @@ impl IrohMeshTransport {
             })
             .collect();
         home_relays.sort_unstable_by(|a, b| a.url.cmp(&b.url));
+        let socket = &endpoint.metrics().socket;
         MeshDiagnostics {
             enabled: true,
             endpoint_id: Some(hex::encode(endpoint.id().as_bytes())),
@@ -305,8 +315,20 @@ impl IrohMeshTransport {
                 .collect(),
             home_relays,
             net_report: endpoint.net_report().get().map(mesh_net_report),
-            // Iroh 1.7 exposes these counters through the `metrics` feature.
-            socket_metrics: None,
+            socket_metrics: Some(MeshSocketMetrics {
+                holepunch_attempts: socket.holepunch_attempts.get(),
+                paths_direct: socket.paths_direct.get(),
+                paths_relay: socket.paths_relay.get(),
+                send_relay: socket.send_relay.get(),
+                send_relay_queue_full: socket.send_relay_queue_full.get(),
+                recv_data_relay: socket.recv_data_relay.get(),
+                relay_conns_success: socket.relay_conns_success.get(),
+                relay_conns_failed: socket.relay_conns_failed.get(),
+                relay_conns_closed: socket.relay_conns_closed.get(),
+                relay_conns_ratelimited: socket.relay_conns_ratelimited.get(),
+                actor_tick_portmap_changed: socket.actor_tick_portmap_changed.get(),
+                update_direct_addrs: socket.update_direct_addrs.get(),
+            }),
         }
     }
 

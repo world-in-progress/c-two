@@ -1812,6 +1812,12 @@ async fn local_peers_endpoint_reports_live_iroh_diagnostics_without_polluting_pe
     );
     assert!(local_mesh.bound_sockets.is_empty());
     assert!(local_mesh.home_relays.iter().any(|home| home.connected));
+    let socket_metrics = local_mesh
+        .socket_metrics
+        .expect("live iroh socket counters");
+    assert!(socket_metrics.relay_conns_success > 0);
+    assert!(socket_metrics.send_relay > 0);
+    assert!(socket_metrics.recv_data_relay > 0);
 
     let raw: serde_json::Value = bounded(async {
         http.get(format!("http://{}/_peers", relay.local_addr()))

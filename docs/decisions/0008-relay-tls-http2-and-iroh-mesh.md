@@ -137,6 +137,6 @@ Mesh 12（`PROTOCOL_VERSION = 12`）替换 Mesh 11，不保留兼容路径。认
 
 配置 bridge 时，iroh 默认尝试 UPnP、PCP 或 NAT-PMP 端口映射。通过 `--disable-portmapper` 或 `C2_RELAY_DISABLE_PORTMAPPER=1` 关闭。通告地址先去重并把公网可路由地址排到前面，再保留最多 16 个直连地址。
 
-仅本机控制监听器提供 `GET /_mesh` 和 `GET /_peers`，可通过 `c3 registry mesh` 和 `c3 registry peers` 查看。前者读取端点身份、绑定地址、直连地址、bridge 状态与最近一次网络报告，后者读取各连接的 QUIC 总计数和所有开放路径。路径按 ID 排序，并用 `selected` 标出当前选路。连接对象中的 `selected_path` 字段移除。诊断请求只读取快照，PublicEdge 和 MeshLane 均对 `/_mesh` 返回 HTTP 404。
+仅本机控制监听器提供 `GET /_mesh` 和 `GET /_peers`，可通过 `c3 registry mesh` 和 `c3 registry peers` 查看。前者读取端点身份、绑定地址、直连地址、bridge 状态、套接字计数与最近一次网络报告，后者读取各连接的 QUIC 总计数和所有开放路径。路径按 ID 排序，并用 `selected` 标出当前选路。连接对象中的 `selected_path` 字段移除。诊断请求只读取快照，PublicEdge 和 MeshLane 均对 `/_mesh` 返回 HTTP 404。
 
 `c4 bridge` 每 5 秒采样一次丢包计数。任意一种丢包增加时，单条结构化告警同时给出两类计数的增量与总量。

@@ -129,7 +129,7 @@ Inspect the local mesh endpoint on the relay's loopback control listener:
 c3 registry mesh -r http://127.0.0.1:8080
 ```
 
-The command reports the local endpoint ID, effective port mapping setting, bound sockets, direct addresses, bridge connection status and the most recent network report when available.
+The command reports the local endpoint ID, effective port mapping setting, bound sockets, direct addresses, bridge connection status, socket counters and the most recent network report when available.
 
 Force an unreachable relay to leave the mesh:
 
