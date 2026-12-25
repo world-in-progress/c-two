@@ -41,7 +41,7 @@ assert _spec is not None and _spec.loader is not None
 promote = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(promote)
 
-from source_evidence import FULL_LANES
+from source_evidence import REQUIRED_JOBS, SOURCE_JOBS
 
 REPOSITORY = "world-in-progress/c-two"
 SOURCE_SHA = "a" * 40
@@ -98,8 +98,6 @@ def _run(run_id: int, name: str, sha: str = SOURCE_SHA, **overrides: Any) -> dic
         "head_repository": {"full_name": REPOSITORY},
         "html_url": f"https://github.com/{REPOSITORY}/actions/runs/{run_id}",
     }
-    if name == "Source Validation":
-        run["runner_labels"] = list(FULL_LANES)
     run.update(overrides)
     return run
 
@@ -575,10 +573,7 @@ class FakeApi(promote.GitHubApi):
             if run["name"] == "Release Candidate":
                 names = ["context", "manifest"]
             else:
-                names = [f"source ({label}, py3.12)" for label in run["runner_labels"]]
-                if "ubuntu-24.04" in run["runner_labels"]:
-                    names.append("source (ubuntu-24.04, py3.14t)")
-                names.append("workflow policy")
+                names = REQUIRED_JOBS
             jobs = getattr(world, "jobs_by_run", {}).get(run_id, [
                 {"name": name, "status": "completed", "conclusion": "success", "run_attempt": 1} for name in names])
             return 200, {"jobs": jobs}
@@ -655,8 +650,11 @@ class World:
         for run in runs:
             self.runs_by_id[run["id"]] = run
             if run.get("status", "completed") == "completed":
-                for label in run["runner_labels"]:
-                    self._add_source_validation(run["id"], label)
+                for index, stem in enumerate(SOURCE_JOBS.values()):
+                    self.artifacts_by_run.setdefault(run["id"], []).append({
+                        "id": 9000 + run["id"] * len(SOURCE_JOBS) + index,
+                        "name": f"{stem}-{run['head_sha']}-a1", "expired": False,
+                    })
 
     def _register_artifact(self, run_id: int, artifact_id: int, name: str,
                            members: dict[str, bytes]) -> None:
@@ -705,12 +703,6 @@ class World:
         for entry in self.artifacts_by_run[101]:
             if entry["id"] == 8003:
                 entry["digest"] = f"sha256:{_sha(self.artifact_zips[8003])}"
-
-    def _add_source_validation(self, run_id: int, label: str) -> None:
-        self.artifacts_by_run.setdefault(run_id, []).append({
-            "id": 9000 + run_id * 10 + list(FULL_LANES).index(label),
-            "name": f"source-{label}-py3.12-full-{SOURCE_SHA}-a1", "expired": False,
-        })
 
 
 def _default_world() -> World:
@@ -1161,15 +1153,15 @@ def test_divergent_duplicate_members_across_artifacts_are_rejected(
 
 
 @pytest.mark.parametrize("target", ["github-release", "pypi"])
-def test_candidate_collection_excludes_compiler_cache_diagnostics(
+def test_candidate_collection_ignores_non_candidate_artifacts(
     tmp_path: Path, environment, target: str,
 ) -> None:
     world = _default_world()
     for artifact_id, platform in ((9001, "aarch64"), (9002, "x86_64")):
-        blob = _zip_bytes({"cmake-version.txt": platform.encode()})
+        blob = _zip_bytes({"diagnostic.txt": platform.encode()})
         world.artifact_zips[artifact_id] = blob
         world.artifacts_by_run[101].append({
-            "id": artifact_id, "name": f"compiler-cache-native-{platform}",
+            "id": artifact_id, "name": f"diagnostic-{platform}",
             "size_in_bytes": len(blob), "digest": f"sha256:{_sha(blob)}",
             "expired": False,
         })
@@ -1177,7 +1169,7 @@ def test_candidate_collection_excludes_compiler_cache_diagnostics(
     code, plan_path, _ = run_prepare(tmp_path, target=target)
     assert code == 0
     assert json.loads(plan_path.read_text())["source_sha"] == SOURCE_SHA
-    assert not (tmp_path / "candidate-download/candidate/cmake-version.txt").exists()
+    assert not (tmp_path / "candidate-download/candidate/diagnostic.txt").exists()
     assert not any(f"/artifacts/{artifact_id}/zip" in path
                    for artifact_id in (9001, 9002) for path in api.paths)
 
@@ -1213,7 +1205,7 @@ def test_happy_path_github_release_plan(tmp_path: Path, environment) -> None:
         assert staged.is_file()
         assert _sha(staged.read_bytes()) == asset["sha256"]
     assert plan["source_validation"]["run_id"] == 201
-    assert set(plan["source_validation"]["artifacts"]) == set(FULL_LANES)
+    assert set(plan["source_validation"]["artifacts"]) == set(SOURCE_JOBS)
     # Source proof is checked via metadata only; only candidate ZIPs download.
     assert not any("/actions/artifacts/" in path and int(path.split("/actions/artifacts/")[1].split("/")[0]) >= 9000
                    for path in api.paths)
@@ -2282,7 +2274,9 @@ def test_prepare_summary_exposes_plan_before_environment_approval(
     for value in (source["run_url"], source["tested_sha"], source["tree_sha"], source["event"]):
         assert value in text
     for job, attempt in source["job_attempts"].items():
-        assert f"| {job} | {attempt} |" in text
+        artifact = source["artifacts"].get(job)
+        artifact_name = artifact["name"] if artifact else ""
+        assert f"| {job} | {attempt} | {artifact_name} |" in text
     for entry in plan[group].get("assets", plan[group].get("files", [])):
         assert entry["name"] in text and entry["sha256"] in text and entry["disposition"] in text
     assert f"action={plan[group]['action']}\n" in outputs.read_text()

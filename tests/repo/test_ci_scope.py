@@ -18,7 +18,12 @@ SCRIPT = ROOT / ".github/scripts/ci_scope.py"
 @pytest.mark.parametrize("paths,expected", [
     (["README.md", "docs/releases/0.7.6.md"], False),
     ([".github/scripts/promote_release_candidate.py", "tests/repo/test_ci_scope.py"], False),
-    (["tools/ci/source_validation.py"], False),
+    ([".github/workflows/ci.yml"], True),
+    ([".github/scripts/prepare_fastdb_sdk.py"], True),
+    (["tools/ci/source_validation.py"], True),
+    (["tools/ci/source_prerequisites.py"], True),
+    (["tools/ci/windows_wheel_smoke.py"], True),
+    (["tools/ci/windows_standard_user.ps1"], True),
     (["tools/ci/test_java.py"], True),
     (["README.md", "core/transport/c2-ipc/src/pool.rs"], True),
     (["core/moved.rs", "docs/moved.rs"], True),
@@ -37,10 +42,10 @@ def test_scope_preserves_runtime_and_unknown_input_coverage(paths, expected):
 
 
 @pytest.mark.parametrize("event,force,count,expected", [
-    ("pull_request", False, 1, "false"),
+    ("pull_request", False, 1, "true"),
     ("pull_request", False, 2, "true"),
     ("push", False, 0, "false"),
-    ("merge_group", False, 0, "false"),
+    ("merge_group", False, 0, "true"),
     ("workflow_dispatch", True, 0, "true"),
     ("workflow_dispatch", False, 0, "false"),
     ("pull_request", False, 3000, "true"),
@@ -72,6 +77,7 @@ def test_workflow_keeps_required_names_and_uses_full_diff():
     assert "workflow-policy" in jobs["required"]["needs"]
     assert set(jobs["source"]["needs"]) == {"changes"}
     assert "if" not in jobs["workflow-policy"]
+    assert jobs["workflow-policy"]["steps"][0]["with"]["ref"] == jobs["source"]["steps"][0]["with"]["ref"]
 
 
 @pytest.mark.parametrize("paths,runtime", [(["docs/releases/0.10.1.md"], False), (["core/runtime.rs"], True)])

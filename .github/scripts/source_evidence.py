@@ -8,12 +8,18 @@ import urllib.request
 from typing import Any
 
 CANONICAL_REPOSITORY = "world-in-progress/c-two"
-FULL_LANES = ("ubuntu-24.04", "macos-15", "windows-2025", "windows-11-arm")
-REQUIRED_JOBS = (
-    *(f"source ({label}, py3.12)" for label in FULL_LANES),
-    "source (ubuntu-24.04, py3.14t)",
-    "workflow policy",
-)
+SOURCE_JOBS = {
+    f"source ({runner}, py{python}, {scope})": f"source-{runner}-py{python}-{scope}"
+    for runner, scopes in (
+        ("ubuntu-24.04", ("rust", "py312", "py310", "java", "python")),
+        ("macos-15", ("rust", "py312", "java")),
+        ("windows-2025", ("rust", "py312", "java", "wheel")),
+        ("windows-11-arm", ("rust", "py312", "wheel")),
+    )
+    for scope in scopes
+    for python in ({"py310": "3.10", "python": "3.14t"}.get(scope, "3.12"),)
+}
+REQUIRED_JOBS = (*SOURCE_JOBS, "workflow policy")
 
 
 class PromotionError(RuntimeError):
@@ -161,14 +167,14 @@ def _select_artifacts(
     artifacts: list[dict[str, Any]], tested_sha: str, attempts: dict[str, int],
 ) -> dict[str, dict[str, Any]]:
     selected = {}
-    for label in FULL_LANES:
-        attempt = attempts[f"source ({label}, py3.12)"]
-        name = f"source-{label}-py3.12-full-{tested_sha}-a{attempt}"
+    for job, artifact_stem in SOURCE_JOBS.items():
+        attempt = attempts[job]
+        name = f"{artifact_stem}-{tested_sha}-a{attempt}"
         matches = [artifact for artifact in artifacts if artifact.get("name") == name]
         _require(len(matches) == 1, f"expected exactly one {name} artifact, found {len(matches)}")
         artifact = matches[0]
-        _require(not artifact["expired"], f"artifact {name} has expired")
-        selected[label] = {"id": artifact["id"], "name": name, "run_attempt": attempt}
+        _require(artifact.get("expired") is False, f"artifact {name} has expired or has no expiry status")
+        selected[job] = {"id": artifact["id"], "name": name, "run_attempt": attempt}
     return selected
 
 

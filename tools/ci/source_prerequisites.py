@@ -29,7 +29,10 @@ def wasm() -> None:
     fastdb = ROOT.parent / "fastdb"
     cache = wasm_cache()
     if not all((cache / name).is_file() for name in ("fastdb4ts.js", "fastdb4ts.wasm")):
-        emcmake = Path(os.environ["EMSDK"]) / "upstream/emscripten/emcmake.py"
+        emsdk = os.environ.get("EMSDK")
+        if not emsdk:
+            raise RuntimeError("FastDB WASM cache is incomplete and EMSDK is not configured")
+        emcmake = Path(emsdk) / "upstream/emscripten/emcmake.py"
         environment = os.environ.copy()
         for key in ("CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"):
             environment.pop(key, None)

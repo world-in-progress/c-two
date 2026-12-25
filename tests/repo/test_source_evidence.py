@@ -42,12 +42,12 @@ class FakeApi(evidence.GitHubApi):
         self.jobs = {201: [{"id": i, "name": name, "run_attempt": 1,
                            "status": "completed", "conclusion": "success"}
                           for i, name in enumerate(evidence.REQUIRED_JOBS)]}
-        self.artifacts = {201: [self.artifact(label) for label in evidence.FULL_LANES]}
+        self.artifacts = {201: [self.artifact(label) for label in evidence.SOURCE_JOBS]}
 
     @staticmethod
     def artifact(label, attempt=1, sha=HEAD_SHA):
-        return {"id": evidence.FULL_LANES.index(label) + attempt * 100,
-                "name": f"source-{label}-py3.12-full-{sha}-a{attempt}", "expired": False}
+        return {"id": tuple(evidence.SOURCE_JOBS).index(label) + attempt * 100,
+                "name": f"{evidence.SOURCE_JOBS[label]}-{sha}-a{attempt}", "expired": False}
 
     def get_json(self, path):
         self.paths.append(path)
@@ -85,7 +85,7 @@ def test_same_tree_pr_run_qualifies_including_fork_head(fork):
         "tested_sha": HEAD_SHA, "tree_sha": TREE_SHA,
         "job_attempts": dict.fromkeys(evidence.REQUIRED_JOBS, 1),
         "artifacts": {label: {"id": api.artifact(label)["id"], "name": api.artifact(label)["name"],
-                               "run_attempt": 1} for label in evidence.FULL_LANES},
+                               "run_attempt": 1} for label in evidence.SOURCE_JOBS},
     }
     assert len([p for p in api.paths if "/git/commits/" in p]) == 2
 
@@ -94,7 +94,7 @@ def test_same_tree_pr_run_qualifies_including_fork_head(fork):
 def test_release_commit_itself_can_supply_source_evidence(event):
     api = FakeApi()
     api.runs = [run(sha=SOURCE_SHA, event=event)]
-    api.artifacts[201] = [api.artifact(label, sha=SOURCE_SHA) for label in evidence.FULL_LANES]
+    api.artifacts[201] = [api.artifact(label, sha=SOURCE_SHA) for label in evidence.SOURCE_JOBS]
     assert evidence.find_source_evidence(api, SOURCE_SHA)["tested_sha"] == SOURCE_SHA
 
 
@@ -140,10 +140,10 @@ def test_latest_required_attempt_cannot_use_older_success(name, status, conclusi
         evidence.find_source_evidence(api, SOURCE_SHA)
 
 
-@pytest.mark.parametrize("label", evidence.FULL_LANES)
+@pytest.mark.parametrize("label", evidence.SOURCE_JOBS)
 def test_rerun_selects_matching_latest_attempt_and_keeps_untouched_lanes(label):
     api = FakeApi()
-    job = next(j for j in api.jobs[201] if j["name"] == f"source ({label}, py3.12)")
+    job = next(j for j in api.jobs[201] if j["name"] == label)
     job["conclusion"] = "failure"
     api.jobs[201].insert(0, {**job, "id": 100, "run_attempt": 3, "conclusion": "success"})
     # A stale failed attempt may remain next to the successful latest attempt.
@@ -151,13 +151,13 @@ def test_rerun_selects_matching_latest_attempt_and_keeps_untouched_lanes(label):
     api.artifacts[201].extend([api.artifact(label, 2), api.artifact(label, 3)])
     selected = evidence.find_source_evidence(api, SOURCE_SHA)
     assert selected["job_attempts"][job["name"]] == 3
-    for lane in evidence.FULL_LANES:
+    for lane in evidence.SOURCE_JOBS:
         expected = 3 if lane == label else 1
         assert selected["artifacts"][lane]["run_attempt"] == expected
         assert selected["artifacts"][lane]["name"].endswith(f"-a{expected}")
 
 
-@pytest.mark.parametrize("label", evidence.FULL_LANES)
+@pytest.mark.parametrize("label", evidence.SOURCE_JOBS)
 def test_failed_rerun_maps_cloned_passing_jobs_back_to_execution_attempt(label):
     """GitHub Actions --failed reruns clone untouched passing jobs into the
     higher run_attempt with identical timestamps without re-uploading -a<N>."""
@@ -165,12 +165,12 @@ def test_failed_rerun_maps_cloned_passing_jobs_back_to_execution_attempt(label):
     for job in api.jobs[201]:
         job["started_at"] = "2026-11-28T07:30:00Z"
         job["completed_at"] = "2026-11-28T08:10:00Z"
-    rerun_name = f"source ({label}, py3.12)"
+    rerun_name = label
     failing = next(j for j in api.jobs[201] if j["name"] == rerun_name)
     failing["conclusion"] = "failure"
     # Also model a lane that fails on attempt 1, succeeds on attempt 2, and is cloned into attempt 3.
-    second_lane = next(lane for lane in evidence.FULL_LANES if lane != label)
-    second_name = f"source ({second_lane}, py3.12)"
+    second_lane = next(lane for lane in evidence.SOURCE_JOBS if lane != label)
+    second_name = second_lane
     second = next(j for j in api.jobs[201] if j["name"] == second_name)
     second["conclusion"] = "failure"
     # Attempt 2: rerun_name still fails; second_name passes; untouched passing lanes are cloned.
@@ -197,7 +197,7 @@ def test_failed_rerun_maps_cloned_passing_jobs_back_to_execution_attempt(label):
     selected = evidence.find_source_evidence(api, SOURCE_SHA)
     assert selected["job_attempts"][rerun_name] == 3
     assert selected["job_attempts"][second_name] == 2
-    for lane in evidence.FULL_LANES:
+    for lane in evidence.SOURCE_JOBS:
         expected = 3 if lane == label else 2 if lane == second_lane else 1
         assert selected["artifacts"][lane]["run_attempt"] == expected
         assert selected["artifacts"][lane]["name"].endswith(f"-a{expected}")
@@ -209,31 +209,31 @@ def test_full_rerun_with_fresh_timestamps_requires_new_attempt_artifact():
         job["started_at"] = "2026-11-28T07:30:00Z"
         job["completed_at"] = "2026-11-28T08:10:00Z"
     # Genuine full rerun of macos-15 produces fresh timestamps and must require -a2.
-    macos = next(j for j in api.jobs[201] if j["name"] == "source (macos-15, py3.12)")
+    macos = next(j for j in api.jobs[201] if j["name"] == "source (macos-15, py3.12, rust)")
     api.jobs[201].append({**macos, "id": 200, "run_attempt": 2,
                           "started_at": "2026-11-28T09:00:00Z", "completed_at": "2026-11-28T09:30:00Z"})
-    with pytest.raises(evidence.PromotionError, match="source-macos-15-py3.12-full-.*-a2"):
+    with pytest.raises(evidence.PromotionError, match="source-macos-15-py3.12-rust-.*-a2"):
         evidence.find_source_evidence(api, SOURCE_SHA)
-    api.artifacts[201].append(api.artifact("macos-15", 2))
+    api.artifacts[201].append(api.artifact(macos["name"], 2))
     selected = evidence.find_source_evidence(api, SOURCE_SHA)
-    assert selected["artifacts"]["macos-15"]["run_attempt"] == 2
+    assert selected["artifacts"][macos["name"]]["run_attempt"] == 2
 
 
-@pytest.mark.parametrize("label", evidence.FULL_LANES)
+@pytest.mark.parametrize("label", evidence.SOURCE_JOBS)
 @pytest.mark.parametrize("problem", ["missing", "old-attempt-only", "duplicate", "expired"])
-def test_latest_full_lane_requires_one_unexpired_matching_artifact(label, problem):
+def test_latest_source_job_requires_one_unexpired_matching_artifact(label, problem):
     api = FakeApi()
     artifact = next(a for a in api.artifacts[201] if a["name"] == api.artifact(label)["name"])
     if problem == "missing":
         api.artifacts[201].remove(artifact)
     elif problem == "old-attempt-only":
-        job = next(j for j in api.jobs[201] if j["name"] == f"source ({label}, py3.12)")
+        job = next(j for j in api.jobs[201] if j["name"] == label)
         job["run_attempt"] = 2
     elif problem == "duplicate":
         api.artifacts[201].append(dict(artifact, id=999))
     else:
         artifact["expired"] = True
-    with pytest.raises(evidence.PromotionError, match=f"source-{label}-py3.12-full-"):
+    with pytest.raises(evidence.PromotionError, match=f"{evidence.SOURCE_JOBS[label]}-"):
         evidence.find_source_evidence(api, SOURCE_SHA)
 
 

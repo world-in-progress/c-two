@@ -25,6 +25,7 @@ runs:
       if: runner.os != 'Linux'
       with:
         workspaces: conduit -> target
+        cache-targets: false
         key: candidate-conduit-${{ inputs.target }}
 
     # MSVC environment (cl.exe, Windows SDK) for the native Windows build.
