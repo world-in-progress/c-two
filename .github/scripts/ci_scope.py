@@ -18,7 +18,15 @@ def needs_source(paths: list[str], *, truncated: bool = False) -> bool:
     for path in paths:
         if not path or PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts:
             return True
-        if path == "tools/ci/test_java.py":
+        if path in {
+            ".github/workflows/ci.yml",
+            ".github/scripts/prepare_fastdb_sdk.py",
+            "tools/ci/source_validation.py",
+            "tools/ci/source_prerequisites.py",
+            "tools/ci/windows_wheel_smoke.py",
+            "tools/ci/windows_standard_user.ps1",
+            "tools/ci/test_java.py",
+        }:
             return True
         if path.startswith((".github/", "tests/repo/", "tools/ci/", "tools/local_rc/", "docs/")):
             continue

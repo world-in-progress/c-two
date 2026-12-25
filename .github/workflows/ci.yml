@@ -26,15 +26,11 @@ env:
   EMSDK_SOURCE_SHA: c817c0ca4ba889ee24a185fd954cff7de1bd8afa
   EMSDK_VERSION: "5.0.2"
   CARGO_TERM_COLOR: never
-  CARGO_BUILD_JOBS: "2"
   CARGO_INCREMENTAL: "0"
   # Keep file/line backtraces without full variable/type debug information.
-  # Whole shared targets must fit alongside the RC and compiler caches.
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
   CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
   CMAKE_BUILD_PARALLEL_LEVEL: "2"
-  SCCACHE_GHA_ENABLED: "true"
-  SCCACHE_IDLE_TIMEOUT: "0"
   PYTHONUTF8: "1"
 
 jobs:
@@ -76,18 +72,33 @@ jobs:
   source:
     needs: [changes]
     if: needs.changes.outputs.source == 'true'
-    name: source (${{ matrix.os }}, py${{ matrix.python }})
+    name: source (${{ matrix.os }}, py${{ matrix.python }}, ${{ matrix.scope }})
+    env:
+      CARGO_BUILD_JOBS: ${{ matrix.os == 'macos-15' && '2' || '3' }}
+      SOURCE_NODE_RUNTIME: ${{ contains(fromJSON('["py312","py310","python"]'), matrix.scope) }}
+      SAVE_CARGO_CACHE: ${{ github.repository == 'world-in-progress/c-two' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && matrix.scope == 'rust' && matrix.os != 'windows-11-arm' }}
+      SAVE_WASM_CACHE: ${{ github.repository == 'world-in-progress/c-two' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && matrix.scope == 'py312' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, python: '3.12', scope: full}
-          - {os: macos-15, python: '3.12', scope: full}
-          - {os: windows-2025, python: '3.12', scope: full}
-          - {os: windows-11-arm, python: '3.12', scope: full}
+          - {os: ubuntu-24.04, python: '3.12', scope: rust}
+          - {os: ubuntu-24.04, python: '3.12', scope: py312}
+          - {os: ubuntu-24.04, python: '3.10', scope: py310}
+          - {os: ubuntu-24.04, python: '3.12', scope: java}
           - {os: ubuntu-24.04, python: '3.14t', scope: python}
+          - {os: macos-15, python: '3.12', scope: rust}
+          - {os: macos-15, python: '3.12', scope: py312}
+          - {os: macos-15, python: '3.12', scope: java}
+          - {os: windows-2025, python: '3.12', scope: rust}
+          - {os: windows-2025, python: '3.12', scope: py312}
+          - {os: windows-2025, python: '3.12', scope: java}
+          - {os: windows-2025, python: '3.12', scope: wheel}
+          - {os: windows-11-arm, python: '3.12', scope: rust}
+          - {os: windows-11-arm, python: '3.12', scope: py312}
+          - {os: windows-11-arm, python: '3.12', scope: wheel}
     defaults:
       run:
         working-directory: c-two
@@ -108,7 +119,7 @@ jobs:
           python-version: ${{ matrix.python }}
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - uses: actions/setup-java@v6
-        if: matrix.scope == 'full' && !(runner.os == 'Windows' && runner.arch == 'ARM64')
+        if: matrix.scope == 'java'
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -122,7 +133,10 @@ jobs:
         with:
           arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.scope != 'java' && matrix.scope != 'wheel'
         with:
           node-version: '22'
           check-latest: true
@@ -133,17 +147,22 @@ jobs:
       - name: Require native Windows ARM64 consumers
         if: runner.os == 'Windows' && runner.arch == 'ARM64'
         shell: python
+        env:
+          SOURCE_SCOPE: ${{ matrix.scope }}
         run: |
-          import platform, subprocess, sysconfig
+          import os, platform, subprocess, sysconfig
           assert sysconfig.get_platform() == 'win-arm64', platform.machine()
           assert 'host: aarch64-pc-windows-msvc' in subprocess.check_output(['rustc', '-vV'], text=True)
-          assert subprocess.check_output(['node', '-p', 'process.arch'], text=True).strip() == 'arm64'
+          if os.environ['SOURCE_SCOPE'] != 'wheel':
+              assert subprocess.check_output(['node', '-p', 'process.arch'], text=True).strip() == 'arm64'
       - name: Set up Go for relay benchmark tool
+        if: env.SOURCE_NODE_RUNTIME == 'true'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.2'
           cache: false
       - name: Install relay benchmark prerequisite
+        if: env.SOURCE_NODE_RUNTIME == 'true'
         shell: bash
         env:
           GOBIN: ${{ runner.temp }}/c2-hey
@@ -151,30 +170,9 @@ jobs:
           go install github.com/rakyll/hey@v0.1.4
           echo "$GOBIN" >> "$GITHUB_PATH"
       - name: Prepare official FastDB CoreSDK
+        if: matrix.scope != 'wheel'
         id: fastdb_sdk
         run: python .github/scripts/prepare_fastdb_sdk.py --output "${{ runner.temp }}/fastdb-core-sdk"
-      - name: Identify the shared Cargo toolchain
-        id: cargo_identity
-        shell: bash
-        run: |
-          python - <<'PYTHON'
-          import hashlib, os, subprocess, sys, sysconfig
-          compiler = "cl" if os.name == "nt" else "cc"
-          identity = subprocess.check_output(["rustc", "-vV"])
-          identity += repr((sys.version, sys.executable, tuple(
-              sysconfig.get_config_var(name) for name in ("LIBDIR", "LDLIBRARY", "LIBRARY", "SOABI")
-          ))).encode()
-          identity += subprocess.run([compiler, "--version"] if compiler != "cl" else [compiler],
-                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
-          inputs = {key: value for key, value in os.environ.items()
-                    if key.startswith(("CARGO", "RUST", "CC", "CXX", "CFLAGS", "CMAKE", "MACOSX", "VCTools"))}
-          identity += repr(sorted(inputs.items())).encode()
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print("key=" + hashlib.sha256(identity).hexdigest()[:24], file=output)
-          PYTHON
-      # All five Cargo workspaces write this target. A workspace-aware pruner
-      # would delete the other workspaces' dependencies; Cargo fingerprints
-      # validate the complete restored tree before every build/test command.
       - uses: actions/cache/restore@v6
         id: cargo_cache
         with:
@@ -182,31 +180,32 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            ~/.cargo/git/checkouts
-            c-two/core/target
-          key: source-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}-${{ matrix.python }}-${{ steps.cargo_identity.outputs.key }}-${{ hashFiles('c-two/**/Cargo.lock', 'c-two/**/Cargo.toml', 'c-two/**/.cargo/config.toml', 'c-two/**/rust-toolchain*', 'fastdb/bindings/rust/Cargo.lock', 'fastdb/bindings/rust/**/Cargo.toml', 'c-two/.github/workflows/ci.yml', 'c-two/tools/ci/source_validation.py') }}-${{ env.FASTDB_SOURCE_SHA }}
-          # Cargo fingerprints revalidate restored outputs; version/lockfile
-          # changes should not discard every unchanged compiled dependency.
+          key: source-cargo-deps-v1-${{ runner.os }}-${{ hashFiles('c-two/**/Cargo.lock') }}-${{ env.FASTDB_SOURCE_SHA }}
           restore-keys: |
-            source-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}-${{ matrix.python }}-${{ steps.cargo_identity.outputs.key }}-
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+            source-cargo-deps-v1-${{ runner.os }}-
+      - name: Restore the pinned FastDB WASM prerequisite
+        if: env.SOURCE_NODE_RUNTIME == 'true'
+        id: wasm_cache
+        uses: actions/cache/restore@v6
         with:
-          version: v0.16.0
-      - name: Cache the pinned Emscripten SDK
+          path: fastdb-wasm
+          key: source-fastdb-wasm-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.FASTDB_SOURCE_SHA }}-${{ env.EMSDK_SOURCE_SHA }}-${{ env.EMSDK_VERSION }}
+      - name: Restore the pinned Emscripten SDK
+        if: env.SOURCE_NODE_RUNTIME == 'true' && steps.wasm_cache.outputs.cache-hit != 'true'
         id: emsdk_cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: emsdk
           key: emsdk-${{ runner.os }}-${{ runner.arch }}-${{ env.EMSDK_SOURCE_SHA }}-${{ env.EMSDK_VERSION }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.emsdk_cache.outputs.cache-hit != 'true'
+        if: env.SOURCE_NODE_RUNTIME == 'true' && steps.wasm_cache.outputs.cache-hit != 'true' && steps.emsdk_cache.outputs.cache-hit != 'true'
         with:
           repository: emscripten-core/emsdk
           ref: ${{ env.EMSDK_SOURCE_SHA }}
           path: emsdk
           persist-credentials: false
       - name: Activate Emscripten on Unix
-        if: runner.os != 'Windows'
+        if: env.SOURCE_NODE_RUNTIME == 'true' && steps.wasm_cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
         shell: bash
         working-directory: emsdk
         run: |
@@ -220,7 +219,7 @@ jobs:
           echo "$PWD" >> "$GITHUB_PATH"
           echo "$PWD/upstream/emscripten" >> "$GITHUB_PATH"
       - name: Activate Emscripten on Windows
-        if: runner.os == 'Windows'
+        if: env.SOURCE_NODE_RUNTIME == 'true' && steps.wasm_cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
         shell: pwsh
         working-directory: emsdk
         env:
@@ -228,9 +227,6 @@ jobs:
           # Node/Python used by C-Two remain the native runner installations.
           EMSDK_ARCH: x86_64
         run: |
-          $gitBash = Join-Path $env:ProgramFiles "Git/bin/bash.exe"
-          if (-not (Test-Path $gitBash -PathType Leaf)) { throw "Git Bash is required" }
-          "C2_FASTDB_NPM_SCRIPT_SHELL=$gitBash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           & .\emsdk.ps1 install $env:EMSDK_VERSION
           if ($LASTEXITCODE -ne 0) { throw "emsdk install failed" }
           & .\emsdk.ps1 activate $env:EMSDK_VERSION
@@ -243,44 +239,27 @@ jobs:
           }
           (Get-Location).Path | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           (Join-Path (Get-Location).Path "upstream/emscripten") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-      - name: Cache the pinned FastDB WASM prerequisite
-        uses: actions/cache@v6
-        with:
-          path: fastdb-wasm
-          key: source-fastdb-wasm-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.FASTDB_SOURCE_SHA }}-${{ env.EMSDK_SOURCE_SHA }}-${{ env.EMSDK_VERSION }}
       - name: Run shared source validation
         timeout-minutes: 75
         env:
           C2_WORKFLOW_SHA: ${{ github.workflow_sha }}
           C2_RUNNER_LABEL: ${{ matrix.os }}
-          RUSTC_WRAPPER: sccache
-          CMAKE_C_COMPILER_LAUNCHER: sccache
-          CMAKE_CXX_COMPILER_LAUNCHER: sccache
-        run: >-
-          python tools/ci/source_validation.py
-          --expected-c-two-sha "${{ github.event.pull_request.head.sha || github.sha }}"
-          --expected-fastdb-sha "${{ env.FASTDB_SOURCE_SHA }}"
-          --fastdb-system-lib-dir "${{ steps.fastdb_sdk.outputs.lib-dir }}"
-          --scope "${{ matrix.scope }}"
-          --timeout 4200
-          --output "artifacts/source"
-      - name: Save shared Cargo outputs, including after test failures
-        if: always() && !cancelled() && steps.cargo_cache.outputs.cache-hit != 'true' && steps.cargo_cache.outputs.cache-primary-key != ''
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
-            c-two/core/target
-          key: ${{ steps.cargo_cache.outputs.cache-primary-key }}
-      - name: Retain compiler cache statistics
-        if: always()
-        shell: bash
+          FASTDB_SYSTEM_LIB_DIR: ${{ steps.fastdb_sdk.outputs.lib-dir }}
+          C2_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          C2_SOURCE_SCOPE: ${{ matrix.scope }}
+        shell: python
         run: |
-          source .github/scripts/compiler_cache.sh
-          c2_write_compiler_cache_stats artifacts/source/compiler-cache
+          import os, subprocess, sys
+          env = os.environ
+          args = [
+              "--expected-c-two-sha", env["C2_SOURCE_SHA"],
+              "--expected-fastdb-sha", env["FASTDB_SOURCE_SHA"],
+              "--scope", env["C2_SOURCE_SCOPE"], "--timeout", "4200",
+              "--output", "artifacts/source",
+          ]
+          if env["FASTDB_SYSTEM_LIB_DIR"]:
+              args.extend(["--fastdb-system-lib-dir", env["FASTDB_SYSTEM_LIB_DIR"]])
+          sys.exit(subprocess.call([sys.executable, "tools/ci/source_validation.py", *args]))
       - name: Upload source evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -291,15 +270,63 @@ jobs:
             !c-two/artifacts/source/python-suite/ordinary/tmp/**
             !c-two/artifacts/source/python-suite/portable/tmp/**
             !c-two/artifacts/source/python-suite/typescript/tmp/**
+            !c-two/artifacts/source/python310-suite/ordinary/tmp/**
+            !c-two/artifacts/source/.venv-py310/**
             !c-two/artifacts/source/java-validation/tmp/**
           if-no-files-found: error
           retention-days: 14
+      - name: Prefetch all workspace Cargo dependencies and check cache budget
+        if: env.SAVE_CARGO_CACHE == 'true' && steps.cargo_cache.outputs.cache-hit != 'true'
+        id: cargo_budget
+        shell: python
+        run: |
+          import os, subprocess
+          from pathlib import Path
+          for manifest in (
+              "core/Cargo.toml",
+              "sdk/rust/Cargo.toml",
+              "cli/Cargo.toml",
+              "conduit/Cargo.toml",
+              "sdk/python/native/Cargo.toml",
+              "sdk/java/native/Cargo.toml",
+          ):
+              subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", manifest], check=True)
+          cargo = Path.home() / ".cargo"
+          paths = ("registry/index", "registry/cache", "git/db")
+          size = sum(file.stat().st_size for path in paths
+                     for file in (cargo / path).rglob("*") if file.is_file())
+          budget = 256 * 1024 * 1024
+          print(f"Cargo dependency cache: {size:,} bytes; budget: {budget:,} bytes")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"save={str(0 < size <= budget).lower()}", file=output)
+      - name: Save Cargo dependencies
+        if: steps.cargo_budget.outputs.save == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo_cache.outputs.cache-primary-key }}
+      - name: Save the pinned FastDB WASM prerequisite
+        if: env.SAVE_WASM_CACHE == 'true' && steps.wasm_cache.outputs.cache-primary-key != '' && steps.wasm_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: fastdb-wasm
+          key: ${{ steps.wasm_cache.outputs.cache-primary-key }}
+      - name: Save the pinned Emscripten SDK
+        if: env.SAVE_WASM_CACHE == 'true' && steps.emsdk_cache.outputs.cache-primary-key != '' && steps.emsdk_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: emsdk
+          key: ${{ steps.emsdk_cache.outputs.cache-primary-key }}
 
   required:
     needs: [changes, source, workflow-policy]
     if: always()
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python: ['3.12', '3.14t']
     # Preserve protected-branch check names; both now require every platform.
@@ -326,6 +353,10 @@ jobs:
     name: workflow policy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -357,7 +388,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: workflow-policy-${{ github.sha }}
+          name: workflow-policy-${{ github.event.pull_request.head.sha || github.sha }}
           path: artifacts/workflow-policy/
           retention-days: 14
           if-no-files-found: warn

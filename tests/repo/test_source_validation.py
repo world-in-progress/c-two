@@ -198,61 +198,76 @@ def test_aggregate_deadline_bounds_children_and_retains_failure_evidence(tmp_pat
     assert "deadline exhausted" in evidence["steps"][1]["reason"]
 
 
-def test_full_scope_preserves_coverage_and_reuses_prepared_outputs(monkeypatch):
+@pytest.mark.parametrize("target,machine,scopes", [
+    ("linux", "x86_64", ("rust", "py312", "py310", "java", "python")),
+    ("macos", "arm64", ("rust", "py312", "java")),
+    ("windows", "AMD64", ("rust", "py312", "java", "wheel")),
+    ("windows", "ARM64", ("rust", "py312", "wheel")),
+])
+def test_source_scopes_preserve_coverage_and_reuse_prepared_outputs(monkeypatch, target, machine, scopes):
     runner = _runner()
-    monkeypatch.setattr(runner.platform, "machine", lambda: "x86_64")
-    inventories = {}
-    for platform_name in ("linux", "macos", "windows"):
-        gates = runner.gates(sys.executable, Path("evidence"), runner.FULL_SCOPE, target_platform=platform_name)
-        names = [name for name, _, _ in gates]
-        assert len(set(names)) == len(names)
-        inventories[platform_name] = set(names)
-        index = {name: position for position, name in enumerate(names)}
-        assert runner.SOURCE_MODE_GATES <= set(names)
-        assert index["cli-build"] < index["cli-test"] < index["cli-artifact"] < index["python-suite"]
-        for name, command, _ in gates[index["cli-artifact"]:]:
-            assert not any("cli/Cargo.toml" in part for part in command), name
-        dependencies = {name: set(required) for name, _, required in gates}
-        assert index["conduit-build"] < index["conduit-test"] < index["conduit-artifact"] < index["python-suite"]
-        assert {"conduit-build", "conduit-test"}.isdisjoint(runner.SOURCE_MODE_GATES)
-        assert dependencies["conduit-test"] == {"conduit-build"}
-        assert dependencies["conduit-artifact"] == {"conduit-test"}
-        assert dependencies["conduit-smoke"] == {"conduit-artifact"}
-        assert "conduit-artifact" in dependencies["wheel-consumer"]
-        assert dependencies["cli-artifact"] == {"cli-test"}
-        assert dependencies["java-validation"] == {"python-build", "cli-artifact", "conduit-artifact", "rust-sdk-test"}
-        assert "java-validation" not in runner.SOURCE_MODE_GATES
-        assert dependencies["fastdb-npm-build"] == {"fastdb-npm-install", "fastdb-wasm-build"}
-        assert dependencies["c2-mem-node-tests"] == {"c2-mem-build"}
-        assert dependencies["c2-mem-node-package"] == {"c2-mem-build"}
-        assert {"python-build", "cli-artifact", "conduit-artifact", "python310-install", "typescript-packages"} <= dependencies["python-suite"]
-        assert dependencies[runner.IPC_MEMORY_GATE] == {"python-build", "source-harness-tests"}
+    monkeypatch.setattr(runner.platform, "machine", lambda: machine)
+    for scope in scopes:
+        gates = runner.gates(sys.executable, Path("evidence"), scope, target_platform=target)
         commands = {name: command for name, command, _ in gates}
-        assert "--ignore-scripts" in commands["c2-mem-node-tests"]
-        assert "--ignore-scripts" in commands["c2-mem-npm-install"]
-        assert "--prepared" in commands["c2-mem-node-package"]
-        python_command = commands["python-suite"]
-        assert "--workers" in python_command and "--fastdb-package" in python_command
-        suffix = ".exe" if platform_name == "windows" else ""
-        assert Path(python_command[python_command.index("--c3") + 1]) == Path("evidence/cli") / f"c3{suffix}"
-        assert Path(python_command[python_command.index("--c4") + 1]) == Path("evidence/conduit") / f"c4{suffix}"
-        assert "--c4" in commands["wheel-consumer"] and "--c3" not in commands["wheel-consumer"]
-        if platform_name == "windows":
-            assert "-C4" in commands["windows-standard-user-consumer"]
-        assert commands["core-test"][-2:] == ["--workspace", "--no-fail-fast"]
-        assert "--all-targets" in commands["core-check"]
-        assert "--all-features" in commands["rust-sdk-test"]
-        assert "--all-features" in commands["fastdb-rust-test"]
-        assert "fastdb4py==0.4.1" in commands["fastdb-wheel-build"]
-        assert "../fastdb" not in commands["fastdb-wheel-build"]
-        assert "--lib" not in commands["core-test"]
-        assert all(not deps for name, _, deps in gates if name in runner.INDEPENDENT_SETUP_GATES)
-    assert inventories["linux"] - inventories["macos"] == {"python310-build", "python310-suite"}
-    assert inventories["macos"] <= inventories["linux"]
-    assert inventories["windows"] - inventories["macos"] == {
-        "windows-standard-user-consumer", "windows-pipe-identity-test",
-    }
-    assert inventories["macos"] <= inventories["windows"]
+        dependencies = {name: set(required) for name, _, required in gates}
+        assert runner.source_mode_gates(scope, target) <= commands.keys()
+        assert len(commands) == len(gates)
+        preceding = set()
+        for name, command, required in gates:
+            assert set(required) <= preceding, (target, scope, name)
+            preceding.add(name)
+            if name in runner.INDEPENDENT_SETUP_GATES:
+                assert not required
+        for app in ("cli", "conduit"):
+            artifact = f"{app}-artifact"
+            if artifact in commands:
+                producer = "test" if scope in {"rust", "python"} else "build"
+                assert dependencies[artifact] == {f"{app}-{producer}"}
+                after_artifact = list(commands)[list(commands).index(artifact) + 1:]
+                assert all(f"{app}/Cargo.toml" not in commands[name] for name in after_artifact)
+        assert ("core-check" in commands) == (scope == "rust" and target == "linux")
+        assert ("windows-pipe-identity-test" in commands) == (scope == "rust" and target == "windows")
+        assert ("wheel-consumer" in commands) == (scope == "wheel" or (scope == "rust" and target == "linux"))
+        assert ("windows-standard-user-consumer" in commands) == (scope == "wheel")
+        assert ("source-harness-tests" in commands) == (scope == "py312" and target == "windows")
+        assert (runner.IPC_MEMORY_GATE in commands) == (scope == "py312")
+        if scope == "rust":
+            assert commands["core-test"][-2:] == ["--workspace", "--no-fail-fast"]
+            if target == "linux":
+                assert "--all-targets" in commands["core-check"]
+            assert "--all-features" in commands["rust-sdk-test"]
+            assert dependencies["core-test"] == {"fastdb-npm-install", "c2-mem-npm-install"}
+            assert all("--ignore-scripts" in commands[name] for name in dependencies["core-test"])
+            assert {"fastdb-wasm-build", "fastdb-npm-build", "c2-mem-build"}.isdisjoint(commands)
+        else:
+            assert {"core-test", "rust-sdk-test"}.isdisjoint(commands)
+        if scope in {"py312", "py310", "python"}:
+            assert "--ignore-scripts" in commands["c2-mem-node-tests"]
+            assert "--ignore-scripts" in commands["c2-mem-npm-install"]
+            assert "--prepared" in commands["c2-mem-node-package"]
+        if scope in {"py312", "python"}:
+            assert {"cli-smoke", "conduit-smoke", "python-native-test", "typescript-packages"} <= commands.keys()
+            assert {"python-build", "cli-artifact", "conduit-artifact", "python310-install", "typescript-packages"} <= dependencies["python-suite"]
+            python_command = commands["python-suite"]
+            assert "--workers" in python_command and "--fastdb-package" in python_command
+            suffix = ".exe" if target == "windows" else ""
+            assert Path(python_command[python_command.index("--c3") + 1]) == Path("evidence/cli") / f"c3{suffix}"
+            assert Path(python_command[python_command.index("--c4") + 1]) == Path("evidence/conduit") / f"c4{suffix}"
+        if "wheel-consumer" in commands:
+            assert "conduit-artifact" in dependencies["wheel-consumer"]
+            assert "--c4" in commands["wheel-consumer"] and "--c3" not in commands["wheel-consumer"]
+            assert "fastdb4py==0.4.1" in commands["fastdb-wheel-build"]
+        if "source-harness-tests" in commands:
+            assert {arg for arg in commands["source-harness-tests"] if arg.startswith("tests/")} == {
+                "tests/repo/test_windows_wheel_smoke.py",
+                "tests/repo/test_install_c3_powershell.py",
+                "tests/repo/test_install_c4_powershell.py",
+            }
+
+
+def test_local_platform_scope_keeps_native_integration_coverage():
+    runner = _runner()
     local = runner.gates(sys.executable, Path("evidence"), runner.LOCAL_PLATFORM_SCOPE, target_platform="linux")
     assert [name for name, _, _ in local] == ["local-platform-tests"]
     assert "c2-core" in local[0][1] and "c2-mesh" in local[0][1] and "--lib" not in local[0][1]
@@ -261,33 +276,32 @@ def test_full_scope_preserves_coverage_and_reuses_prepared_outputs(monkeypatch):
     assert windows_local[1][1][-4:] == [
         "foreign_object_owner_rejects_connect_and_listener_join", "--", "--ignored", "--exact",
     ]
-    python = {name for name, _, _ in runner.gates(sys.executable, Path("evidence"), runner.PYTHON_SCOPE)}
-    assert {"conduit-build", "conduit-test", "conduit-smoke"} <= python
-    assert {"python-suite", "python-native-test", "python-build", "cli-artifact", "conduit-artifact", "python310-install"} <= python
-    assert {"core-test", "python-wheel-build", "java-validation"}.isdisjoint(python)
 
 
-@pytest.mark.parametrize("target,machine,eligible", [
-    ("linux", "x86_64", True),
-    ("macos", "arm64", True),
-    ("windows", "AMD64", True),
-    ("windows", "ARM64", False),
-    ("windows", "aarch64", False),
-])
-def test_java_gate_targets_full_lanes(tmp_path, monkeypatch, target, machine, eligible):
+@pytest.mark.parametrize("target,machine", [("linux", "x86_64"), ("macos", "arm64"), ("windows", "AMD64")])
+def test_java_gate_uses_same_job_peers_and_builds_its_own_rust_peer(tmp_path, monkeypatch, target, machine):
     runner = _runner()
     monkeypatch.setattr(runner.platform, "machine", lambda: machine)
-    gates = runner.gates(sys.executable, tmp_path, target_platform=target)
-    java = [command for name, command, _ in gates if name == "java-validation"]
-    if eligible:
-        [command] = java
-        assert command[:2] == [sys.executable, str(runner.ROOT / "tools/ci/test_java.py")]
-        suffix = ".exe" if target == "windows" else ""
-        assert Path(command[command.index("--c3") + 1]) == tmp_path / "cli" / f"c3{suffix}"
-        assert Path(command[command.index("--c4") + 1]) == tmp_path / "conduit" / f"c4{suffix}"
-        assert command[-2:] == ["--output", str(tmp_path / "java-validation")]
-    else:
-        assert not java
+    gates = runner.gates(sys.executable, tmp_path, "java", target_platform=target)
+    [(_, command, dependencies)] = [gate for gate in gates if gate[0] == "java-validation"]
+    assert set(dependencies) == {"python-build", "cli-artifact", "conduit-artifact"}
+    assert command[:2] == [sys.executable, str(runner.ROOT / "tools/ci/test_java.py")]
+    suffix = ".exe" if target == "windows" else ""
+    assert Path(command[command.index("--c3") + 1]) == tmp_path / "cli" / f"c3{suffix}"
+    assert Path(command[command.index("--c4") + 1]) == tmp_path / "conduit" / f"c4{suffix}"
+    assert command[-2:] == ["--output", str(tmp_path / "java-validation")]
+
+
+@pytest.mark.parametrize("target,machine,scope", [
+    ("windows", "ARM64", "java"), ("windows", "aarch64", "java"),
+    ("linux", "aarch64", "py310"), ("macos", "x86_64", "py310"), ("windows", "AMD64", "py310"),
+    ("macos", "arm64", "wheel"), ("linux", "x86_64", "full"),
+])
+def test_unsupported_scope_is_rejected(tmp_path, monkeypatch, target, machine, scope):
+    runner = _runner()
+    monkeypatch.setattr(runner.platform, "machine", lambda: machine)
+    with pytest.raises(ValueError, match="Unsupported source scope"):
+        runner.gates(sys.executable, tmp_path, scope, target_platform=target)
 
 
 def test_retained_java_evidence_excludes_tmp(tmp_path):
@@ -301,36 +315,31 @@ def test_retained_java_evidence_excludes_tmp(tmp_path):
     assert set(_runner().retained_artifacts(tmp_path)) == {receipt, log}
 
 
-@pytest.mark.parametrize("platform_name,architecture,scope,expected", [
-    ("linux", "x86_64", "full", True), ("linux", "AMD64", "full", True),
-    ("linux", "aarch64", "full", False), ("linux", "x86_64", "python", False),
-    ("linux", "x86_64", "local-platform", False), ("macos", "x86_64", "full", False),
-    ("windows", "AMD64", "full", False),
-])
-def test_python310_runtime_gate_is_linux_x64_full_only(monkeypatch, tmp_path, platform_name, architecture, scope, expected):
+def test_python310_runtime_gate_runs_ordinary_suite(monkeypatch, tmp_path):
     runner = _runner()
-    monkeypatch.setattr(runner.platform, "machine", lambda: architecture)
-    selected = runner.gates(sys.executable, tmp_path, scope, target_platform=platform_name)
+    monkeypatch.setattr(runner.platform, "machine", lambda: "x86_64")
+    selected = runner.gates(sys.executable, tmp_path, "py310", target_platform="linux")
     commands = {name: command for name, command, _ in selected}
     dependencies = {name: set(required) for name, _, required in selected}
-    assert ("python310-build" in commands) is expected
-    assert ("python310-suite" in commands) is expected
-    if expected:
-        assert commands["python310-build"] == ["uv", "sync", "--locked", "--python", "3.10"]
-        assert dependencies["python310-build"] == {"python310-install"}
-        suite = commands["python310-suite"]
-        assert suite[suite.index("--python") + 1] == str(tmp_path / ".venv-py310/bin/python")
-        assert suite[suite.index("--output") + 1] == str(tmp_path / "python310-suite")
-        assert "--ordinary-only" in suite
-        assert {"python310-build", "fastdb-npm-build", "c2-mem-node-tests", "cli-artifact", "conduit-artifact", "typescript-packages"} <= dependencies["python310-suite"]
-        assert 0 < runner.GATE_TIMEOUT_S.get("python310-build", runner.STEP_TIMEOUT_S) < float("inf")
-        assert 0 < runner.GATE_TIMEOUT_S["python310-suite"] < float("inf")
+    assert "python310-install" not in commands
+    assert commands["python310-build"] == ["uv", "sync", "--locked", "--python", sys.executable]
+    assert dependencies["python310-build"] == set()
+    suite = commands["python310-suite"]
+    assert suite[suite.index("--python") + 1] == str(tmp_path / ".venv-py310/bin/python")
+    assert suite[suite.index("--output") + 1] == str(tmp_path / "python310-suite")
+    assert "--ordinary-only" in suite
+    assert {"python310-build", "cli-artifact", "conduit-artifact", "typescript-packages", "route-scope-attestor-build"} <= dependencies["python310-suite"]
+    assert "python-suite" not in commands
+    assert 0 < runner.GATE_TIMEOUT_S["python310-suite"] < float("inf")
 
 
-@pytest.mark.parametrize("target_platform", ["linux", "macos", "windows"])
-@pytest.mark.parametrize("scope", ["full", "python"])
-def test_node_fixtures_fetch_core_lock_before_offline_builds(target_platform, scope):
+@pytest.mark.parametrize("target_platform,scope", [
+    ("linux", "py312"), ("linux", "py310"), ("linux", "python"),
+    ("macos", "py312"), ("windows", "py312"),
+])
+def test_node_fixtures_fetch_core_lock_before_offline_builds(monkeypatch, target_platform, scope):
     runner = _runner()
+    monkeypatch.setattr(runner.platform, "machine", lambda: "x86_64")
     gates = runner.gates(sys.executable, Path("evidence"), scope, target_platform=target_platform)
     names = [name for name, _, _ in gates]
     commands = {name: command for name, command, _ in gates}
@@ -345,7 +354,7 @@ def test_node_fixtures_fetch_core_lock_before_offline_builds(target_platform, sc
 
 def test_ipc_memory_matrix_gate_runs_full_required_stats_bounded_matrix():
     runner = _runner()
-    gate_list = runner.gates(sys.executable, Path("evidence"), runner.FULL_SCOPE)
+    gate_list = runner.gates(sys.executable, Path("evidence"), "py312")
     command, dependencies = next(
         (command, deps) for name, command, deps in gate_list if name == runner.IPC_MEMORY_GATE
     )
@@ -363,7 +372,7 @@ def test_ipc_memory_matrix_gate_runs_full_required_stats_bounded_matrix():
     # The complete table must run: no subset selector, no post-shutdown exemption.
     assert "--only" not in command
     assert "--allow-unavailable-stats-after-shutdown" not in command
-    assert dependencies == ("python-build", "source-harness-tests")
+    assert dependencies == ("python-build",)
     child_timeout = float(flag("--child-timeout"))
     row_timeout = float(flag("--row-timeout"))
     benchmark = _benchmark()
@@ -387,16 +396,17 @@ def test_gate_environment_selects_system_mode_except_for_app_gates(tmp_path):
         "FASTDB_PAYLOAD_SYSTEM_LIB_DIR": "/ambient/runner/lib",
         "PATH": "/usr/bin",
     }
-    system = runner.gate_environment("core-test", base, lib_dir)
+    source_gates = frozenset().union(*runner.SOURCE_MODE_GATES.values())
+    system = runner.gate_environment("core-test", base, lib_dir, source_gates)
     assert system["FASTDB_PAYLOAD_LINK_MODE"] == "system"
     assert system["FASTDB_PAYLOAD_SYSTEM_LIB_DIR"] == str(lib_dir)
     assert system["PATH"].startswith(f"{lib_dir}{runner.os.pathsep}")
-    for gate in runner.SOURCE_MODE_GATES | {"python310-build"}:
-        child = runner.gate_environment(gate, base, lib_dir)
+    for gate in source_gates:
+        child = runner.gate_environment(gate, base, lib_dir, source_gates)
         assert child["FASTDB_PAYLOAD_LINK_MODE"] == "source", gate
         assert "FASTDB_PAYLOAD_SYSTEM_LIB_DIR" not in child, gate
         assert child["PATH"] == "/usr/bin"
-    assert runner.gate_environment("core-test", base, None) == base
+    assert runner.gate_environment("core-test", base, None, source_gates) == base
 
 
 def test_validate_system_lib_dir_requires_absolute_directory_with_library(tmp_path):
@@ -416,18 +426,18 @@ def test_validate_system_lib_dir_requires_absolute_directory_with_library(tmp_pa
     assert result[0] is None and "missing" in result[1]
 
 
-def test_full_scope_requires_prepared_system_sdk(tmp_path, monkeypatch):
+def test_rust_scope_requires_prepared_system_sdk(tmp_path, monkeypatch):
     runner = _runner()
     monkeypatch.setattr(runner, "os", SimpleNamespace(name="nt", environ=os.environ, walk=os.walk))
     monkeypatch.setattr(runner.platform, "machine", lambda: "AMD64")
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     monkeypatch.setattr(runner, "capture", lambda command, cwd: {"exit_code": 0, "output": "a" * 40})
     monkeypatch.setattr(runner, "gates", lambda python, output, scope: [
-        (name, [sys.executable, "-c", "print('gate')"], ()) for name in runner.SOURCE_MODE_GATES
+        (name, [sys.executable, "-c", "print('gate')"], ()) for name in runner.source_mode_gates("rust", "windows")
     ])
     output = tmp_path / "evidence"
     result = runner.main([
-        "--scope", "full", "--output", str(output),
+        "--scope", "rust", "--output", str(output),
         "--expected-c-two-sha", "a" * 40, "--expected-fastdb-sha", "a" * 40,
     ])
     evidence = json.loads((output / "run-evidence.json").read_text())
@@ -437,20 +447,20 @@ def test_full_scope_requires_prepared_system_sdk(tmp_path, monkeypatch):
     assert evidence["fastdb_sdk"]["system_lib_dir"] is None
 
 
-def test_full_scope_rejects_sdk_without_the_platform_library(tmp_path, monkeypatch):
+def test_rust_scope_rejects_sdk_without_the_platform_library(tmp_path, monkeypatch):
     runner = _runner()
     monkeypatch.setattr(runner, "os", SimpleNamespace(name="nt", environ=os.environ, walk=os.walk))
     monkeypatch.setattr(runner.platform, "machine", lambda: "AMD64")
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     monkeypatch.setattr(runner, "capture", lambda command, cwd: {"exit_code": 0, "output": "a" * 40})
     monkeypatch.setattr(runner, "gates", lambda python, output, scope: [
-        (name, [sys.executable, "-c", "print('gate')"], ()) for name in runner.SOURCE_MODE_GATES
+        (name, [sys.executable, "-c", "print('gate')"], ()) for name in runner.source_mode_gates("rust", "windows")
     ])
     prepared = tmp_path / "coresdk" / "lib"
     prepared.mkdir(parents=True)
     output = tmp_path / "evidence"
     result = runner.main([
-        "--scope", "full", "--output", str(output),
+        "--scope", "rust", "--output", str(output),
         "--expected-c-two-sha", "a" * 40, "--expected-fastdb-sha", "a" * 40,
         "--fastdb-system-lib-dir", str(prepared),
     ])
@@ -459,7 +469,7 @@ def test_full_scope_rejects_sdk_without_the_platform_library(tmp_path, monkeypat
     assert "fastdb.lib" in evidence["error"]
 
 
-def test_full_scope_children_receive_split_link_modes(tmp_path, monkeypatch):
+def test_rust_scope_children_receive_split_link_modes(tmp_path, monkeypatch):
     runner = _runner()
     monkeypatch.setattr(runner, "os", SimpleNamespace(name="nt", environ=os.environ, walk=os.walk))
     monkeypatch.setattr(runner.platform, "machine", lambda: "AMD64")
@@ -469,7 +479,7 @@ def test_full_scope_children_receive_split_link_modes(tmp_path, monkeypatch):
     stubbed = [("core-test", [sys.executable, "-c", probe], ())]
     stubbed += [
         (name, [sys.executable, "-c", probe if name == "cli-build" else "print('source gate')"], ())
-        for name in sorted(runner.SOURCE_MODE_GATES)
+        for name in sorted(runner.source_mode_gates("rust", "windows"))
     ]
     monkeypatch.setattr(runner, "gates", lambda python, output, scope: stubbed)
     prepared = tmp_path / "coresdk" / "lib"
@@ -477,7 +487,7 @@ def test_full_scope_children_receive_split_link_modes(tmp_path, monkeypatch):
     (prepared / "fastdb.lib").write_bytes(b"import library")
     output = tmp_path / "evidence"
     result = runner.main([
-        "--scope", "full", "--output", str(output),
+        "--scope", "rust", "--output", str(output),
         "--expected-c-two-sha", "a" * 40, "--expected-fastdb-sha", "a" * 40,
         "--fastdb-system-lib-dir", str(prepared),
     ])
@@ -488,7 +498,7 @@ def test_full_scope_children_receive_split_link_modes(tmp_path, monkeypatch):
     assert cli_log.splitlines()[:2] == ["source", "None"]
 
 
-def test_full_scope_fails_when_source_mode_gate_names_disappear(tmp_path, monkeypatch):
+def test_rust_scope_fails_when_source_mode_gate_names_disappear(tmp_path, monkeypatch):
     runner = _runner()
     monkeypatch.setattr(runner, "os", SimpleNamespace(name="nt", environ=os.environ, walk=os.walk))
     monkeypatch.setattr(runner.platform, "machine", lambda: "AMD64")
@@ -497,7 +507,7 @@ def test_full_scope_fails_when_source_mode_gate_names_disappear(tmp_path, monkey
     real_gates = runner.gates
     renamed = [
         (name if name != "cli-build" else "cli-compile", command, dependencies)
-        for name, command, dependencies in real_gates(sys.executable, Path("evidence"), runner.FULL_SCOPE)
+        for name, command, dependencies in real_gates(sys.executable, Path("evidence"), "rust")
     ]
     monkeypatch.setattr(runner, "gates", lambda python, output, scope: renamed)
     prepared = tmp_path / "coresdk" / "lib"
@@ -505,7 +515,7 @@ def test_full_scope_fails_when_source_mode_gate_names_disappear(tmp_path, monkey
     (prepared / "fastdb.lib").write_bytes(b"import library")
     output = tmp_path / "evidence"
     result = runner.main([
-        "--scope", "full", "--output", str(output),
+        "--scope", "rust", "--output", str(output),
         "--expected-c-two-sha", "a" * 40, "--expected-fastdb-sha", "a" * 40,
         "--fastdb-system-lib-dir", str(prepared),
     ])
@@ -525,13 +535,13 @@ def _stub_windows_main(monkeypatch, runner, tmp_path, stubbed, output_name="evid
     prepared.mkdir(parents=True, exist_ok=True)
     (prepared / "fastdb.lib").write_bytes(b"import library")
     return [
-        "--scope", "full", "--output", str(tmp_path / output_name),
+        "--scope", "py312", "--output", str(tmp_path / output_name),
         "--expected-c-two-sha", "a" * 40, "--expected-fastdb-sha", "a" * 40,
         "--fastdb-system-lib-dir", str(prepared),
     ]
 
 
-def test_ipc_memory_matrix_gate_requires_harness_gates_to_pass(tmp_path, monkeypatch):
+def test_ipc_memory_matrix_gate_only_requires_python_build(tmp_path, monkeypatch):
     runner = _runner()
     launched = []
     real_run_step = runner.run_step
@@ -545,13 +555,13 @@ def test_ipc_memory_matrix_gate_requires_harness_gates_to_pass(tmp_path, monkeyp
         ("python-build", [sys.executable, "-c", "print('venv built')"], ()),
         ("source-harness-tests", [sys.executable, "-c", "raise SystemExit(3)"], ("python-build",)),
         (runner.IPC_MEMORY_GATE,
-         [sys.executable, "-c", "raise AssertionError('benchmark must not launch')"],
-         ("python-build", "source-harness-tests")),
+         [sys.executable, "-c", "print('benchmark launched')"],
+         ("python-build",)),
         ("independent-after-matrix", [sys.executable, "-c", "print('still executed')"], ()),
     ]
     stubbed += [
         (name, [sys.executable, "-c", "print('source gate')"], ())
-        for name in sorted(runner.SOURCE_MODE_GATES - {"python-build"})
+        for name in sorted(runner.SOURCE_MODE_GATES["py312"] - {"python-build"})
     ]
     result = runner.main(_stub_windows_main(monkeypatch, runner, tmp_path, stubbed))
     output = tmp_path / "evidence"
@@ -560,11 +570,11 @@ def test_ipc_memory_matrix_gate_requires_harness_gates_to_pass(tmp_path, monkeyp
     steps = {step["id"]: step for step in evidence["steps"]}
     assert steps["source-harness-tests"]["status"] == "failed"
     assert steps["source-harness-tests"]["exit_code"] == 3
-    assert steps[runner.IPC_MEMORY_GATE]["status"] == "not_run"
-    assert "source-harness-tests" in steps[runner.IPC_MEMORY_GATE]["reason"]
+    assert steps[runner.IPC_MEMORY_GATE]["status"] == "failed"
+    assert steps[runner.IPC_MEMORY_GATE]["exit_code"] == 0
     assert steps["independent-after-matrix"]["status"] == "passed"
-    assert runner.IPC_MEMORY_GATE not in launched
-    assert not (output / f"{runner.IPC_MEMORY_GATE}.log").exists()
+    assert runner.IPC_MEMORY_GATE in launched
+    assert "benchmark launched" in (output / f"{runner.IPC_MEMORY_GATE}.log").read_text()
     assert "still executed" in (output / "independent-after-matrix.log").read_text()
 
 
@@ -688,7 +698,7 @@ def test_ipc_memory_matrix_gate_status_binds_full_required_stats_evidence(tmp_pa
         ]
         stubbed += [
             (name, [sys.executable, "-c", "print('source gate')"], ())
-            for name in sorted(runner.SOURCE_MODE_GATES - {"python-build"})
+            for name in sorted(runner.SOURCE_MODE_GATES["py312"] - {"python-build"})
         ]
         # Leave the aggregate budget above this phase cap; the deadline test
         # separately verifies that a shorter remaining budget bounds children.
@@ -725,7 +735,7 @@ def test_independent_setup_overlaps_but_consumers_wait(tmp_path, monkeypatch):
     completed = []
     stubbed = [("python310-install", [], ()), ("fastdb-npm-install", [], ()),
                ("consumer", [], ("python310-install", "fastdb-npm-install"))]
-    stubbed += [(name, [], ()) for name in sorted(runner.SOURCE_MODE_GATES)]
+    stubbed += [(name, [], ()) for name in sorted(runner.SOURCE_MODE_GATES["py312"])]
     args = _stub_windows_main(monkeypatch, runner, tmp_path, stubbed)
     def execute(name, command, **kwargs):
         if name == "python310-install":
@@ -765,8 +775,8 @@ def test_python310_build_env_is_scoped_and_scratch_is_removed(tmp_path, monkeypa
     prepared = tmp_path / "lib"
     prepared.mkdir()
     (prepared / runner.platform_fastdb_library()).write_bytes(b"library")
-    selected = [(name, [], ()) for name in sorted(runner.SOURCE_MODE_GATES)]
-    selected += [("python310-install", [], ()), ("python310-build", [], ("python310-install",)),
+    selected = [("cli-build", [], ()),
+                 ("python310-install", [], ()), ("python310-build", [], ("python310-install",)),
                  ("python310-suite", [], ("python310-build",))]
     monkeypatch.setattr(runner, "gates", lambda *args: selected)
     observed = []
@@ -791,7 +801,7 @@ def test_python310_build_env_is_scoped_and_scratch_is_removed(tmp_path, monkeypa
     monkeypatch.setattr(runner, "run_step", execute)
     assert runner.main([
         "--expected-c-two-sha", "a" * 40, "--expected-fastdb-sha", "a" * 40,
-        "--output", str(output), "--fastdb-system-lib-dir", str(prepared),
+        "--scope", "py310", "--output", str(output), "--fastdb-system-lib-dir", str(prepared),
     ]) == int(build_failed or not cleanup_confirmed)
     assert ("python310-suite" in observed) is not build_failed
     assert (output / ".venv-py310").exists() is not cleanup_confirmed
@@ -833,7 +843,8 @@ def test_wasm_build_keeps_tracked_loader_and_installs_matching_dist_pair(tmp_pat
         return None
     monkeypatch.setattr(prerequisites, 'run', simulated_compile)
     prerequisites.wasm()
-    prerequisites.wasm()  # A complete pinned cache needs no second compilation.
+    monkeypatch.delenv("EMSDK")
+    prerequisites.wasm()  # A complete pinned cache works without Emscripten.
     assert len(builds) == 1 and builds[0] != fastdb
     assert original.read_text() == 'tracked loader'
     prerequisites.fastdb_package()

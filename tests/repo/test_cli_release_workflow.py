@@ -68,43 +68,44 @@ def test_candidate_conduit_builds_locked_native_artifacts_without_fastdb_setup()
     }
     assert all("cargo build --locked --manifest-path " in step["run"] for step in builds)
     assert all("conduit/Cargo.toml --release --target " in step["run"] for step in builds)
-    assert all(marker not in text for marker in ("FASTDB_", "cmake", "setup-cpp-cache", "report-cpp-cache"))
+    assert all(marker not in text for marker in ("FASTDB_", "cmake"))
     upload = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
     assert upload["with"] == {"name": "rc-conduit-${{ inputs.target }}", "path": "conduit-dist/"}
 
 
-@pytest.mark.parametrize("changed", ["version", "executable", "LIBDIR", "LDLIBRARY", "LIBRARY", "SOABI"])
-def test_cargo_cache_identity_tracks_the_actual_python(changed, tmp_path, monkeypatch):
-    import subprocess
-    import sys
-    import sysconfig
-    from types import SimpleNamespace
-
+def test_cargo_cache_uses_stable_toolchain_and_dependency_inputs():
     workflow = yaml.load((_repo_root() / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
-    steps = workflow["jobs"]["source"]["steps"]
-    script = next(step["run"] for step in steps if step.get("id") == "cargo_identity")
-    script = script.split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
-    cache = next(step["with"] for step in steps if step.get("id") == "cargo_cache")
-    assert "steps.cargo_identity.outputs.key" in cache["key"]
-    assert all("steps.cargo_identity.outputs.key" in key for key in cache["restore-keys"].splitlines())
-    output = tmp_path / "identity"
-    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: b"fixed rustc")
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=b"fixed cc"))
-    configuration = {name: "original" for name in ("LIBDIR", "LDLIBRARY", "LIBRARY", "SOABI")}
-    monkeypatch.setattr(sysconfig, "get_config_var", configuration.get)
+    job = workflow["jobs"]["source"]
+    steps = job["steps"]
+    restore = next(step for step in steps if step.get("id") == "cargo_cache")
+    save = next(step for step in steps if step.get("uses") == "actions/cache/save@v6"
+                and "cargo_cache" in step["with"]["key"])
+    assert restore["uses"] == "actions/cache/restore@v6"
+    assert restore["with"]["path"] == save["with"]["path"]
+    assert set(restore["with"]["path"].splitlines()) == {
+        "~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db",
+    }
+    key = restore["with"]["key"]
+    assert all(token in key for token in ("runner.os", "Cargo.lock", "FASTDB_SOURCE_SHA"))
+    assert all(token not in key for token in ("ci.yml", "source_validation.py", "matrix.scope", "runner.arch", "cargo_identity"))
+    assert "runner.os" in restore["with"]["restore-keys"]
+    assert save["if"] == "steps.cargo_budget.outputs.save == 'true'"
+    budget = next(step for step in steps if step.get("id") == "cargo_budget")
+    assert "env.SAVE_CARGO_CACHE == 'true'" in budget["if"]
+    assert all(manifest in budget["run"] for manifest in (
+        "core/Cargo.toml", "sdk/rust/Cargo.toml", "cli/Cargo.toml",
+        "conduit/Cargo.toml", "sdk/python/native/Cargo.toml", "sdk/java/native/Cargo.toml",
+    ))
+    assert all(token in job["env"]["SAVE_CARGO_CACHE"] for token in (
+        "world-in-progress/c-two", "refs/heads/main", "push", "workflow_dispatch", "rust", "windows-11-arm",
+    ))
+    assert "py312" in job["env"]["SAVE_WASM_CACHE"]
+    conduit_action = yaml.load(
+        (_repo_root() / ".github/actions/candidate-conduit/action.yml").read_text(), Loader=yaml.BaseLoader,
+    )
+    rust_cache = next(step for step in conduit_action["runs"]["steps"] if step.get("uses") == "Swatinem/rust-cache@v2")
+    assert rust_cache["with"]["cache-targets"] == "false"
 
-    def fingerprint():
-        exec(script, {})
-        return output.read_text().splitlines()[-1]
-
-    original = fingerprint()
-    assert fingerprint() == original
-    if changed in ("version", "executable"):
-        monkeypatch.setattr(sys, changed, getattr(sys, changed) + "-changed")
-    else:
-        configuration[changed] = "changed"
-    assert fingerprint() != original
 
 
 def test_cli_release_accepts_explicit_manual_candidate_inputs():
@@ -285,13 +286,15 @@ def test_ci_runs_cli_rust_tests():
 
     for platform in ("linux", "macos", "windows"):
         commands = {name: command for name, command, _ in gates(
-            "python", Path("."), "full", target_platform=platform)}
+            "python", Path("."), "rust", target_platform=platform)}
         for name, manifest in (("cli-test", "cli/Cargo.toml"),
                                ("core-test", "core/Cargo.toml")):
             assert commands[name][:2] == ["cargo", "test"]
             assert commands[name][commands[name].index("--manifest-path") + 1] == manifest
             assert "--exclude" not in commands[name]
-        assert commands['python-native-test'][1:] == ['tools/dev/test_native.py']
+        python = dict((name, command) for name, command, _ in gates(
+            "python", Path("."), "py312", target_platform=platform))
+        assert python["python-native-test"][1:] == ["tools/dev/test_native.py"]
 
 
 def test_ci_validates_source_on_pr_merge_group_and_main_push():
@@ -310,10 +313,25 @@ def test_ci_validates_source_on_pr_merge_group_and_main_push():
     assert spec is not None and spec.loader is not None
     source_evidence = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(source_evidence)
-    for label in source_evidence.FULL_LANES:
-        assert f"os: {label}," in ci_text
-    assert "3.12" in ci_text
-    assert "3.14t" in ci_text
+    workflow = yaml.load(ci_text, Loader=yaml.BaseLoader)
+    source = workflow["jobs"]["source"]
+    assert source["name"] == "source (${{ matrix.os }}, py${{ matrix.python }}, ${{ matrix.scope }})"
+    matrix = source["strategy"]["matrix"]["include"]
+    assert len(matrix) == 15
+    assert {os: sum(row["os"] == os for row in matrix) for os in {row["os"] for row in matrix}} == {
+        "ubuntu-24.04": 5, "macos-15": 3, "windows-2025": 4, "windows-11-arm": 3,
+    }
+    assert {
+        f"source ({row['os']}, py{row['python']}, {row['scope']})":
+        f"source-{row['os']}-py{row['python']}-{row['scope']}"
+        for row in matrix
+    } == source_evidence.SOURCE_JOBS
+    steps = source["steps"]
+    wasm = next(step for step in steps if step.get("id") == "wasm_cache")
+    emsdk = next(step for step in steps if step.get("id") == "emsdk_cache")
+    assert steps.index(wasm) < steps.index(emsdk)
+    assert wasm["with"]["key"].startswith("source-fastdb-wasm-v2-")
+    assert "steps.wasm_cache.outputs.cache-hit != 'true'" in emsdk["if"]
 
 
 def test_ci_keeps_workflow_policy_tests_lightweight():
@@ -334,7 +352,7 @@ def test_ci_keeps_workflow_policy_tests_lightweight():
     from tools.ci.source_validation import gates
 
     commands = {name: command for name, command, _ in gates(
-        "python", Path("."), "full", target_platform="linux")}
+        "python", Path("."), "py312", target_platform="linux")}
     assert any(argument.endswith("tools/dev/test_python.py")
                for argument in commands["python-suite"])
 

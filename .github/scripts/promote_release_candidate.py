@@ -1348,9 +1348,11 @@ def write_promotion_summary(path: Path, plan: dict[str, Any]) -> None:
         summary.write(f"Source Validation: {evidence['run_url']} ({evidence['event']})\n\n")
         summary.write(f"Tested commit: `{evidence['tested_sha']}`; tree: `{evidence['tree_sha']}`\n\n")
         summary.write(f"Action: **{group['action']}**\n\n")
-        summary.write("| Required job | Attempt |\n| --- | --- |\n")
+        summary.write("| Required job | Attempt | Source artifact |\n| --- | --- | --- |\n")
         for name, attempt in sorted(evidence["job_attempts"].items()):
-            summary.write(f"| {name} | {attempt} |\n")
+            artifact = evidence["artifacts"].get(name)
+            artifact_name = artifact["name"] if artifact else ""
+            summary.write(f"| {name} | {attempt} | {artifact_name} |\n")
         summary.write("\n| File | Disposition | SHA-256 |\n| --- | --- | --- |\n")
         for entry in entries:
             summary.write(f"| {entry['name']} | {entry['disposition']} | `{entry['sha256']}` |\n")

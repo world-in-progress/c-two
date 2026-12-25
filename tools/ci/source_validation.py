@@ -23,22 +23,23 @@ from typing import Any, Sequence
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCAL_PLATFORM_SCOPE = "local-platform"
-FULL_SCOPE = "full"
 PYTHON_SCOPE = "python"
-SCOPES = (LOCAL_PLATFORM_SCOPE, FULL_SCOPE, PYTHON_SCOPE)
+SCOPES = (LOCAL_PLATFORM_SCOPE, "rust", "py312", "py310", "java", "wheel", PYTHON_SCOPE)
+SYSTEM_SDK_SCOPES = frozenset({"rust", "py312", "py310", "java", PYTHON_SCOPE})
 Gate = tuple[str, list[str], tuple[str, ...]]
 FASTDB_LINK_MODE_ENV = "FASTDB_PAYLOAD_LINK_MODE"
 FASTDB_SYSTEM_LIB_DIR_ENV = "FASTDB_PAYLOAD_SYSTEM_LIB_DIR"
-# Deployable applications link FastDB statically through their fastdb-sys Git
-# patches, so every gate that builds or tests one of them must replace the base
-# system-mode environment with explicit source link mode.
-SOURCE_MODE_GATES = frozenset({
-    "cli-build",
-    "cli-test",
-    "python-native-test",
-    "python-wheel-build",
-    "python-build",
-})
+# These deployable workspaces statically link FastDB through their Git patches.
+# The remaining consumers of FastDB use the prepared system CoreSDK.
+SOURCE_MODE_GATES = {
+    LOCAL_PLATFORM_SCOPE: frozenset(),
+    "rust": frozenset({"cli-build", "cli-test", "python-wheel-build"}),
+    "py312": frozenset({"cli-build", "python-build", "python-native-test"}),
+    "py310": frozenset({"cli-build", "python310-build"}),
+    "java": frozenset({"cli-build", "python-build"}),
+    "wheel": frozenset({"python-wheel-build"}),
+    PYTHON_SCOPE: frozenset({"cli-build", "cli-test", "python-build", "python-native-test"}),
+}
 IPC_MEMORY_GATE = "ipc-memory-matrix"
 IPC_MEMORY_EVIDENCE_DIR = "ipc-memory-matrix"
 IPC_MEMORY_BENCHMARK = ROOT / "tools/benchmarks/ipc_memory.py"
@@ -51,6 +52,13 @@ STEP_TIMEOUT_S = 1200
 # bounded above the summed row budget (9 x 300 s) plus startup margin instead
 # of by the single-command default.
 IPC_MEMORY_STEP_TIMEOUT_S = 3600
+def source_mode_gates(scope: str, target_platform: str) -> frozenset[str]:
+    required = SOURCE_MODE_GATES[scope]
+    if scope == "rust" and target_platform != "linux":
+        return required - {"python-wheel-build"}
+    return required
+
+
 GATE_TIMEOUT_S = {
     IPC_MEMORY_GATE: IPC_MEMORY_STEP_TIMEOUT_S,
     "python-suite": 7200,
@@ -336,31 +344,28 @@ def source_mode_environment(base: dict[str, str]) -> dict[str, str]:
     environment = dict(base)
     environment[FASTDB_LINK_MODE_ENV] = "source"
     environment.pop(FASTDB_SYSTEM_LIB_DIR_ENV, None)
-    # CMake compiler launchers work with Ninja on MSVC. Keep this setting
-    # scoped to Rust app gates, separate from Python dependency builds.
+    # Use Ninja on MSVC for the statically linked app workspaces.
     if os.name == "nt":
         environment["CMAKE_GENERATOR"] = "Ninja"
     return environment
 
 
 def gate_environment(
-    name: str, base: dict[str, str], system_lib_dir: Path | None
+    name: str, base: dict[str, str], system_lib_dir: Path | None, source_gates: frozenset[str]
 ) -> dict[str, str]:
-    if system_lib_dir is None:
-        return dict(base)
-    if name in SOURCE_MODE_GATES or name == "python310-build":
+    if name in source_gates:
         environment = source_mode_environment(base)
         if name == "python-native-test":
             environment["PYO3_PYTHON"] = str(ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
         return environment
-    return system_mode_environment(base, system_lib_dir)
+    return system_mode_environment(base, system_lib_dir) if system_lib_dir is not None else dict(base)
 
 
 def source_platform() -> str:
     return "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
 
 
-def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform: str | None = None) -> list[Gate]:
+def gates(python: str, output: Path, scope: str, *, target_platform: str | None = None) -> list[Gate]:
     target_platform = target_platform or source_platform()
     if target_platform not in {"linux", "macos", "windows"}:
         raise ValueError(f"Unsupported source platform: {target_platform}")
@@ -391,8 +396,14 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
                       "-p", "c2-config", "-p", "c2-error", "-p", "c2-local-security", "-p", "c2-local",
                       "-p", "c2-mem", "-p", "c2-mem-ffi", "-p", "c2-wire",
                       "-p", "c2-ipc", "-p", "c2-server", "-p", "c2-http", "-p", "c2-mesh", "-p", "c2-core"), *windows_identity]
-    if scope not in {FULL_SCOPE, PYTHON_SCOPE}:
-        raise ValueError(f"Unknown native gate scope: {scope}")
+    is_windows_arm = target_platform == "windows" and platform.machine().lower() in {"arm64", "aarch64"}
+    if (scope not in SCOPES
+            or (scope == "java" and is_windows_arm)
+            or (scope == "py310" and (target_platform != "linux" or platform.machine().lower() not in {"x86_64", "amd64"}))
+            or (scope == "wheel" and target_platform != "windows")):
+        raise ValueError(f"Unsupported source scope {scope!r} on {target_platform}/{platform.machine()}")
+
+    test_applications = scope in {"rust", PYTHON_SCOPE}
     fastdb_typescript = "../fastdb/ts/fastdb4ts"
     c2_mem_typescript = "core/foundation/c2-mem-ffi/bindings/typescript"
     selected = [
@@ -412,10 +423,10 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
         ("c2-mem-build", ["node", f"{c2_mem_typescript}/scripts/build-runtime.mjs"], ("c2-mem-npm-install", "core-dependencies")),
         ("c2-mem-node-tests", npm_command("test", "--ignore-scripts", "--prefix", c2_mem_typescript), ("c2-mem-build",)),
         ("c2-mem-node-package", npm_command("run", "pack:check", "--prefix", c2_mem_typescript, "--", "--prepared"), ("c2-mem-build",)),
-        cargo("fastdb-rust-test", "../fastdb/bindings/rust/Cargo.toml", "--workspace", "--all-features"),
         ("core-check", ["cargo", "check", "--locked", "--manifest-path", "core/Cargo.toml", "--workspace", "--all-targets"], ()),
         # This subsumes the focused local-platform gate and integration targets.
-        cargo("core-test", "core/Cargo.toml", "--workspace", "--no-fail-fast"),
+        ("core-test", ["cargo", "test", "--locked", "--manifest-path", "core/Cargo.toml", "--workspace", "--no-fail-fast"],
+         ("fastdb-npm-install", "c2-mem-npm-install")),
         ("cli-build", ["cargo", "build", "--locked", "--manifest-path", "cli/Cargo.toml", "--bins"], ()),
         ("route-scope-attestor-build", [python, str(ROOT / "tools/dev/build_route_scope_attestor.py")], ("core-dependencies",)),
         cargo("cli-test", "cli/Cargo.toml"),
@@ -427,7 +438,7 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
                           "target = Path(sys.argv[2]); target.parent.mkdir(parents=True, exist_ok=True); "
                           "shutil.copy2(sys.argv[1], target)",
                           str(ROOT / "core/target/debug" / executable), str(retained_cli)],
-         ("cli-test",)),
+         ("cli-test" if test_applications else "cli-build",)),
         ("cli-smoke", [python, "-c",
                        "from pathlib import Path; import os, subprocess, sys, sysconfig; "
                        "sys.path.insert(0, str(Path.cwd())); "
@@ -444,7 +455,7 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
                               "target = Path(sys.argv[2]); target.parent.mkdir(parents=True, exist_ok=True); "
                               "shutil.copy2(sys.argv[1], target)",
                               str(ROOT / "core/target/debug" / conduit_executable), str(retained_conduit)],
-         ("conduit-test",)),
+         ("conduit-test" if test_applications else "conduit-build",)),
         ("conduit-smoke", [python, "-c",
                             "import subprocess,sys; [subprocess.run([sys.argv[1],*args],check=True) for args in "
                             "[ ['--version'], ['--help'], ['relay','--help'], ['bridge','--help'] ]]",
@@ -472,22 +483,18 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
         ("python-build", ["uv", "sync", "--locked", "--python", python], ()),
         ("python-native-test", [str(venv_python), "tools/dev/test_native.py"], ("python-build",)),
         ("source-harness-tests", ["uv", "run", "--no-sync", "pytest",
-                                   "tests/repo/test_source_validation.py", "tests/repo/test_windows_wheel_smoke.py",
-                                   "tests/repo/test_ipc_memory_benchmark.py", "tests/repo/test_install_c3_powershell.py",
+                                   "tests/repo/test_windows_wheel_smoke.py", "tests/repo/test_install_c3_powershell.py",
                                    "tests/repo/test_install_c4_powershell.py",
                                    "-q", "--timeout=30", f"--junitxml={output / 'source-harness-tests.xml'}"],
          ("python-build", "cli-artifact", "conduit-artifact")),
-        # The matrix spawns real worker processes, so launch it only after the
-        # harness tests proved the worker-dispatch protections and python-build
-        # established the venv the driver passes to every child through its
-        # default --python (sys.executable). Evidence lands under the run
-        # output directory so the artifact manifest hashes bind it.
+        # The matrix launches workers using the venv established by python-build.
+        # The artifact manifest binds the matrix evidence to this run.
         (IPC_MEMORY_GATE, ["uv", "run", "--no-sync", "python", str(IPC_MEMORY_BENCHMARK),
                            "--mode", "matrix", "--output-dir", str(output / IPC_MEMORY_EVIDENCE_DIR),
                            "--memory-stats", "--require-memory-stats",
                            "--child-timeout", str(IPC_MEMORY_CHILD_TIMEOUT_S),
                            "--row-timeout", str(IPC_MEMORY_ROW_TIMEOUT_S)],
-         ("python-build", "source-harness-tests")),
+         ("python-build",)),
         ("typescript-packages", [python, str(ROOT / "tools/ci/source_prerequisites.py"), "packages", "--output", str(output / "npm")],
          ("fastdb-npm-build", "c2-mem-node-tests", "c2-mem-node-package")),
         ("python-suite", [python, str(ROOT / "tools/dev/test_python.py"),
@@ -499,36 +506,55 @@ def gates(python: str, output: Path, scope: str = FULL_SCOPE, *, target_platform
                           "--typescript-package", str(output / "npm/typescript.tgz")],
          ("python-build", "fastdb-npm-build", "c2-mem-node-tests", "cli-artifact", "conduit-artifact", "python310-install", "typescript-packages", "route-scope-attestor-build")),
     ]
-    if target_platform != "windows":
-        selected = [gate for gate in selected if gate[0] != "windows-standard-user-consumer"]
-    if scope == FULL_SCOPE:
-        selected.extend(windows_identity)
-        if not (target_platform == "windows" and platform.machine().lower() in {"arm64", "aarch64"}):
-            selected.append(
-                ("java-validation", [python, str(ROOT / "tools/ci/test_java.py"),
-                                     "--python", str(venv_python), "--c3", str(retained_cli), "--c4", str(retained_conduit),
-                                     "--output", str(output / "java-validation")],
-                 ("python-build", "cli-artifact", "conduit-artifact", "rust-sdk-test"))
-            )
-        if target_platform == "linux" and platform.machine().lower() in {"x86_64", "amd64"}:
-            python310 = output / ".venv-py310" / "bin/python"
-            selected.extend([
-                ("python310-build", ["uv", "sync", "--locked", "--python", "3.10"], ("python310-install",)),
-                ("python310-suite", [python, str(ROOT / "tools/dev/test_python.py"),
-                                     "--python", str(python310), "--c3", str(retained_cli), "--c4", str(retained_conduit),
-                                     "--route-scope-attestor", str(attestor),
-                                     "--ordinary-only", "--workers", "2", "--output", str(output / "python310-suite"),
-                                     "--fastdb-package", str(output / "npm/fastdb4ts.tgz"),
-                                     "--c2-mem-package", str(output / "npm/c2-mem-ffi.tgz"),
-                                     "--typescript-package", str(output / "npm/typescript.tgz")],
-                 ("python310-build", "fastdb-npm-build", "c2-mem-node-tests", "cli-artifact", "conduit-artifact", "typescript-packages", "route-scope-attestor-build")),
-            ])
-    if scope == PYTHON_SCOPE:
-        omitted = {"fastdb-rust-test", "core-check", "core-test", "rust-sdk-test",
-                   "fastdb-wheel-build", "python-wheel-build", "wheel-consumer",
-                   "windows-standard-user-consumer", "source-harness-tests", IPC_MEMORY_GATE}
-        selected = [gate for gate in selected if gate[0] not in omitted]
-    return selected
+    app_artifacts = {"cli-build", "cli-artifact", "conduit-build", "conduit-artifact"}
+    app_smokes = {"cli-smoke", "conduit-smoke"}
+    app_tests = {"cli-test", "conduit-test"}
+    node_install = {"fastdb-npm-install", "c2-mem-npm-install"}
+    node_gates = node_install | {
+        "fastdb-wasm-build", "fastdb-npm-build", "core-dependencies", "c2-mem-build",
+        "c2-mem-node-tests", "c2-mem-node-package", "typescript-packages",
+    }
+    python_gates = node_gates | app_artifacts | {"python310-install", "route-scope-attestor-build"}
+    wheel_gates = {"fastdb-wheel-build", "python-wheel-build", "wheel-consumer"}
+
+    if scope == "rust":
+        included = app_artifacts | app_smokes | app_tests | node_install | {"core-test", "rust-sdk-test"}
+        if target_platform == "linux":
+            included |= wheel_gates | {"core-check"}
+        return [gate for gate in selected if gate[0] in included] + windows_identity
+    if scope == "wheel":
+        included = wheel_gates | {"conduit-build", "conduit-artifact", "conduit-smoke", "windows-standard-user-consumer"}
+    elif scope == "java":
+        included = app_artifacts | {"python-build", "java-validation"}
+        selected.append(
+            ("java-validation", [python, str(ROOT / "tools/ci/test_java.py"),
+                                 "--python", str(venv_python), "--c3", str(retained_cli), "--c4", str(retained_conduit),
+                                 "--output", str(output / "java-validation")],
+             ("python-build", "cli-artifact", "conduit-artifact"))
+        )
+    elif scope == "py310":
+        included = (python_gates - {"python310-install"}) | {"python310-build", "python310-suite"}
+        python310 = output / ".venv-py310" / "bin/python"
+        selected.extend([
+            ("python310-build", ["uv", "sync", "--locked", "--python", python], ()),
+            ("python310-suite", [python, str(ROOT / "tools/dev/test_python.py"),
+                                 "--python", str(python310), "--c3", str(retained_cli), "--c4", str(retained_conduit),
+                                 "--route-scope-attestor", str(attestor),
+                                 "--ordinary-only", "--workers", "2", "--output", str(output / "python310-suite"),
+                                 "--fastdb-package", str(output / "npm/fastdb4ts.tgz"),
+                                 "--c2-mem-package", str(output / "npm/c2-mem-ffi.tgz"),
+                                 "--typescript-package", str(output / "npm/typescript.tgz")],
+             ("python310-build", "cli-artifact", "conduit-artifact", "typescript-packages", "route-scope-attestor-build")),
+        ])
+    else:
+        included = python_gates | app_smokes | {"python-build", "python-native-test", "python-suite"}
+        if scope == PYTHON_SCOPE:
+            included |= app_tests
+        else:
+            included.add(IPC_MEMORY_GATE)
+            if target_platform == "windows":
+                included.add("source-harness-tests")
+    return [gate for gate in selected if gate[0] in included]
 
 
 
@@ -562,7 +588,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                              "CoreSDK; supplies system link mode to core/RustSDK "
                              "consumer gates while app gates keep source mode")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--scope", choices=SCOPES, default=FULL_SCOPE)
+    parser.add_argument("--scope", choices=SCOPES, required=True)
     parser.add_argument("--timeout", type=float, default=2700,
                         help="aggregate validation budget in seconds; leaves time for CI evidence upload")
     options = parser.parse_args(argv)
@@ -596,25 +622,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     ):
         result = capture(["git", "rev-parse", "HEAD"], path)
         sources[name] = {"expected_sha": expected, "actual_sha": result.get("output"), "verified": result.get("exit_code") == 0 and result.get("output") == expected}
+    target_platform = source_platform()
     selected_gates = gates(sys.executable, output, options.scope)
+    applicable = {name for name, _, _ in selected_gates}
+    source_gates = source_mode_gates(options.scope, target_platform)
     system_lib_dir: Path | None = None
     fastdb_sdk_error: str | None = None
     if options.fastdb_system_lib_dir is not None:
         system_lib_dir, fastdb_sdk_error = validate_system_lib_dir(options.fastdb_system_lib_dir)
-    elif options.scope != LOCAL_PLATFORM_SCOPE:
-        # Core and the Rust SDK consume the registry fastdb-sys package, which
-        # cannot build from source; the full scope is unrunnable without the
-        # prepared system CoreSDK.
+    elif options.scope in SYSTEM_SDK_SCOPES:
         fastdb_sdk_error = (
-            "full scope requires --fastdb-system-lib-dir from "
+            f"{options.scope} scope requires --fastdb-system-lib-dir from "
             ".github/scripts/prepare_fastdb_sdk.py"
         )
-    if options.scope == FULL_SCOPE:
-        unknown_source_gates = sorted(SOURCE_MODE_GATES - {name for name, _, _ in selected_gates})
-        if unknown_source_gates:
-            fastdb_sdk_error = (
-                f"source-mode gate names no longer exist: {', '.join(unknown_source_gates)}"
-            )
+    missing_source_gates = sorted(source_gates - applicable)
+    if missing_source_gates:
+        fastdb_sdk_error = f"source-mode gate names no longer exist: {', '.join(missing_source_gates)}"
     toolchains = {
         "python": [sys.executable, "--version"], "rustc": ["rustc", "-vV"],
         "cargo": ["cargo", "--version"],
@@ -624,11 +647,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if options.scope != LOCAL_PLATFORM_SCOPE:
         toolchains.update({
             "uv": ["uv", "--version"], "cmake": ["cmake", "--version"],
-            "swig": ["swig", "-version"], "node": ["node", "-p", "JSON.stringify({version:process.version,arch:process.arch})"],
-            "npm": npm_command("--version"),
-            "emscripten": [sys.executable, str(Path(os.environ.get("EMSDK", "../emsdk")) / "upstream/emscripten/emcc.py"), "--version"],
+            "swig": ["swig", "-version"],
         })
-    if any(name == "java-validation" for name, _, _ in selected_gates):
+    if "fastdb-npm-install" in applicable:
+        toolchains.update({
+            "node": ["node", "-p", "JSON.stringify({version:process.version,arch:process.arch})"],
+            "npm": npm_command("--version"),
+        })
+    if "fastdb-wasm-build" in applicable and os.environ.get("EMSDK"):
+        toolchains["emscripten"] = [
+            sys.executable, str(Path(os.environ["EMSDK"]) / "upstream/emscripten/emcc.py"), "--version",
+        ]
+    if "java-validation" in applicable:
         toolchains.update({
             "java": ["java", "-version"],
             "javac": ["javac", "-version"],
@@ -644,7 +674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "fastdb_sdk": {
             "system_lib_dir": str(system_lib_dir) if system_lib_dir else None,
             "expected_library": platform_fastdb_library(),
-            "source_mode_gates": sorted((SOURCE_MODE_GATES | {"python310-build"}) & {name for name, _, _ in selected_gates}),
+            "source_mode_gates": sorted(source_gates & applicable),
         },
         "workflow_sha": os.environ.get("C2_WORKFLOW_SHA"),
         "run_id": os.environ.get("GITHUB_RUN_ID"),
@@ -664,7 +694,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if remaining <= 0:
                 return {"id": name, "command": list(command), "status": "not_run",
                         "reason": "aggregate validation deadline exhausted"}
-            child_environment = gate_environment(name, environment, system_lib_dir)
+            child_environment = gate_environment(name, environment, system_lib_dir, source_gates)
             if name == "python310-build":
                 child_environment["UV_PROJECT_ENVIRONMENT"] = str(output / ".venv-py310")
             return run_step(name, command, cwd=ROOT, output=output,
