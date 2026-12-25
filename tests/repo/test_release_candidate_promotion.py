@@ -1206,6 +1206,7 @@ def test_happy_path_github_release_plan(tmp_path: Path, environment) -> None:
         assert _sha(staged.read_bytes()) == asset["sha256"]
     assert plan["source_validation"]["run_id"] == 201
     assert set(plan["source_validation"]["artifacts"]) == set(SOURCE_JOBS)
+    assert plan["source_validation"]["job_attempts"] == dict.fromkeys(REQUIRED_JOBS, 1)
     # Source proof is checked via metadata only; only candidate ZIPs download.
     assert not any("/actions/artifacts/" in path and int(path.split("/actions/artifacts/")[1].split("/")[0]) >= 9000
                    for path in api.paths)

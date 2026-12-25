@@ -126,7 +126,7 @@ Windows `local-platform` 与 `full` 两个 scope 在同一 OS 上重复准备环
 
 活动文档存在过期入口：`AGENTS.md:237` 仍写 Unix `v2.2` 目录，roadmap 开头仍以 0.7.0/0.3.0 为基线并描述尚余发行矩阵。建议让活动规则指向当前配置、生命周期和发布指南，阶段记录与冻结收据仅作为历史索引；保留证据原文。删除历史文档不会减少运行时负担，修复活动入口才能减少误读和重复实现。
 
-依据：Windows gates、Windows workflow、[专项验证](../../.github/workflows/local-endpoint-validation.yml)、[发行候选](../../.github/workflows/release-candidate.yml)、[项目规则](../../AGENTS.md)、[路线图](../design/roadmap.md)。
+依据：Windows gates、Windows workflow、`.github/workflows/local-endpoint-validation.yml`（专项跨 UID 检查已迁入 Source Validation，旧工作流已删除）、[发行候选](../../.github/workflows/release-candidate.yml)、[项目规则](../../AGENTS.md)、[路线图](../design/roadmap.md)。
 
 ## 建议顺序与验收原则
 

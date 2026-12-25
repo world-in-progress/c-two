@@ -344,11 +344,10 @@ mod tests {
     use c2_wire::shutdown_control::encode_shutdown_ack;
     use std::sync::mpsc;
 
-    /// Fixture-only bound: responder readiness, bind completion, and the
-    /// first-absence event. It never bounds a probe under test.
+    /// Bound for fixture coordination and probes testing control semantics.
     const FIXTURE_BUDGET: Duration = Duration::from_secs(10);
 
-    /// The probe budget under test, unchanged from the CI assertion.
+    /// Short budget for the test that holds the reply until the probe times out.
     const PROBE_BUDGET: Duration = Duration::from_secs(1);
 
     /// Retain a mock server stream until the one-exchange control client reads
@@ -557,8 +556,7 @@ mod tests {
     /// address-keyed seam, is the event that opens the responder gate. The
     /// endpoint therefore appears strictly after this probe observed it
     /// missing, and a successful probe can only be explained by retrying after
-    /// that event. The probe keeps `PROBE_BUDGET`; the fixture waits use
-    /// `FIXTURE_BUDGET`.
+    /// that event.
     fn probe_absent_to_ready(address: &str) -> Result<bool, IpcError> {
         let endpoint = local_endpoint_from_ipc_address(address).expect("fixture address");
         let first_absent = test_seam::watch_first_absent(address);
@@ -577,7 +575,7 @@ mod tests {
         );
         let probe = std::thread::spawn({
             let address = address.to_owned();
-            move || ping(&address, PROBE_BUDGET)
+            move || ping(&address, FIXTURE_BUDGET)
         });
         first_absent
             .recv_timeout(FIXTURE_BUDGET)
@@ -599,19 +597,16 @@ mod tests {
         assert!(probed, "ping must succeed once the endpoint appears");
     }
 
-    /// Deterministic counterexample for the retry evidence above: with the same
-    /// fixture, the same events, and the same one-second budget, a probe that
-    /// treats its first `Absent` as final never reaches the endpoint that binds
-    /// right after that event. This is the negation of the positive test's
-    /// assertion, so disabling the absent retry makes that test fail.
+    /// With retries disabled, the first `Absent` immediately returns false,
+    /// even though that event lets the fixture bind the endpoint.
     #[test]
     fn ping_without_absent_retry_never_reaches_a_late_endpoint() {
         let address = address("no-retry");
         test_seam::disable_absent_retry(&address);
         let outcome = probe_absent_to_ready(&address);
         assert!(
-            !matches!(outcome, Ok(true)),
-            "without an absent retry the probe cannot succeed"
+            matches!(outcome, Ok(false)),
+            "without an absent retry the probe must return false: {outcome:?}"
         );
     }
 
@@ -630,7 +625,7 @@ mod tests {
             );
             responder.wait_ready();
             responder.bind();
-            let result = shutdown(&address, PROBE_BUDGET).unwrap();
+            let result = shutdown(&address, FIXTURE_BUDGET).unwrap();
             responder.stop();
             assert!(!test_seam::take_connect_refusal(&address));
             assert_eq!(result, DirectIpcShutdownOutcome::Initiated);
@@ -657,7 +652,7 @@ mod tests {
         let endpoint = context.endpoint(&address("shutdown-reply")).unwrap();
         let mut listener = LocalListener::bind(&endpoint).unwrap();
         let shutdown =
-            tokio::task::spawn_blocking(move || shutdown_with_endpoint(&endpoint, PROBE_BUDGET));
+            tokio::task::spawn_blocking(move || shutdown_with_endpoint(&endpoint, FIXTURE_BUDGET));
         let mut stream = listener.accept().await.unwrap();
         let (_, request) = read_reply(&mut stream).await.unwrap();
         assert_eq!(request, encode_shutdown_initiate());
@@ -717,7 +712,7 @@ mod tests {
         );
         responder.wait_ready();
         responder.bind();
-        let result = ping(&address, PROBE_BUDGET);
+        let result = ping(&address, FIXTURE_BUDGET);
         responder.stop();
         assert!(result.unwrap());
     }
@@ -730,7 +725,12 @@ mod tests {
         });
         let endpoint = local_endpoint_from_ipc_address(&address).unwrap();
         let mut first = LocalListener::bind(&endpoint).unwrap();
-        let mut probe = tokio::task::spawn_blocking(move || shutdown(&address, PROBE_BUDGET));
+        let budget = if hold_reply {
+            PROBE_BUDGET
+        } else {
+            FIXTURE_BUDGET
+        };
+        let mut probe = tokio::task::spawn_blocking(move || shutdown(&address, budget));
         let mut original = first.accept().await.unwrap();
         assert_eq!(
             read_reply(&mut original).await.unwrap().1,

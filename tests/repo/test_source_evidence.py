@@ -87,6 +87,8 @@ def test_same_tree_pr_run_qualifies_including_fork_head(fork):
         "artifacts": {label: {"id": api.artifact(label)["id"], "name": api.artifact(label)["name"],
                                "run_attempt": 1} for label in evidence.SOURCE_JOBS},
     }
+    assert len(selected["artifacts"]) == 12
+    assert set(selected["job_attempts"]) - set(selected["artifacts"]) == {"workflow policy"}
     assert len([p for p in api.paths if "/git/commits/" in p]) == 2
 
 

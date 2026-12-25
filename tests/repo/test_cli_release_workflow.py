@@ -317,9 +317,9 @@ def test_ci_validates_source_on_pr_merge_group_and_main_push():
     source = workflow["jobs"]["source"]
     assert source["name"] == "source (${{ matrix.os }}, py${{ matrix.python }}, ${{ matrix.scope }})"
     matrix = source["strategy"]["matrix"]["include"]
-    assert len(matrix) == 15
+    assert len(matrix) == 12
     assert {os: sum(row["os"] == os for row in matrix) for os in {row["os"] for row in matrix}} == {
-        "ubuntu-24.04": 5, "macos-15": 3, "windows-2025": 4, "windows-11-arm": 3,
+        "ubuntu-24.04": 4, "macos-15": 2, "windows-2025": 3, "windows-11-arm": 3,
     }
     assert {
         f"source ({row['os']}, py{row['python']}, {row['scope']})":
@@ -327,6 +327,17 @@ def test_ci_validates_source_on_pr_merge_group_and_main_push():
         for row in matrix
     } == source_evidence.SOURCE_JOBS
     steps = source["steps"]
+    java = next(step for step in steps if step.get("uses") == "actions/setup-java@v6")
+    assert java["if"] == "matrix.scope == 'py312' && matrix.os != 'windows-11-arm'"
+    node = next(step for step in steps if step.get("uses", "").startswith("actions/setup-node@"))
+    assert node["if"] == "matrix.scope != 'wheel'"
+    shared, cross_user, upload = [
+        next(i for i, step in enumerate(steps) if step.get("name") == name)
+        for name in ("Run shared source validation", "Validate real cross-user endpoint rejection", "Upload source evidence")
+    ]
+    assert shared < cross_user < upload
+    assert steps[cross_user]["if"] == "matrix.scope == 'rust' && runner.os != 'Windows'"
+    assert "!c-two/artifacts/source/java-validation/tmp/**" in steps[upload]["with"]["path"]
     wasm = next(step for step in steps if step.get("id") == "wasm_cache")
     emsdk = next(step for step in steps if step.get("id") == "emsdk_cache")
     assert steps.index(wasm) < steps.index(emsdk)

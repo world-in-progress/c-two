@@ -11,7 +11,7 @@ import pytest
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY))
 
-from tools.local_rc.portable_matrix_receipt import (
+from tools.testing.portable_matrix_receipt import (
     DIRECTIONS,
     EXPECTED_ROW_IDS,
     PAYLOADS,

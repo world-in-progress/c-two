@@ -53,7 +53,7 @@ NODE_FIXTURE = (
 FASTDB_COMMIT = os.environ.get("C2_TYPESCRIPT_FASTDB_SOURCE_SHA", "9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057")
 sys.path.insert(0, str(REPOSITORY))
 
-from tools.local_rc.typescript_receipt import (  # noqa: E402
+from tools.testing.typescript_receipt import (  # noqa: E402
     DIGEST_ROW_ID,
     EXPECTED_ROW_IDS,
     OPAQUE_ROW_ID,

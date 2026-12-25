@@ -72,7 +72,6 @@ class Step:
     command: list[str]
     link_mode: str = 'system'
     cwd: Path = ROOT
-    strict_group: str | None = None
 
 
 def selected_suites(suite: str) -> list[str]:
@@ -176,8 +175,7 @@ def suite_steps(options, root: Path) -> list[Step]:
     result = []
     for name in selected_suites(options.suite):
         command = npm_command(node, 'test', '--prefix', str(TS)) if name == 'node' else commands[name]
-        result.append(Step(name, command, 'source' if name in ('cli', 'native') else 'system', root,
-                           'typescript' if name == 'typescript' else None))
+        result.append(Step(name, command, 'source' if name in ('cli', 'native') else 'system', root))
     return result
 
 
@@ -354,7 +352,7 @@ def check(options, env: dict[str, str]) -> dict:
             c4 = options.c4 or ROOT / ('conduit/target/debug/c4.exe' if os.name == 'nt' else 'conduit/target/debug/c4')
             probe([str(c3), '--version'], env)
             probe([str(c4), '--version'], env)
-            report.setdefault('input_hashes', {}).update({str(c3.resolve()): strict.sha256(c3), str(c4.resolve()): strict.sha256(c4), info['native']: info['native_sha256']})
+            report.setdefault('input_hashes', {}).update({str(c3.resolve()): strict.sha256(c3), str(c4.resolve()): strict.sha256(c4), info['native']: strict.sha256(Path(info['native']))})
             if 'python' in selected:
                 attestor = ROOT / 'core/target/debug' / ('c2-route-scope-attestor.exe' if os.name == 'nt' else 'c2-route-scope-attestor')
                 if not attestor.is_file():
@@ -404,16 +402,6 @@ def execute_steps(steps: list[Step], output: Path, environment: dict[str, str], 
                 stack.enter_context(resource_lease(root))
                 if step.name == 'core':
                     stack.enter_context(resource_lease(root.parent / 'fastdb'))
-            planned = None
-            if step.strict_group:
-                collect = directory.parent / (step.name + '-collection')
-                record = strict.run_step(strict.build_pytest_command(step.command[0], step.strict_group, collect, 1, collect=True),
-                                         collect, strict.stage_environment(env, collect), timeout)
-                if record['status'] != 'passed' or not record['cleanup_confirmed']:
-                    report['steps'].append({'id': step.name + '-collection', **record})
-                    blocked = True
-                    continue
-                planned = strict.collected(collect)
             directory.mkdir()
             started = time.monotonic()
             record = {'id': step.name, 'command': step.command, 'cwd': str(step.cwd), 'link_mode': step.link_mode,
@@ -444,9 +432,9 @@ def execute_steps(steps: list[Step], output: Path, environment: dict[str, str], 
                         if core_fastdb is not None:
                             validate_core_fastdb(core_fastdb_identity(env, root.parent / 'fastdb'), core_fastdb)
                         validate_input_hashes(input_hashes or {})
-                    if planned is not None and record['status'] == 'passed':
-                        strict.validate_execution(directory, planned, 1)
-                        from tools.local_rc.typescript_receipt import load_and_validate_receipt
+                    if step.name == 'typescript' and record['status'] == 'passed':
+                        strict.validate_execution(directory, 1)
+                        from tools.testing.typescript_receipt import load_and_validate_receipt
                         load_and_validate_receipt(directory / 'typescript-real-call-receipt.v4.json', expected_stage='development')
                 except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
                     record['status'] = 'cancelled' if isinstance(error, KeyboardInterrupt) else 'timed_out'

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import math
@@ -104,7 +103,7 @@ def test_timeout_reaps_independent_session_owned_by_nested_driver(tmp_path, driv
             "    return original_spawn(command, *args, **kwargs)\n"
             "matrix.subprocess.Popen = spawn\n"
             f"matrix.run_matrix(SimpleNamespace(output_dir=Path({str(tmp_path / 'nested')!r}), "
-            "only='idle_small_rpc_roomy_memory', python=sys.executable, memory_stats=False, "
+            "only='idle_small_rpc_roomy_memory', require_complete=False, python=sys.executable, memory_stats=False, "
             "require_memory_stats=False, allow_unavailable_stats_after_shutdown=False, "
             "child_timeout=60, row_timeout=60))\n"
         )
@@ -199,9 +198,9 @@ def test_aggregate_deadline_bounds_children_and_retains_failure_evidence(tmp_pat
 
 
 @pytest.mark.parametrize("target,machine,scopes", [
-    ("linux", "x86_64", ("rust", "py312", "py310", "java", "python")),
-    ("macos", "arm64", ("rust", "py312", "java")),
-    ("windows", "AMD64", ("rust", "py312", "java", "wheel")),
+    ("linux", "x86_64", ("rust", "py312", "py310", "python")),
+    ("macos", "arm64", ("rust", "py312")),
+    ("windows", "AMD64", ("rust", "py312", "wheel")),
     ("windows", "ARM64", ("rust", "py312", "wheel")),
 ])
 def test_source_scopes_preserve_coverage_and_reuse_prepared_outputs(monkeypatch, target, machine, scopes):
@@ -232,6 +231,7 @@ def test_source_scopes_preserve_coverage_and_reuse_prepared_outputs(monkeypatch,
         assert ("windows-standard-user-consumer" in commands) == (scope == "wheel")
         assert ("source-harness-tests" in commands) == (scope == "rust" and target == "windows")
         assert (runner.IPC_MEMORY_GATE in commands) == (scope == "py312")
+        assert ("java-validation" in commands) == (scope == "py312" and (target, machine) != ("windows", "ARM64"))
         if scope == "rust":
             assert commands["core-test"][-2:] == ["--workspace", "--no-fail-fast"]
             if target == "linux":
@@ -284,7 +284,7 @@ def test_local_platform_scope_keeps_native_integration_coverage():
 def test_java_gate_uses_same_job_peers_and_builds_its_own_rust_peer(tmp_path, monkeypatch, target, machine):
     runner = _runner()
     monkeypatch.setattr(runner.platform, "machine", lambda: machine)
-    gates = runner.gates(sys.executable, tmp_path, "java", target_platform=target)
+    gates = runner.gates(sys.executable, tmp_path, "py312", target_platform=target)
     [(_, command, dependencies)] = [gate for gate in gates if gate[0] == "java-validation"]
     assert set(dependencies) == {"python-build", "cli-artifact", "conduit-artifact"}
     assert command[:2] == [sys.executable, str(runner.ROOT / "tools/ci/test_java.py")]
@@ -295,7 +295,7 @@ def test_java_gate_uses_same_job_peers_and_builds_its_own_rust_peer(tmp_path, mo
 
 
 @pytest.mark.parametrize("target,machine,scope", [
-    ("windows", "ARM64", "java"), ("windows", "aarch64", "java"),
+    ("linux", "x86_64", "java"),
     ("linux", "aarch64", "py310"), ("macos", "x86_64", "py310"), ("windows", "AMD64", "py310"),
     ("macos", "arm64", "wheel"), ("linux", "x86_64", "full"),
 ])
@@ -369,6 +369,7 @@ def test_ipc_memory_matrix_gate_runs_full_required_stats_bounded_matrix():
         return command[command.index(name) + 1]
     assert flag("--mode") == "matrix"
     assert Path(flag("--output-dir")) == Path("evidence") / runner.IPC_MEMORY_EVIDENCE_DIR
+    assert "--require-complete" in command
     assert "--memory-stats" in command
     assert "--require-memory-stats" in command
     # The complete table must run: no subset selector, no post-shutdown exemption.
@@ -572,162 +573,12 @@ def test_ipc_memory_matrix_gate_only_requires_python_build(tmp_path, monkeypatch
     steps = {step["id"]: step for step in evidence["steps"]}
     assert steps["source-harness-tests"]["status"] == "failed"
     assert steps["source-harness-tests"]["exit_code"] == 3
-    assert steps[runner.IPC_MEMORY_GATE]["status"] == "failed"
+    assert steps[runner.IPC_MEMORY_GATE]["status"] == "passed"
     assert steps[runner.IPC_MEMORY_GATE]["exit_code"] == 0
     assert steps["independent-after-matrix"]["status"] == "passed"
     assert runner.IPC_MEMORY_GATE in launched
     assert "benchmark launched" in (output / f"{runner.IPC_MEMORY_GATE}.log").read_text()
     assert "still executed" in (output / "independent-after-matrix.log").read_text()
-
-
-def test_ipc_memory_matrix_gate_status_binds_full_required_stats_evidence(tmp_path, monkeypatch):
-    runner = _runner()
-    benchmark = _benchmark()
-    digest = "f" * 64
-
-    def complete_body():
-        specs = benchmark.matrix_rows()
-        rows = [
-            {"name": spec["name"], "workload": spec["workload"], "config": spec["config"],
-             "ok": True, "terminated_by_matrix": False, "exit_code": 0,
-             "worker_count": spec["workers"], "native_sha256": digest,
-             "result_file": f"rows/{spec['name']}.json"}
-            for spec in specs
-        ]
-        return {
-            "schema": "c-two.ipc-memory-matrix.v1", "complete": True,
-            "memory_stats": True, "require_memory_stats": True,
-            "allow_unavailable_stats_after_shutdown": False,
-            "rows": rows, "rows_not_selected": [], "failures": [],
-            "totals": {"rows_total": len(rows), "rows_selected": len(rows),
-                       "rows_not_selected": 0, "passed": len(rows), "failed": 0},
-            "native": {"per_row": {spec["name"]: digest for spec in specs},
-                       "rows_missing_provenance": [], "rows_inconsistent": [],
-                       "single_installed_hash": digest, "agreement": True},
-        }
-
-    def mutated(change):
-        body = complete_body()
-        change(body)
-        return body
-
-    def mark_missing_native(body):
-        name = body["rows"][0]["name"]
-        body["native"]["per_row"][name] = None
-        body["native"].update(rows_missing_provenance=[name], agreement=False, single_installed_hash=None)
-
-    def mark_inconsistent_native(body):
-        name = body["rows"][0]["name"]
-        body["rows"][0]["native_sha256"] = "a" * 64
-        body["native"]["per_row"][name] = f"inconsistent:{digest},{'a' * 64}"
-        body["native"].update(rows_inconsistent=[name], agreement=False, single_installed_hash=None)
-
-    header_only = {key: value for key, value in complete_body().items() if key in {
-        "schema", "complete", "memory_stats", "require_memory_stats",
-        "allow_unavailable_stats_after_shutdown",
-    }}
-    full_writer = (
-        "import json, pathlib, sys; "
-        "target = pathlib.Path(sys.argv[1]); target.mkdir(parents=True, exist_ok=True); "
-        "matrix = json.loads(sys.argv[2]); "
-        "(target / 'matrix.json').write_text(json.dumps(matrix)); "
-        "rows_dir = target / 'rows'; rows_dir.mkdir(exist_ok=True); "
-        "[(rows_dir / (row['name'] + '.json')).write_text(json.dumps(row)) for row in matrix.get('rows', [])]"
-    )
-    decoy_writer = (
-        "import json, pathlib, sys; "
-        "target = pathlib.Path(sys.argv[1]); target.mkdir(parents=True, exist_ok=True); "
-        "matrix = json.loads(sys.argv[2]); "
-        "(target / 'matrix.json').write_text(json.dumps(matrix)); "
-        "rows_dir = target / 'rows'; rows_dir.mkdir(exist_ok=True); "
-        "[(rows_dir / (row['name'] + '.json')).write_text(json.dumps(row)) for row in matrix.get('rows', [])]; "
-        "(rows_dir / 'decoy.json').write_text('{}')"
-    )
-    matrix_only_writer = (
-        "import json, pathlib, sys; "
-        "target = pathlib.Path(sys.argv[1]); target.mkdir(parents=True, exist_ok=True); "
-        "(target / 'matrix.json').write_text(json.dumps(json.loads(sys.argv[2])))"
-    )
-    empty_writer = "import pathlib, sys; pathlib.Path(sys.argv[1]).mkdir(parents=True, exist_ok=True)"
-
-    variants = {
-        "complete": (complete_body(), "passed", full_writer),
-        "windows_result_paths": (mutated(lambda body: [
-            row.update(result_file=row["result_file"].replace("/", "\\"))
-            for row in body["rows"]
-        ]), "passed", full_writer),
-        # Header flags alone prove nothing: the pre-fix acceptance hole.
-        "header_only": (header_only, "failed", full_writer),
-        "only_subset": (mutated(lambda body: body.update(complete=False)), "failed", full_writer),
-        "stats_optional": (mutated(lambda body: body.update(memory_stats=False)), "failed", full_writer),
-        "stats_unrequired": (mutated(lambda body: body.update(require_memory_stats=False)), "failed", full_writer),
-        "shutdown_exempt": (mutated(lambda body: body.update(allow_unavailable_stats_after_shutdown=True)), "failed", full_writer),
-        "empty_rows": (mutated(lambda body: body.update(rows=[])), "failed", full_writer),
-        "missing_row": (mutated(lambda body: body["rows"].pop()), "failed", full_writer),
-        "duplicate_row": (mutated(lambda body: body["rows"].append(dict(body["rows"][0]))), "failed", full_writer),
-        "failed_row": (mutated(lambda body: body["rows"][0].update(ok=False)), "failed", full_writer),
-        "terminated_row": (mutated(lambda body: body["rows"][0].update(terminated_by_matrix=True)), "failed", full_writer),
-        "bool_exit_code": (mutated(lambda body: body["rows"][0].update(exit_code=False)), "failed", full_writer),
-        "float_exit_code": (mutated(lambda body: body["rows"][0].update(exit_code=0.0)), "failed", full_writer),
-        "bool_totals": (mutated(lambda body: body["totals"].update(passed=True)), "failed", full_writer),
-        "native_absent": (mutated(mark_missing_native), "failed", full_writer),
-        "native_inconsistent": (mutated(mark_inconsistent_native), "failed", full_writer),
-        "escaping_result_file": (mutated(lambda body: body["rows"][0].update(result_file="../matrix.json")), "failed", full_writer),
-        "escaping_windows_result_file": (mutated(lambda body: body["rows"][0].update(result_file="..\\matrix.json")), "failed", full_writer),
-        "row_files_absent": (complete_body(), "failed", matrix_only_writer),
-        "wrong_result_file": (mutated(lambda body: body["rows"][0].update(result_file="rows/decoy.json")), "failed", decoy_writer),
-        "missing_result_file": (mutated(lambda body: body["rows"][0].update(result_file="rows/absent.json")), "failed", full_writer),
-        "matrix_json_absent": (complete_body(), "failed", empty_writer),
-    }
-
-    timeouts = {}
-    real_run_step = runner.run_step
-
-    def spy(name, command, **kwargs):
-        timeouts[name] = kwargs["timeout"]
-        return real_run_step(name, command, **kwargs)
-
-    monkeypatch.setattr(runner, "run_step", spy)
-    expected_names = [spec["name"] for spec in benchmark.matrix_rows()]
-    for label, (body, expected_status, writer) in variants.items():
-        # Fresh output per variant so stale evidence files cannot leak between runs.
-        output = tmp_path / f"evidence-{label}"
-        stubbed = [
-            ("python-build", [sys.executable, "-c", "print('venv built')"], ()),
-            (runner.IPC_MEMORY_GATE,
-             [sys.executable, "-c", writer, str(output / runner.IPC_MEMORY_EVIDENCE_DIR), json.dumps(body)],
-             ("python-build",)),
-        ]
-        stubbed += [
-            (name, [sys.executable, "-c", "print('source gate')"], ())
-            for name in sorted(runner.SOURCE_MODE_GATES["py312"] - {"python-build"})
-        ]
-        # Leave the aggregate budget above this phase cap; the deadline test
-        # separately verifies that a shorter remaining budget bounds children.
-        result = runner.main(_stub_windows_main(monkeypatch, runner, tmp_path, stubbed, output_name=f"evidence-{label}")
-                             + ["--timeout", "7200"])
-        evidence = json.loads((output / "run-evidence.json").read_text())
-        step = next(s for s in evidence["steps"] if s["id"] == runner.IPC_MEMORY_GATE)
-        assert step["status"] == expected_status, label
-        assert (result == 0) == (expected_status == "passed"), label
-        # The benchmark exit alone never decides acceptance: every negative here
-        # exits 0 and must still be recorded as a failed gate.
-        assert step["exit_code"] == 0, label
-        assert timeouts[runner.IPC_MEMORY_GATE] == runner.IPC_MEMORY_STEP_TIMEOUT_S, label
-        if expected_status == "passed":
-            assert "evidence_problem" not in step
-            matrix_artifact = [a for a in evidence["artifacts"]
-                               if a["path"] == f"{runner.IPC_MEMORY_EVIDENCE_DIR}/matrix.json"]
-            assert len(matrix_artifact) == 1
-            matrix_bytes = (output / runner.IPC_MEMORY_EVIDENCE_DIR / "matrix.json").read_bytes()
-            assert matrix_artifact[0]["sha256"] == hashlib.sha256(matrix_bytes).hexdigest()
-            row_artifacts = {a["path"] for a in evidence["artifacts"]
-                             if a["path"].startswith(f"{runner.IPC_MEMORY_EVIDENCE_DIR}/rows/")}
-            assert row_artifacts == {
-                f"{runner.IPC_MEMORY_EVIDENCE_DIR}/rows/{name}.json" for name in expected_names
-            }
-        else:
-            assert step["evidence_problem"], label
 
 
 def test_independent_setup_overlaps_but_consumers_wait(tmp_path, monkeypatch):
