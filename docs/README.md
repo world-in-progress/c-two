@@ -9,7 +9,7 @@ This page routes each subject to the document that owns it. It states no behavio
 | [README.md](../README.md) | English entry point: what C-Two does, installation and a first resource |
 | [README.zh-CN.md](../README.zh-CN.md) | Chinese entry point with the same content |
 | [CONTEXT.md](../CONTEXT.md) | The glossary: one word per concept, with its Chinese and English names and the words to avoid |
-| [AGENTS.md](../AGENTS.md) | Instructions for coding agents: architecture map, commands, invariants, retired interfaces and the table of documents to read before changing each path |
+| [AGENTS.md](../AGENTS.md) | Instructions for coding agents: architecture map, commands, invariants, working rules and the table of documents to read before changing each path |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | How to contribute and validate a change locally |
 | [CHANGELOG.md](../CHANGELOG.md) | Release history; per-release notes are in [releases/](releases/) |
 
@@ -20,6 +20,7 @@ This page routes each subject to the document that owns it. It states no behavio
 | `core/` | The language-neutral Rust workspace: foundation crates (contract, codegen, config, error, local OS-object security, memory and the C ABI), the wire protocol, transports (local endpoints, IPC client and server, HTTP and relay) and the `c2-core` runtime |
 | `sdk/python/` | The Python SDK, `c_two`, with its PyO3 extension in `native/` |
 | `sdk/rust/` | The user-facing Rust SDK, the `c-two` crate imported as `c_two` |
+| `sdk/java/` | The Java 17 SDK (`c-two-sdk`) with its JNI native crate in `native/` |
 | `cli/` | The `c3` development and operations CLI (`contract`, `endpoint`, `registry`) |
 | `conduit/` | The `c4` Compact Conduit daemon (`relay` and `bridge`) |
 | `examples/` | Runnable Python examples |
@@ -32,6 +33,7 @@ This page routes each subject to the document that owns it. It states no behavio
 | --- | --- |
 | [Python usage](reference/python-usage.md) ([中文](reference/python-usage.zh-CN.md)) | CRM contracts, resources, clients, server streams, Runtime, hold, FastDB payloads and observation from Python |
 | [Rust SDK](../sdk/rust/README.md) | User-facing `c_two` Rust facade, `RuntimeOptions`/`HostOptions`, server streams, `Held` and lifecycle diagnostics |
+| [Java SDK](../sdk/java/README.md) | Java 17 `c-two-sdk` client/host facade, JNI native loader, and FastDB payload interop |
 | [c3 CLI](../cli/README.md) | `c3 contract` codegen, `c3 endpoint` maintenance and `c3 registry` queries |
 | [c4 Conduit](../conduit/README.md) | Standalone `c4 relay` and `c4 bridge` production network daemon |
 | [Node / TypeScript binding](../core/foundation/c2-mem-ffi/bindings/typescript/README.md) | `@c-two/c2-mem-ffi` connector, ABI 10 endpoint, call, outcome and subscription APIs, `NativeBuffer` and Node build checks |

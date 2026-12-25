@@ -22,27 +22,39 @@ case "$(uname -s)" in
 esac
 FASTDB_PAYLOAD_LINK_MODE=source uv sync        # compile the Python extension with static FastDB
 FASTDB_PAYLOAD_LINK_MODE=source uv sync --group examples  # optional: pandas
-FASTDB_PAYLOAD_LINK_MODE=source python tools/dev/c3_tool.py --build --link  # build and link the native c3 CLI
-python tools/dev/c4_tool.py --build --link  # build and link the relay and bridge
+# Without CARGO_TARGET_DIR exported, c3_tool.py / c4_tool.py build and link into .bin/:
+FASTDB_PAYLOAD_LINK_MODE=source python tools/dev/c3_tool.py --build --link
+python tools/dev/c4_tool.py --build --link
+# With shared CARGO_TARGET_DIR="$PWD/core/target" exported, build directly and expose $CARGO_TARGET_DIR/debug on PATH:
+# FASTDB_PAYLOAD_LINK_MODE=source cargo build --manifest-path cli/Cargo.toml
+# cargo build --manifest-path conduit/Cargo.toml && export PATH="$CARGO_TARGET_DIR/debug:$PATH"
 python tools/dev/build_route_scope_attestor.py  # test-only registration attestor for relay control tests
 cp .env.example .env                          # optional: local environment configuration
 ```
 
-Requires [uv](https://github.com/astral-sh/uv) and Rust 1.95 or newer. The full Python suite also requires `hey` v0.1.4 on PATH (`go install github.com/rakyll/hey@v0.1.4`). The setup above uses the Core SDK for development and testing. Deployable CLI and Python-extension builds select `FASTDB_PAYLOAD_LINK_MODE=source` and statically link the same immutable FastDB 0.4.1 source; this is separate from the Core/Rust SDK system-link contract. Run the Python suite in one process with `C2_RELAY_ANCHOR_ADDRESS= uv run --no-sync pytest sdk/python/tests/ -q --timeout=30`. For parallel execution, `tools/dev/test_python.py` runs ordinary test files in parallel and the complete matrices serially; see [CONTRIBUTING.md](../../CONTRIBUTING.md) for usage. See the [test guide](../../sdk/python/tests/README.md) for focused commands and per-test timeout overrides. Run the Rust suites with `cargo test --manifest-path core/Cargo.toml --workspace` and `cargo test --manifest-path sdk/rust/Cargo.toml --all-features`. Python 3.10 remains the supported minimum. On Windows, follow the [Windows build guide](windows-native-usage.md).
+Requires [uv](https://github.com/astral-sh/uv) and Rust 1.95 or newer. The full Python suite also requires `hey` v0.1.4 on PATH (`go install github.com/rakyll/hey@v0.1.4`). The setup above uses the Core SDK for development and testing. Deployable CLI and Python-extension builds select `FASTDB_PAYLOAD_LINK_MODE=source` and statically link the same immutable FastDB 0.4.1 source; this is separate from the Core/Rust SDK system-link contract. Run the Python suite in one process with `C2_RELAY_ANCHOR_ADDRESS= uv run --no-sync pytest sdk/python/tests/ -q --timeout=30`. For parallel execution, `tools/dev/test_python.py` runs ordinary test files in parallel and the complete matrices serially; see [CONTRIBUTING.md](../../CONTRIBUTING.md) for usage. See the [test guide](../../sdk/python/tests/README.md) for focused commands and per-test timeout overrides. Run the Rust suites with `cargo test --manifest-path core/Cargo.toml --workspace` and `cargo test --manifest-path sdk/rust/Cargo.toml --all-features`. Python 3.10 remains the supported minimum. For broader Python 3.10 smoke coverage without replacing the default `.venv`, sync the separate environment in source mode first, then run with `--no-sync`: `FASTDB_PAYLOAD_LINK_MODE=source UV_PROJECT_ENVIRONMENT=.venv-py310 uv sync --locked --python 3.10 && UV_PROJECT_ENVIRONMENT=.venv-py310 C2_RELAY_ANCHOR_ADDRESS= uv run --no-sync --python 3.10 pytest sdk/python/tests/unit/test_python_examples_syntax.py -q --timeout=30 -rs`. On Windows, follow the [Windows build guide](windows-native-usage.md).
 
 The workspace dev group includes `c-two[fastdb]` and pins Python `fastdb4py==0.4.1` (without requiring `numpy` at runtime for `c-two[fastdb]`). Bare installs omit FastDB and NumPy; the native CoreSDK and Rust source pins above also select 0.4.1.
 
 Banner generation uses the separate `banner` dependency group with patched Pillow 13 and Python 3.11+: `uv run --python 3.11 --group banner tools/dev/generate_banner.py`. Pillow is not required by the SDK or its test suite; those retain Python 3.10 support.
 
-Full interoperability tests also require Node 22, CMake/Ninja and Emscripten 5.0.2 (with `emcmake` on `PATH`). Install both sets of TypeScript dependencies and the minimum Python interpreter before running those suites. Without the built c2-mem-ffi Node binding or fastdb4ts, the TypeScript tests fail and name the build step to run:
+Full interoperability tests also require Node 22, CMake/Ninja and Emscripten 5.0.2 (with `emcmake` on `PATH`). Never run `npm ci` at a worktree root; either use `tools/dev/test_local.py` (which prepares prerequisites and prebuilt tarballs automatically) or build both Node bindings explicitly from the checkout root before running pytest:
 
 ```bash
+npm ci --ignore-scripts --prefix core/foundation/c2-mem-ffi/bindings/typescript
+node core/foundation/c2-mem-ffi/bindings/typescript/scripts/build-runtime.mjs
+# With the pinned sibling ../fastdb checkout and Emscripten activated:
 npm ci --prefix ../fastdb/ts/fastdb4ts
-npm ci --prefix core/foundation/c2-mem-ffi/bindings/typescript
+npm run build:wasm --prefix ../fastdb/ts/fastdb4ts
+npm run build --prefix ../fastdb/ts/fastdb4ts
 uv python install 3.10
 ```
 
 The [CI setup](../../.github/workflows/ci.yml) records the pinned Emscripten setup and scopes FastDB system linking to Rust consumers. After building the Python extension, use `uv run --no-sync pytest ...` when running with that system-link environment so the test command does not rebuild the extension.
+
+## Release build profiles
+
+Every standalone release Cargo entry point (`core/`, `conduit/`, `cli/`, `sdk/python/native/`, `sdk/java/native/`) defines `[profile.release]` with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, and `strip = "symbols"`, keeping default `panic = "unwind"` for daemon task isolation and FFI safety; Node packaging (`c2-mem-ffi`) ships the release `cdylib`. Avoid introducing duplicate major versions of heavy crates (such as `reqwest` or `base64`) or a second TLS crypto provider in a single release artifact.
 
 ## Native extension conventions
 
@@ -70,4 +82,4 @@ The complete Phase 0B upstream local candidate is recorded in [`docs/acceptance/
 
 The retained canonical manifest and receipts under `docs/acceptance/evidence/` prove 42 exact artifacts, 4/4 isolated Rust/Python/Node consumers, 18/18 Rust/Python direct/relay rows, 12/12 generated TypeScript Node rows, and the 12-row SDK parity inventory. They are evidence records only. Do not add package archives, local registries, wheelhouses, native libraries, generated trees, or build outputs to Git.
 
-FastDB 0.3.0 is now published separately; its releases do not change these historical July candidate inputs or prove C-Two publication. Server streams are implemented across same-process Python, direct IPC and relay HTTP forwarding (for Rust and Python clients; generated TypeScript clients stream over direct IPC and relay-selected local IPC). Official Rust/Node package distribution, browser runtime, C++ C-Two SDK, compatibility ranges, trust/signature/revocation, client/bidirectional streaming, TypeScript relay-HTTP stream consumption, post-dispatch retry/deduplication, and Toodle consumption remain open. Hosted evidence must name its actual source pair and passing gates; never infer it from the local candidate.
+FastDB 0.4.1 is now published separately; its releases do not change these historical July candidate inputs or prove C-Two publication. Server streams (ADR 0003), resource-scoped topics (ADR 0005), registration-scoped keyed unary deduplication/recovery/outcome queries (ADR 0006), call metadata and Host admission hooks (ADR 0007), and TLS/H2 + `iroh` cross-NAT mesh with standalone `c4` (ADR 0008) are implemented on `main` (see [unreleased notes](../releases/unreleased.md)). Official Rust/TypeScript package distribution, browser/WebGPU runtime, C++ C-Two SDK, compatibility ranges, trust/signature/revocation, client/bidirectional streaming, TypeScript relay-HTTP stream consumption, and Toodle consumption remain open. Hosted evidence must name its actual source pair and passing gates; never infer it from the local candidate.
