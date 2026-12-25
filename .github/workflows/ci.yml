@@ -121,7 +121,7 @@ jobs:
       - uses: actions/setup-java@v6
         if: matrix.scope == 'java'
         with:
-          distribution: 'temurin'
+          distribution: 'corretto'
           java-version: '17'
           cache: 'maven'
           cache-dependency-path: c-two/sdk/java/pom.xml

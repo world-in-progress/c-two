@@ -482,11 +482,12 @@ def gates(python: str, output: Path, scope: str, *, target_platform: str | None 
          ("wheel-consumer", "conduit-artifact")),
         ("python-build", ["uv", "sync", "--locked", "--python", python], ()),
         ("python-native-test", [str(venv_python), "tools/dev/test_native.py"], ("python-build",)),
-        ("source-harness-tests", ["uv", "run", "--no-sync", "pytest",
+        ("source-harness-tests", ["uv", "run", "--locked", "--only-group", "ci-policy", "--python", python,
+                                   "pytest", "--confcutdir=tests/repo",
                                    "tests/repo/test_windows_wheel_smoke.py", "tests/repo/test_install_c3_powershell.py",
                                    "tests/repo/test_install_c4_powershell.py",
                                    "-q", "--timeout=30", f"--junitxml={output / 'source-harness-tests.xml'}"],
-         ("python-build", "cli-artifact", "conduit-artifact")),
+         ("cli-artifact", "conduit-artifact")),
         # The matrix launches workers using the venv established by python-build.
         # The artifact manifest binds the matrix evidence to this run.
         (IPC_MEMORY_GATE, ["uv", "run", "--no-sync", "python", str(IPC_MEMORY_BENCHMARK),
@@ -521,6 +522,8 @@ def gates(python: str, output: Path, scope: str, *, target_platform: str | None 
         included = app_artifacts | app_smokes | app_tests | node_install | {"core-test", "rust-sdk-test"}
         if target_platform == "linux":
             included |= wheel_gates | {"core-check"}
+        if target_platform == "windows":
+            included.add("source-harness-tests")
         return [gate for gate in selected if gate[0] in included] + windows_identity
     if scope == "wheel":
         included = wheel_gates | {"conduit-build", "conduit-artifact", "conduit-smoke", "windows-standard-user-consumer"}
@@ -552,8 +555,6 @@ def gates(python: str, output: Path, scope: str, *, target_platform: str | None 
             included |= app_tests
         else:
             included.add(IPC_MEMORY_GATE)
-            if target_platform == "windows":
-                included.add("source-harness-tests")
     return [gate for gate in selected if gate[0] in included]
 
 

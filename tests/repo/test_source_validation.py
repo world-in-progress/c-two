@@ -230,7 +230,7 @@ def test_source_scopes_preserve_coverage_and_reuse_prepared_outputs(monkeypatch,
         assert ("windows-pipe-identity-test" in commands) == (scope == "rust" and target == "windows")
         assert ("wheel-consumer" in commands) == (scope == "wheel" or (scope == "rust" and target == "linux"))
         assert ("windows-standard-user-consumer" in commands) == (scope == "wheel")
-        assert ("source-harness-tests" in commands) == (scope == "py312" and target == "windows")
+        assert ("source-harness-tests" in commands) == (scope == "rust" and target == "windows")
         assert (runner.IPC_MEMORY_GATE in commands) == (scope == "py312")
         if scope == "rust":
             assert commands["core-test"][-2:] == ["--workspace", "--no-fail-fast"]
@@ -259,6 +259,8 @@ def test_source_scopes_preserve_coverage_and_reuse_prepared_outputs(monkeypatch,
             assert "--c4" in commands["wheel-consumer"] and "--c3" not in commands["wheel-consumer"]
             assert "fastdb4py==0.4.1" in commands["fastdb-wheel-build"]
         if "source-harness-tests" in commands:
+            assert dependencies["source-harness-tests"] == {"cli-artifact", "conduit-artifact"}
+            assert "--only-group" in commands["source-harness-tests"] and "ci-policy" in commands["source-harness-tests"]
             assert {arg for arg in commands["source-harness-tests"] if arg.startswith("tests/")} == {
                 "tests/repo/test_windows_wheel_smoke.py",
                 "tests/repo/test_install_c3_powershell.py",
