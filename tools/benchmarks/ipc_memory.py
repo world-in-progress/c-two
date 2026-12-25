@@ -1097,7 +1097,10 @@ def run_matrix(args: argparse.Namespace) -> int:
                         while job.alive() and time.perf_counter() < deadline:
                             time.sleep(0.02)
                         if job.alive():
-                            raise OSError('Windows row Job did not become empty after termination')
+                            raise OSError(
+                                f'Windows row Job did not become empty after termination: '
+                                f'residual_processes={residual_processes!r}'
+                            )
                     if timed_out:
                         drain_failure = drain_killed_child(proc)
                 finally:
@@ -1141,7 +1144,7 @@ def run_matrix(args: argparse.Namespace) -> int:
         row_record['ok'] = row_record.get('ok') is True and proc.returncode == 0 and not terminated and not row_failures
         row_record['terminated_by_matrix'] = terminated
         row_record['elapsed_ns'] = elapsed_ns
-        row_record['exit_code'] = 1 if terminated else proc.returncode
+        row_record['exit_code'] = 1 if timed_out else proc.returncode
         row_file.write_text(json.dumps(row_record, indent=2) + '\n')
 
         benchmark = row_record.get('benchmark')
@@ -1297,6 +1300,8 @@ def main() -> None:
             parser.error('--require-complete requires --mode matrix')
         if args.only is not None:
             parser.error('--require-complete cannot be combined with --only')
+        if args.list_rows or args.worker or args.row_spec or args.anomaly_worker_spec:
+            parser.error('--require-complete cannot be combined with --list-rows or internal worker modes')
     if args.list_rows:
         list_rows()
         return

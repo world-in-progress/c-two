@@ -322,7 +322,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--route-scope-attestor", type=Path, help="预建注册证明程序；默认共用 Cargo debug 目录，先运行 tools/dev/build_route_scope_attestor.py")
     result.add_argument("--output", type=Path, required=True, help="必须不存在的新证据目录")
     result.add_argument("--workers", type=int, choices=(1, 2, 4), default=2, help="普通组：1为-n0串行；2/4为loadfile，矩阵始终-n0")
-    result.add_argument("--ordinary-only", action="store_true", help="保留完整收集分组校验，只执行普通组，不生成矩阵收据")
+    result.add_argument("--ordinary-only", action="store_true", help="只执行并核对普通组，不生成矩阵收据")
     result.add_argument("--stage-timeout", type=float, default=3600, help="每收集/执行组的有限wall timeout，秒，最大14400")
     result.add_argument("--fastdb-package", type=Path)
     result.add_argument("--c2-mem-package", type=Path)

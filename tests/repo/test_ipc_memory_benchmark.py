@@ -216,14 +216,16 @@ def test_windows_row_is_assigned_before_resume_and_job_is_closed(harness, monkey
     assert trace == ['spawn_suspended', 'assign_resume', 'communicate', 'job_closed']
 
 
-def test_require_complete_rejects_explicit_subset_before_running(harness, monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize('extra', [['--only', 'idle_'], ['--list-rows']])
+def test_require_complete_rejects_non_full_modes_before_running(harness, monkeypatch, tmp_path, capsys, extra):
     monkeypatch.setattr(sys, 'argv', [str(HARNESS), '--mode', 'matrix', '--require-complete',
-                                   '--only', 'idle_', '--output-dir', str(tmp_path)])
-    monkeypatch.setattr(harness, 'run_matrix', lambda args: pytest.fail('subset reached matrix execution'))
+                                   *extra, '--output-dir', str(tmp_path)])
+    monkeypatch.setattr(harness, 'run_matrix', lambda args: pytest.fail('non-full mode reached matrix execution'))
+    monkeypatch.setattr(harness, 'list_rows', lambda: pytest.fail('list_rows ran with --require-complete'))
     with pytest.raises(SystemExit) as exc:
         harness.main()
     assert exc.value.code == 2
-    assert '--require-complete cannot be combined with --only' in capsys.readouterr().err
+    assert '--require-complete cannot be combined' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('case', ['valid', 'native_disagreement', 'row_failed', 'missing_provenance'])
@@ -292,6 +294,7 @@ def test_windows_row_reports_residual_processes_before_terminating_job(harness, 
     result = json.loads((tmp_path / 'rows' / f'{name}.json').read_text())
     assert result['residual_processes'] == residual
     assert result['terminated_by_matrix'] is True
+    assert result['exit_code'] == (1 if timed_out else 0)
     assert result['ok'] is False
     failures = json.dumps(result['failures'])
     assert 'compiler-helper.exe' in failures and 'query_error' in failures
