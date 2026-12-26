@@ -8,6 +8,9 @@ from pathlib import Path
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
+
 
 SPEC = {
     "schema": "fastdb.payload.v1",
@@ -380,7 +383,7 @@ def test_portable_fastdb_payloads_run_without_numpy():
 
         sys.meta_path.insert(0, RejectNumpy())
 
-        assert importlib.metadata.version('fastdb4py') == '0.4.1'
+        assert importlib.metadata.version('fastdb4py') == {load_fastdb_pin().python_version!r}
 
         import c_two as cc
         import fastdb4py

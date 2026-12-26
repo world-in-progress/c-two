@@ -50,8 +50,10 @@ C2_MEM_TYPESCRIPT = (
 NODE_FIXTURE = (
     REPOSITORY / "sdk/python/tests/fixtures/typescript_real_call.mjs"
 )
-FASTDB_COMMIT = os.environ.get("C2_TYPESCRIPT_FASTDB_SOURCE_SHA", "9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057")
 sys.path.insert(0, str(REPOSITORY))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
+
+FASTDB_COMMIT = os.environ.get("C2_TYPESCRIPT_FASTDB_SOURCE_SHA") or load_fastdb_pin().source_rev
 
 from tools.testing.typescript_receipt import (  # noqa: E402
     DIGEST_ROW_ID,

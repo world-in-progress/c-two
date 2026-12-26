@@ -6,21 +6,19 @@
 
 同一块代码里的事合成一批做，免得先做的被后面的批次推翻。
 
-1. **CI 减负、缓存治理与发版工具方案 B**（先于 `0.13.0-rc.9` 功能 PR 落地；基础审查见[发版敏捷性审查](2026-10-30-release-agility-review.md)与 2026-12-25 `rc.8` 实测共研；Batch 1 已于 PR #294 合入 `main`，Batch 2a 已完成 Java 并回 `py312`、决定 3、D10/D11/B6 与配对基准两处修复）：
-   - **Batch 2b（Release Candidate 提速与方案 B 剩余项）：** B1 将 Native wheel 编译与 `c4` 构建解耦并跑（保持 Intel macOS 2 组 × 3 ABI 以避开冷编译放大与 5-slot macOS 并发上限），消除 6 份 `cp312` 重复冒烟（60 收据 → 54 收据，保留 Windows 普通用户），统一固定 runner 标签（`macos-15` / `windows-2025` / `ubuntu-24.04`），改为校验通过后一次性上传以支持单 job 重跑；D8 将独有检查前移到 manifest 后删除晋升时的逐字段复验；D9 改用 `safe_zip.py` 单遍流式哈希；D12/B3 将 FastDB 版本与源码 SHA 收拢到单一读取入口并保留官方 manifest 信任锚。决定 7（发版 PR 与 RC 并行）于 2026-12-25 确认暂缓。
-2. **`0.13.0-rc.9` 收官清尾与 `c4 relay --upstream` 重试自愈**（作为 `0.13.0` 正式版前的最终 RC，同步做多轮独立只读清扫确保不留 0.x 尾巴）：
+1. **`0.13.0-rc.9` 收官清尾与 `c4 relay --upstream` 重试自愈**（作为 `0.13.0` 正式版前的最终 RC，同步做多轮独立只读清扫确保不留 0.x 尾巴）：
    - **服务端回调面：** 现役一元响应路径（`c2-server` `invoke_recycled` → `core/runtime/c2-core/src/host.rs` `ResponseSink` 经 `ResponsePool` 分配并生成 `ShmAlloc`，供 Python `BuildPlan` 直写 SHM 响应）仍在生产使用，必须保留；需先裁决是否保留低层 `ResponsePool` 外部回调扩展点，仅清理未被使用的旧 `invoke` / 流回调 `ResponsePool` 参数（流编码由服务端自己取池），并一并收口 Rust 内部 `CrmError::UserError(Vec<u8>)` 表示。
    - **relay 与 `c4 --upstream`：** `c4 relay --upstream` 改为启动后持续重试、路由开放后接手、上游重启后重新接手（待定重试节奏/上限、启动失败退出策略与和 relay anchor 自登记的优先级）；合并 `c2-ipc/src/pool.rs` 与 `c2-mesh/src/relay/conn_pool.rs` 重复的闲置驱逐与并发建连合并机制；评估把 `relay/conn_pool.rs` 中受 `#[cfg(test)]` 控制的 `test_assume_connected` 测试态覆盖改用真实连接、移出生产文件；收口 F2、F3、F4、F6、F7（注销 202/204/404 区分）、F8、F10。
    - **Core、Python 与 FFI 尾项：** `c2-mem` 无生产调用方的 `pub unsafe MemPool::free_at` 删掉或限定测试可见；核实 `c2-mem-ffi` `Endpoint::deactivate`（`core/foundation/c2-mem-ffi/src/client.rs`）用 `try_lock` 跳过被占连接与并发 `prepare`（连接建成后会复查 `closed`）之间是否存在真实竞态；清理 E1、E2、E4、E13、C5、C6、G5、G9、R06 遗留项与按区待议项。
    - **本地端点、契约/CLI 与测试尾项：** tmpfiles（D-tmp）在 Linux 上复现后实施目录 flock 及 D1/D2/D5/D6/D10/R17 边界复查，核查 `c2-local` Drop 后台退役观察点与 `final_lease_stat_io_preserves_stale_bind_reap_and_sweep` 时序；H1、H4、H6、H8、H9 与 R29（codegen 同次缓存与 typed projection）；Rust SDK 测试夹具 `/tmp` 下 `c2-sdk-*` 私有端点根改为测试结束核对并删除；清理路由身份块 7 测试的三处遗留项：删除 Rust 持久客户端夹具日志里过滤 `route_uid` 的处理、改为由测试自身主动记录 Python 清理回执、以及补齐 Python 与 Node 在旧持有者仍失联时的 relay-local 获取用例。
-3. **`0.13.0` 正式版发布：** `0.13.0-rc.9` 在下游计算工作负载与应用验证稳定后，切 `0.13.0` 正式版全渠道发布。
-4. **`0.14.0+` Web / TypeScript SDK 重点建设**（面向浏览器前后端计算资源互操作与 WebGPU 显存资源拉取需求）：
+2. **`0.13.0` 正式版发布：** `0.13.0-rc.9` 在下游计算工作负载与应用验证稳定后，切 `0.13.0` 正式版全渠道发布。
+3. **`0.14.0+` Web / TypeScript SDK 重点建设**（面向浏览器前后端计算资源互操作与 WebGPU 显存资源拉取需求）：
    - 将内嵌在生成文件里的 transport 拆成独立 `sdk/typescript` 运行时包，生成器只输出契约胶水；
    - 将实际依赖 `c2-core`/`c2-ipc`/`c2-contract`/`c2-error` 且只服务 Node 的 `core/foundation/c2-mem-ffi` 迁入 `sdk/typescript` 并按客户端职责重命名（同步 loader、C 头文件、npm 包与 CI 路径），评估 Node HTTP 路径经原生 ABI 走 Rust 客户端并收口不透明响应 allocator；
    - 补齐生成的 TypeScript 客户端经 relay 的 HTTP 流式消费（解除 `UnsupportedCallMode`）；
    - 设计并验证浏览器端运行边界（如将 Rust 中无 I/O 的编解码、调用终态/截止时间与路由逻辑编入 wasm，并对接浏览器/WebGPU 资源互操作链路）。
-5. **路线图上的其余产品能力**（完成标准见[路线图](roadmap.zh-CN.md#产品能力)）：官方不可变的 Rust/TypeScript 包分发、契约兼容、dry-run、async unary、遥测与背压、客户端流/双向流、发现与命名空间治理。顺序待维护者定。
-6. **文档里的协作流程用词**（2026-11-04 维护者同意）：将 9 份旧设计文档里约 60 处指协作流程的 Host/Worker/微任务/看板等词与约 120 处指拍板者的“用户”统一改为不含角色或“维护者”，避免与 `CONTEXT.md` 中的 Host/执行 worker 撞名。
+4. **路线图上的其余产品能力**（完成标准见[路线图](roadmap.zh-CN.md#产品能力)）：官方不可变的 Rust/TypeScript 包分发、契约兼容、dry-run、async unary、遥测与背压、客户端流/双向流、发现与命名空间治理。顺序待维护者定。
+5. **文档里的协作流程用词**（2026-11-04 维护者同意）：将 9 份旧设计文档里约 60 处指协作流程的 Host/Worker/微任务/看板等词与约 120 处指拍板者的“用户”统一改为不含角色或“维护者”，避免与 `CONTEXT.md` 中的 Host/执行 worker 撞名。
 
 各批一并删除只钉源码文本或已删名字的测试；[瘦身账本](2026-10-13-local-slimming-batches.md)暂缓表与条目边界表里的其余各项仍按账本写明的条件。
 

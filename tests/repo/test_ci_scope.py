@@ -20,6 +20,7 @@ SCRIPT = ROOT / ".github/scripts/ci_scope.py"
     ([".github/scripts/promote_release_candidate.py", "tests/repo/test_ci_scope.py"], False),
     ([".github/workflows/ci.yml"], True),
     ([".github/scripts/prepare_fastdb_sdk.py"], True),
+    (["tools/ci/fastdb_pin.py"], True),
     (["tools/ci/source_validation.py"], True),
     (["tools/ci/source_prerequisites.py"], True),
     (["tools/ci/windows_wheel_smoke.py"], True),

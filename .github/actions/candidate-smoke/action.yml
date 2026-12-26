@@ -1,37 +1,138 @@
-name: Retained candidate lifecycle
-description: Reuse the Python 3.12 ABI row and validate uploaded package bytes in isolated consumers
+name: Candidate installed-wheel lifecycle
+description: Validate a downloaded ABI wheel and stage its receipts and Python 3.12 FastDB proof
 inputs:
+  python:
+    description: CPython ABI row, including the t suffix for free-threaded builds
+    required: true
   target:
-    description: Rust target triple of the completed Python 3.12 ABI row
+    description: Rust target triple
     required: true
   source-sha:
     description: Exact candidate source commit
     required: true
-  wheel-artifact:
-    description: Uploaded C-Two wheel artifact for this target
+  fastdb-version:
+    description: Verified FastDB release version
     required: true
-  abi-root:
-    description: Directory containing this ABI row's FastDB inputs
-    default: "."
+  fastdb-mode:
+    description: Published wheel or verified sdist build
+    required: true
+  wheel-dir:
+    description: Directory containing the downloaded and verified C-Two wheels
+    required: true
+  c4-path:
+    description: Path to the downloaded and verified c4 executable
+    required: true
 runs:
   using: composite
   steps:
-    # The ABI row already resolved the published FastDB wheel or built its
-    # verified sdist. Retain those exact bytes and the same decision; building
-    # another cp312 wheel would duplicate compilation and produce a new hash.
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python }}
+        architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+    - name: Provision FastDB for this interpreter
+      shell: bash
+      run: |
+        set -euxo pipefail
+        python -m pip install --quiet packaging uv
+        if [ "$FASTDB_MODE" = "sdist" ]; then
+          python -m pip install --quiet "swig>=4.4"
+        fi
+        python_scripts="$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')"
+        echo "$python_scripts" >> "$GITHUB_PATH"
+        if [ "$RUNNER_OS" != "Windows" ]; then
+          export PATH="$python_scripts:$PATH"
+        fi
+        if [ "$FASTDB_MODE" = "wheel" ]; then
+          python .github/scripts/resolve_fastdb_release.py resolve \
+            --version "$FASTDB_VERSION" \
+            --download-dir "$ABI_ROOT/fastdb" --output "$ABI_ROOT/fastdb-decision.json"
+        else
+          # fastdb4py publishes no wheel for this target: build the exact
+          # published, SHA-256-verified sdist in THIS row's interpreter.
+          # SWIG >= 4.4 is an explicit prerequisite of the sdist build.
+          swig -version | head -2
+          python .github/scripts/resolve_fastdb_release.py resolve \
+            --version "$FASTDB_VERSION" --require-sdist \
+            --download-dir "$ABI_ROOT/fastdb" --output "$ABI_ROOT/fastdb-decision.json"
+          python -m pip wheel --no-deps --wheel-dir "$ABI_ROOT/fastdb-built" "$ABI_ROOT"/fastdb/fastdb4py-*.tar.gz
+        fi
+      env:
+        FASTDB_MODE: ${{ inputs.fastdb-mode }}
+        FASTDB_VERSION: ${{ inputs.fastdb-version }}
+        ABI_ROOT: abi-inputs/${{ inputs.python }}
+    - name: Run the installed-wheel lifecycle for this ABI row
+      id: lifecycle
+      shell: bash
+      run: |
+        set -euxo pipefail
+        CTWO_WHEEL="$(python .github/scripts/resolve_fastdb_release.py pick-wheel "$WHEEL_DIR")"
+        echo "wheel=$CTWO_WHEEL" >> "$GITHUB_OUTPUT"
+        mkdir -p abi-staging
+        FASTDB_WHEEL="$(python .github/scripts/resolve_fastdb_release.py pick-wheel \
+          --unique-file "$ABI_ROOT/fastdb" "$ABI_ROOT/fastdb-built")"
+        python tools/ci/windows_wheel_smoke.py \
+          --fastdb-wheel "$FASTDB_WHEEL" \
+          --c-two-wheel "$CTWO_WHEEL" \
+          --c4 "$C4_PATH" \
+          --receipt "abi-staging/abi-${RC_TARGET}-${RC_PYTHON}.json" \
+          --source-sha "$SOURCE_SHA"
+      env:
+        RC_TARGET: ${{ inputs.target }}
+        RC_PYTHON: ${{ inputs.python }}
+        SOURCE_SHA: ${{ inputs.source-sha }}
+        C4_PATH: ${{ inputs.c4-path }}
+        WHEEL_DIR: ${{ inputs.wheel-dir }}
+        ABI_ROOT: abi-inputs/${{ inputs.python }}
+    - name: Bind the ABI-row receipt to its row and FastDB decision
+      shell: bash
+      run: |
+        set -euxo pipefail
+        python - <<'PY'
+        import hashlib, json, os, pathlib
+        decision = json.loads((pathlib.Path(os.environ["ABI_ROOT"]) / "fastdb-decision.json").read_text(encoding="utf-8"))
+        built = sorted((pathlib.Path(os.environ["ABI_ROOT"]) / "fastdb-built").glob("*.whl")) \
+            if (pathlib.Path(os.environ["ABI_ROOT"]) / "fastdb-built").is_dir() else []
+        if built:
+            assert len(built) == 1, built
+            decision["built_wheel"] = {
+                "name": built[0].name,
+                "sha256": hashlib.sha256(built[0].read_bytes()).hexdigest(),
+                "bytes": built[0].stat().st_size,
+                "derived_from_sdist_sha256": decision["sha256"],
+            }
+        from packaging.tags import sys_tags
+        first = next(iter(sys_tags()))
+        name = f"abi-staging/abi-{os.environ['RC_TARGET']}-{os.environ['RC_PYTHON']}.json"
+        receipt = json.loads(pathlib.Path(name).read_text(encoding="utf-8"))
+        receipt["row"] = {"target": os.environ["RC_TARGET"],
+                          "python": os.environ["RC_PYTHON"],
+                          "fastdb_mode": decision["mode"]}
+        receipt["wheel_abi"] = {"interpreter": first.interpreter, "abi": first.abi}
+        receipt["fastdb"] = decision
+        pathlib.Path(name).write_text(
+            json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"bound {name}")
+        PY
+        python .github/scripts/release_candidate.py checksum "abi-staging/abi-${RC_TARGET}-${RC_PYTHON}.json"
+      env:
+        RC_TARGET: ${{ inputs.target }}
+        RC_PYTHON: ${{ inputs.python }}
+        ABI_ROOT: abi-inputs/${{ inputs.python }}
     - name: Stage the ABI row's verified FastDB proof
+      if: inputs.python == '3.12'
+      id: proof
       shell: python
       env:
         RC_TARGET: ${{ inputs.target }}
         SOURCE_SHA: ${{ inputs.source-sha }}
-        ABI_ROOT: ${{ inputs.abi-root }}
+        ABI_ROOT: abi-inputs/${{ inputs.python }}
       run: |
         import hashlib, json, os, shutil, subprocess, sys
         from pathlib import Path
         sys.path.insert(0, str(Path(".github/scripts").resolve()))
         from resolve_fastdb_release import pick_exact_wheel
         target = os.environ["RC_TARGET"]
-        receipt = json.loads(Path(f"abi-{target}-3.12.json").read_text(encoding="utf-8"))
+        receipt = json.loads(Path("abi-staging", f"abi-{target}-3.12.json").read_text(encoding="utf-8"))
         assert receipt["status"] == "passed", receipt
         assert receipt["source_commit_sha"] == os.environ["SOURCE_SHA"], receipt
         assert receipt["row"]["target"] == target and receipt["row"]["python"] == "3.12", receipt
@@ -49,83 +150,17 @@ runs:
         subprocess.run([sys.executable, ".github/scripts/release_candidate.py", "checksum",
                         *map(str, sorted(proof.iterdir()))], check=True)
 
-    - uses: actions/upload-artifact@v4
-      with:
-        name: rc-fastdb-${{ inputs.target }}
-        path: fastdb-dist/
-
-    # Download into fresh directories even though the producer is this job.
-    # Consumers still prove the retained artifact bytes, with no rebuilds.
-    - uses: actions/download-artifact@v4
-      with:
-        name: rc-conduit-${{ inputs.target }}
-        path: retained/conduit
-
-    - uses: actions/download-artifact@v4
-      with:
-        name: rc-fastdb-${{ inputs.target }}
-        path: retained/fastdb
-
-    - uses: actions/download-artifact@v4
-      with:
-        name: ${{ inputs.wheel-artifact }}
-        path: retained/wheels
-
-    - name: Verify exact downloaded bytes and locate inputs
-      id: retained
-      shell: bash
-      env:
-        RC_TARGET: ${{ inputs.target }}
-      run: |
-        set -euxo pipefail
-        C4="retained/conduit/c4-${RC_TARGET}"
-        if [ "$RUNNER_OS" = "Windows" ]; then C4="${C4}.exe"; fi
-        test -f "$C4" && test -f "${C4}.sha256"
-        chmod +x "$C4"
-        python .github/scripts/release_candidate.py verify "$C4" retained/fastdb/*.whl retained/wheels/*.whl
-        "$C4" --version
-        FASTDB_WHEEL="$(python .github/scripts/resolve_fastdb_release.py pick-wheel --unique-file retained/fastdb)"
-        CTWO_WHEEL="$(python .github/scripts/resolve_fastdb_release.py pick-wheel retained/wheels)"
-        {
-          echo "c4=$C4"
-          echo "fastdb=$FASTDB_WHEEL"
-          echo "ctwo=$CTWO_WHEEL"
-        } >> "$GITHUB_OUTPUT"
-        echo "$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')" >> "$GITHUB_PATH"
-
-    - name: Run the installed-wheel lifecycle smoke
-      shell: bash
-      env:
-        RC_TARGET: ${{ inputs.target }}
-        SOURCE_SHA: ${{ inputs.source-sha }}
-        C4_PATH: ${{ steps.retained.outputs.c4 }}
-        FASTDB_WHEEL: ${{ steps.retained.outputs.fastdb }}
-        CTWO_WHEEL: ${{ steps.retained.outputs.ctwo }}
-      run: |
-        set -euxo pipefail
-        python tools/ci/windows_wheel_smoke.py \
-          --fastdb-wheel "$FASTDB_WHEEL" \
-          --c-two-wheel "$CTWO_WHEEL" \
-          --c4 "$C4_PATH" \
-          --receipt "smoke-${RC_TARGET}.json" \
-          --source-sha "$SOURCE_SHA"
-        python .github/scripts/release_candidate.py checksum smoke-*.json
-
-    - uses: actions/upload-artifact@v4
-      with:
-        name: rc-smoke-${{ inputs.target }}
-        path: |
-          smoke-*.json
-          smoke-*.json.sha256
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            print(f"wheel={proof / wheel.name}", file=output)
 
     - name: Run the standard-user lifecycle and cleanup gate
-      if: runner.os == 'Windows'
+      if: inputs.python == '3.12' && runner.os == 'Windows'
       shell: pwsh
       env:
         SOURCE_SHA: ${{ inputs.source-sha }}
-        C4_PATH: ${{ steps.retained.outputs.c4 }}
-        FASTDB_WHEEL: ${{ steps.retained.outputs.fastdb }}
-        CTWO_WHEEL: ${{ steps.retained.outputs.ctwo }}
+        C4_PATH: ${{ inputs.c4-path }}
+        FASTDB_WHEEL: ${{ steps.proof.outputs.wheel }}
+        CTWO_WHEEL: ${{ steps.lifecycle.outputs.wheel }}
       run: |
         $ErrorActionPreference = 'Stop'
         & "$PWD/tools/ci/windows_standard_user.ps1" `
@@ -143,10 +178,5 @@ runs:
         python .github/scripts/release_candidate.py checksum standard-user-${{ inputs.target }}.json standard-user-${{ inputs.target }}.json.wrapper.json
         if ($LASTEXITCODE -ne 0) { exit 1 }
 
-    - uses: actions/upload-artifact@v4
-      if: runner.os == 'Windows'
-      with:
-        name: rc-standard-user-${{ inputs.target }}
-        path: |
-          standard-user-*.json
-          standard-user-*.json.sha256
+        New-Item -ItemType Directory -Force -Path standard-user-staging | Out-Null
+        Move-Item -Path standard-user-*.json, standard-user-*.json.sha256 -Destination standard-user-staging

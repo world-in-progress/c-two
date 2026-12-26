@@ -47,7 +47,7 @@ jobs:
   # ── Source-bound context: versions, commit, official FastDB byte identities ──
   context:
     if: github.repository == 'world-in-progress/c-two' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
       source_sha: ${{ steps.versions.outputs.source_sha }}
@@ -55,8 +55,8 @@ jobs:
       c3_version: ${{ steps.versions.outputs.c3_version }}
       c4_version: ${{ steps.versions.outputs.c4_version }}
       java_version: ${{ steps.versions.outputs.java_version }}
-      fastdb_version: ${{ steps.fastdb.outputs.version }}
-      fastdb_source_rev: ${{ steps.fastdb.outputs.source_rev }}
+      fastdb_version: ${{ steps.fastdb.outputs.fastdb_version }}
+      fastdb_source_rev: ${{ steps.fastdb.outputs.fastdb_source_sha }}
       fastdb_sdist_sha256: ${{ steps.listing.outputs.sdist_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,49 +67,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Python FastDB and the native Core have independent exact pins. Validate
-      # both from repository metadata; the optional Python extra is what
-      # installed-wheel consumers provision. Native CoreSDK pins stay separate.
-      - name: Validate the pinned FastDB version and source revision
+      - name: Read the pinned FastDB versions and source revision
         id: fastdb
-        run: |
-          set -euxo pipefail
-          python -m pip install --quiet packaging
-          python - <<'PY'
-          import os, pathlib, re, sys, tomllib
-          sys.path.insert(0, ".github/scripts")
-          import release_candidate
-          project = tomllib.loads(pathlib.Path("sdk/python/pyproject.toml").read_text(encoding="utf-8"))
-          extra = project["project"]["optional-dependencies"]["fastdb"]
-          assert extra == ["fastdb4py==0.4.1"], extra
-          version = "0.4.1"
-          core_version = "0.4.1"
-          source_rev = "9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057"
-          codegen = pathlib.Path("core/foundation/c2-codegen/Cargo.toml").read_text(encoding="utf-8")
-          pin = re.search(r'^fastdb\s*=\s*"=(?P<version>[0-9][0-9.]*)"$', codegen, re.MULTILINE)
-          assert pin is not None, "c2-codegen no longer pins an exact fastdb version"
-          assert pin.group("version") == core_version, (pin.group("version"), core_version)
-          revs = []
-          for path in ("cli/Cargo.toml", "sdk/python/native/Cargo.toml"):
-              text = pathlib.Path(path).read_text(encoding="utf-8")
-              rev = re.search(r"fastdb-sys\s*=\s*\{[^}]*rev\s*=\s*\"([0-9a-f]{40})\"", text)
-              assert rev is not None, f"{path} no longer patches fastdb-sys to a pinned rev"
-              revs.append(rev.group(1))
-          assert revs == [source_rev, source_rev], revs
-          release_candidate.verify_fastdb_java(
-              release_candidate.read_pom(pathlib.Path("sdk/java/pom.xml")), version)
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write(f"version={version}\n")
-              output.write(f"source_rev={source_rev}\n")
-          print(f"Python fastdb4py {version}; native FastDB Core {core_version} pinned at {source_rev}")
-          PY
+        run: python tools/ci/fastdb_pin.py --emit-github
 
       - name: Record every public FastDB release file
         id: listing
         env:
-          FASTDB_VERSION: ${{ steps.fastdb.outputs.version }}
+          FASTDB_VERSION: ${{ steps.fastdb.outputs.fastdb_version }}
         run: |
           set -euxo pipefail
+          python -m pip install --quiet packaging
           python .github/scripts/resolve_fastdb_release.py list \
             --version "$FASTDB_VERSION" --output rc-fastdb-public.json
           SDIST_SHA="$(python - <<'PY'
@@ -128,7 +96,7 @@ jobs:
       # the exact published, SHA-256-verified release; nothing is invented.
       - name: Retain the verified FastDB sdist and its license evidence
         env:
-          FASTDB_VERSION: ${{ steps.fastdb.outputs.version }}
+          FASTDB_VERSION: ${{ steps.fastdb.outputs.fastdb_version }}
         run: |
           set -euxo pipefail
           python .github/scripts/resolve_fastdb_release.py resolve \
@@ -160,8 +128,8 @@ jobs:
       - name: Record candidate context and versions
         id: versions
         env:
-          FASTDB_VERSION: ${{ steps.fastdb.outputs.version }}
-          FASTDB_SOURCE_REV: ${{ steps.fastdb.outputs.source_rev }}
+          FASTDB_VERSION: ${{ steps.fastdb.outputs.fastdb_version }}
+          FASTDB_SOURCE_REV: ${{ steps.fastdb.outputs.fastdb_source_sha }}
         run: |
           python - <<'PY'
           import json, os, pathlib, sys
@@ -203,6 +171,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: rc-context
+          overwrite: true
           path: |
             rc-context.json
             rc-context.json.sha256
@@ -235,7 +204,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-15
             fastdb-mode: wheel
             abi-groups:
               - { label: "3.10-3.12", versions: ["3.10", "3.11", "3.12"] }
@@ -247,7 +216,7 @@ jobs:
               - { label: "3.10-3.12", versions: ["3.10", "3.11", "3.12"] }
               - { label: "3.13-3.14t", versions: ["3.13", "3.14", "3.14t"] }
           - target: x86_64-pc-windows-msvc
-            runner: windows-latest
+            runner: windows-2025
             fastdb-mode: wheel
             # Windows regular/free-threaded interpreters keep separate jobs.
             abi-groups:
@@ -284,7 +253,7 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             fastdb-mode: wheel
             manylinux-image: quay.io/pypa/manylinux2014_x86_64
           - target: aarch64-unknown-linux-gnu
@@ -329,6 +298,7 @@ jobs:
           name: java-native-${{ matrix.platform }}
           path: core/target/release/${{ matrix.library }}
           if-no-files-found: error
+          overwrite: true
 
   java-package:
     needs: [context, java-native]
@@ -378,6 +348,7 @@ jobs:
           name: rc-java-package
           path: java-package/
           if-no-files-found: error
+          overwrite: true
 
   java-smoke:
     needs: [context, java-package]
@@ -426,11 +397,12 @@ jobs:
             java-smoke-${{ matrix.platform }}.json
             java-smoke-${{ matrix.platform }}.json.sha256
           if-no-files-found: error
+          overwrite: true
 
   # ── Immutable source-bound manifest for exact-run promotion ────────────────
   manifest:
     needs: [context, native, linux, java-smoke]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -512,14 +484,12 @@ jobs:
             --expect-abi-python 3.14t \
             --require-source-sha-prefix rc-context \
             --require-source-sha-prefix abi- \
-            --require-source-sha-prefix smoke- \
             --require-source-sha-prefix sdist- \
             --require-source-sha-prefix java-inspect \
             --require-source-sha-prefix java-smoke- \
             --expect-json-prefix rc-context \
             --expect-json-prefix rc-fastdb-public \
             --expect-json-prefix fastdb- \
-            --expect-json-prefix smoke- \
             --expect-json-prefix abi- \
             --expect-json-prefix standard-user- \
             --expect-json-prefix sdist- \
@@ -528,7 +498,6 @@ jobs:
             --expect-json-count rc-context=1 \
             --expect-json-count rc-fastdb-public=1 \
             --expect-json-count fastdb-=7 \
-            --expect-json-count smoke-=6 \
             --expect-json-count abi-=35 \
             --expect-json-count standard-user-=4 \
             --expect-json-count java-inspect=1 \
@@ -538,6 +507,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: rc-receipt
+          overwrite: true
           path: |
             candidate/rc-manifest.json
             candidate/rc-manifest.json.sha256

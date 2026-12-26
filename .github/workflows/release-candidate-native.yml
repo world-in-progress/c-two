@@ -57,7 +57,6 @@ jobs:
           target: ${{ inputs.target }}
 
   build-wheels-native:
-    needs: conduit
     strategy:
       fail-fast: false
       matrix:
@@ -86,57 +85,173 @@ jobs:
           workspaces: sdk/python/native -> target
           cache-targets: false
           shared-key: candidate-native-${{ inputs.target }}
-      - name: Build and validate Python 3.10
-        if: "!cancelled() && contains(matrix.versions, '3.10')"
+      - name: Build Python 3.10
+        if: contains(matrix.versions, '3.10')
         uses: ./.github/actions/candidate-native-abi
+        with:
+          python: '3.10'
+          target: ${{ inputs.target }}
+      - name: Build Python 3.11
+        if: contains(matrix.versions, '3.11')
+        uses: ./.github/actions/candidate-native-abi
+        with:
+          python: '3.11'
+          target: ${{ inputs.target }}
+      - name: Build Python 3.12
+        if: contains(matrix.versions, '3.12')
+        uses: ./.github/actions/candidate-native-abi
+        with:
+          python: '3.12'
+          target: ${{ inputs.target }}
+      - name: Build Python 3.13
+        if: contains(matrix.versions, '3.13')
+        uses: ./.github/actions/candidate-native-abi
+        with:
+          python: '3.13'
+          target: ${{ inputs.target }}
+      - name: Build Python 3.14
+        if: contains(matrix.versions, '3.14')
+        uses: ./.github/actions/candidate-native-abi
+        with:
+          python: '3.14'
+          target: ${{ inputs.target }}
+      - name: Build Python 3.14t
+        if: contains(matrix.versions, '3.14t')
+        uses: ./.github/actions/candidate-native-abi
+        with:
+          python: '3.14t'
+          target: ${{ inputs.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rc-wheels-${{ inputs.target }}-${{ matrix.label }}
+          path: wheel-staging/
+          if-no-files-found: error
+          overwrite: true
+
+  abi-import-native:
+    needs: [conduit, build-wheels-native]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.abi-groups) }}
+    name: abi-import (${{ matrix.label }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      RC_TARGET: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source-sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: rc-conduit-${{ inputs.target }}
+          path: retained-conduit
+      - uses: actions/download-artifact@v4
+        with:
+          name: rc-wheels-${{ inputs.target }}-${{ matrix.label }}
+          path: wheels
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.versions[0] }}
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - name: Verify and execute retained inputs
+        id: retained
+        run: |
+          set -euxo pipefail
+          c4="retained-conduit/c4-${RC_TARGET}"
+          if [ "$RUNNER_OS" = "Windows" ]; then c4="${c4}.exe"; fi
+          python .github/scripts/release_candidate.py verify "$c4" wheels/*.whl
+          chmod +x "$c4"
+          "$c4" --version
+          echo "c4=$c4" >> "$GITHUB_OUTPUT"
+      - name: Validate Python 3.10
+        if: contains(matrix.versions, '3.10')
+        uses: ./.github/actions/candidate-smoke
         with:
           python: '3.10'
           target: ${{ inputs.target }}
           source-sha: ${{ inputs.source-sha }}
           fastdb-version: ${{ inputs.fastdb-version }}
           fastdb-mode: ${{ inputs.fastdb-mode }}
-      - name: Build and validate Python 3.11
-        if: "!cancelled() && contains(matrix.versions, '3.11')"
-        uses: ./.github/actions/candidate-native-abi
+          wheel-dir: wheels
+          c4-path: ${{ steps.retained.outputs.c4 }}
+      - name: Validate Python 3.11
+        if: contains(matrix.versions, '3.11')
+        uses: ./.github/actions/candidate-smoke
         with:
           python: '3.11'
           target: ${{ inputs.target }}
           source-sha: ${{ inputs.source-sha }}
           fastdb-version: ${{ inputs.fastdb-version }}
           fastdb-mode: ${{ inputs.fastdb-mode }}
-      - name: Build and validate Python 3.12
-        if: "!cancelled() && contains(matrix.versions, '3.12')"
-        uses: ./.github/actions/candidate-native-abi
+          wheel-dir: wheels
+          c4-path: ${{ steps.retained.outputs.c4 }}
+      - name: Validate Python 3.12
+        if: contains(matrix.versions, '3.12')
+        uses: ./.github/actions/candidate-smoke
         with:
           python: '3.12'
           target: ${{ inputs.target }}
           source-sha: ${{ inputs.source-sha }}
           fastdb-version: ${{ inputs.fastdb-version }}
           fastdb-mode: ${{ inputs.fastdb-mode }}
-      - name: Build and validate Python 3.13
-        if: "!cancelled() && contains(matrix.versions, '3.13')"
-        uses: ./.github/actions/candidate-native-abi
+          wheel-dir: wheels
+          c4-path: ${{ steps.retained.outputs.c4 }}
+      - name: Validate Python 3.13
+        if: contains(matrix.versions, '3.13')
+        uses: ./.github/actions/candidate-smoke
         with:
           python: '3.13'
           target: ${{ inputs.target }}
           source-sha: ${{ inputs.source-sha }}
           fastdb-version: ${{ inputs.fastdb-version }}
           fastdb-mode: ${{ inputs.fastdb-mode }}
-      - name: Build and validate Python 3.14
-        if: "!cancelled() && contains(matrix.versions, '3.14')"
-        uses: ./.github/actions/candidate-native-abi
+          wheel-dir: wheels
+          c4-path: ${{ steps.retained.outputs.c4 }}
+      - name: Validate Python 3.14
+        if: contains(matrix.versions, '3.14')
+        uses: ./.github/actions/candidate-smoke
         with:
           python: '3.14'
           target: ${{ inputs.target }}
           source-sha: ${{ inputs.source-sha }}
           fastdb-version: ${{ inputs.fastdb-version }}
           fastdb-mode: ${{ inputs.fastdb-mode }}
-      - name: Build and validate Python 3.14t
-        if: "!cancelled() && contains(matrix.versions, '3.14t')"
-        uses: ./.github/actions/candidate-native-abi
+          wheel-dir: wheels
+          c4-path: ${{ steps.retained.outputs.c4 }}
+      - name: Validate Python 3.14t
+        if: contains(matrix.versions, '3.14t')
+        uses: ./.github/actions/candidate-smoke
         with:
-          python: 3.14t
+          python: '3.14t'
           target: ${{ inputs.target }}
           source-sha: ${{ inputs.source-sha }}
           fastdb-version: ${{ inputs.fastdb-version }}
           fastdb-mode: ${{ inputs.fastdb-mode }}
+          wheel-dir: wheels
+          c4-path: ${{ steps.retained.outputs.c4 }}
+      # Finish every gate before publishing any receipt or proof.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rc-abi-${{ inputs.target }}-${{ matrix.label }}
+          path: abi-staging/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: contains(matrix.versions, '3.12')
+        with:
+          name: rc-fastdb-${{ inputs.target }}
+          path: fastdb-dist/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && contains(matrix.versions, '3.12')
+        with:
+          name: rc-standard-user-${{ inputs.target }}
+          path: standard-user-staging/
+          if-no-files-found: error
+          overwrite: true

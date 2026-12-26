@@ -11,6 +11,11 @@ from pathlib import Path
 
 import pytest
 
+from release_candidate_fixture import (
+    CandidateBuilder, OTHER_SHA, WINDOWS_TARGET, WINDOWS_ARM64_TARGET, _digest,
+    _fastdb_wheel_name, _smoke_body, seal_candidate,
+)
+
 _ROOT = next(
     parent
     for parent in Path(__file__).resolve().parents
@@ -415,49 +420,44 @@ def candidate_tree(tmp_path: Path) -> Path:
                 continue
             tag = "cp" + python.replace(".", "")
             decision = fastdb_decision(target, python)
-            if decision["mode"] == "sdist" and python == "3.12":
-                # This ABI job rebuilt the same sdist independently; it is
-                # not the byte-identical wheel retained by provisioning.
-                decision["built_wheel"]["sha256"] = digest_of(b"independent ABI build")
             if decision["mode"] == "wheel":
                 fastdb_name, fastdb_sha = decision["filename"], decision["sha256"]
             else:
                 fastdb_name = decision["built_wheel"]["name"]
                 fastdb_sha = decision["built_wheel"]["sha256"]
-            receipt = {
-                "schema": "c-two.installed-wheel-smoke.v1",
-                "status": "passed",
-                "source_commit_sha": SOURCE_SHA,
-                "platform": "test",
-                "artifacts": [
-                    {"name": fastdb_name, "sha256": fastdb_sha, "bytes": 5,
-                     "distribution": "fastdb4py", "version": "0.2.1"},
-                    {"name": f"c_two-0.6.0-{tag}-{tag}-{PLATFORM_BY_TARGET[target]}.whl",
-                     "sha256": wheel_sha[
-                         f"c_two-0.6.0-{tag}-{tag}-{PLATFORM_BY_TARGET[target]}.whl"],
-                     "bytes": 6, "distribution": "c-two", "version": "0.6.0"},
-                    {"name": conduit_name(target), "sha256": digest_of(f"conduit:{target}".encode()),
-                     "bytes": 7},
-                ],
-                "row": {"target": target, "python": python, "fastdb_mode": decision["mode"]},
-                "wheel_abi": {"interpreter": tag, "abi": tag},
-                "fastdb": decision,
-                "conduit_version": "c4 0.1.0-rc.1",
-                "checks": [
-                    {"status": "passed", "versions": {"c-two": "0.6.0"}},
-                    {"status": "passed", "versions": {"c-two": "0.6.0"}},
-                ],
-            }
+            artifacts = [
+                {"name": fastdb_name, "sha256": fastdb_sha, "bytes": 5,
+                 "distribution": "fastdb4py", "version": "0.2.1"},
+                {"name": f"c_two-0.6.0-{tag}-{tag}-{PLATFORM_BY_TARGET[target]}.whl",
+                 "sha256": wheel_sha[f"c_two-0.6.0-{tag}-{tag}-{PLATFORM_BY_TARGET[target]}.whl"],
+                 "bytes": 6, "distribution": "c-two", "version": "0.6.0"},
+                {"name": conduit_name(target), "sha256": digest_of(f"conduit:{target}".encode()),
+                 "bytes": 7},
+            ]
+            receipt = _smoke_body(artifacts=artifacts, c_two_version="0.6.0", c4_version="0.1.0-rc.1",
+                                  administrator=False)
+            receipt.update(source_commit_sha=SOURCE_SHA,
+                           row={"target": target, "python": python, "fastdb_mode": decision["mode"]},
+                           wheel_abi={"interpreter": tag, "abi": tag}, fastdb=decision)
+            if python == "3.12" and target.endswith("-pc-windows-msvc"):
+                name = f"standard-user-{target}.json"
+                retain(name, json.dumps(receipt).encode())
+                retain(name + ".wrapper.json", json.dumps({
+                    "schema": "c-two.standard-user-wrapper.v1", "status": "passed", "errors": [],
+                    "cleanup": dict.fromkeys(("processes_exited", "workspace_removed", "account_removed"), True),
+                }).encode())
             retain(f"abi-{target}-{python}.json",
                    json.dumps(receipt, indent=2, sort_keys=True).encode())
 
     # Provisioning receipts: the wheel-mode target's published decision and
     # the sdist-mode target's built-wheel decision (which legitimizes the
     # retained built FastDB wheel in the proof inventory).
+    base = {"schema": "c-two.fastdb-release.resolution.v1", "project": "fastdb4py", "version": "0.2.1"}
     for target in TARGETS:
-        retain(f"fastdb-{target}.json", json.dumps({
-            "schema": "c-two.fastdb-release.resolution.v1",
-            **fastdb_decision(target, "3.12")}, indent=2).encode())
+        retain(f"fastdb-{target}.json", json.dumps({**base, **fastdb_decision(target, "3.12")}).encode())
+    retain("fastdb-sdist.json", json.dumps({
+        **base, "mode": "sdist", "filename": "fastdb4py-0.2.1.tar.gz", "sha256": SDIST_SHA,
+    }).encode())
 
     retain("rc-context.json", json.dumps(
         {"schema": "c-two.release-candidate.context.v2",
@@ -465,31 +465,23 @@ def candidate_tree(tmp_path: Path) -> Path:
     retain("rc-fastdb-public.json", json.dumps(
         {"schema": "c-two.fastdb-release.listing.v1",
          "files": sorted(listing_files, key=lambda file: file["filename"])}).encode())
-    retain("smoke-x86_64-unknown-linux-gnu.json", json.dumps(
-        {"schema": "c-two.installed-wheel-smoke.v1", "status": "passed",
-         "source_commit_sha": SOURCE_SHA,
-         "conduit_version": "c4 0.1.0-rc.1",
-         "artifacts": [
-             {"name": conduit_name("x86_64-unknown-linux-gnu"),
-              "sha256": digest_of(b"conduit:x86_64-unknown-linux-gnu"), "bytes": 7},
-         ]}).encode())
     retain("sdist-inspect.json", json.dumps(
         {"schema": "c-two.release-candidate.sdist-inspection.v1", "status": "passed",
-         "source_commit_sha": SOURCE_SHA,
+         "source_commit_sha": SOURCE_SHA, "archive": "c_two-0.6.0.tar.gz",
          "project": {"name": "c-two", "version": "0.6.0"}}).encode())
+    lifecycle = json.loads(payload_by_name["abi-x86_64-unknown-linux-gnu-3.12.json"])
+    ctwo = lifecycle["artifacts"][1]
+    ctwo.update(name="c_two-0.6.0-cp312-cp312-manylinux_2_39_x86_64.whl", sha256=digest_of(b"isolated"))
     retain("sdist-proof.json", json.dumps(
         {"schema": "c-two.release-candidate.sdist-proof.v1", "status": "executed",
          "source_commit_sha": SOURCE_SHA,
          "sdist": {"name": "c_two-0.6.0.tar.gz", "sha256": digest_of(b"sdist")},
-         "lifecycle": {
-             "schema": "c-two.installed-wheel-smoke.v1", "status": "passed",
-             "source_commit_sha": SOURCE_SHA,
-             "conduit_version": "c4 0.1.0-rc.1",
-             "artifacts": [
-                 {"name": conduit_name("x86_64-unknown-linux-gnu"),
-                  "sha256": digest_of(b"conduit:x86_64-unknown-linux-gnu"), "bytes": 7},
-             ],
-         }}).encode())
+         "isolated_wheel": {"name": ctwo["name"], "sha256": ctwo["sha256"]},
+         "link_mode": "system", "standalone_import": "passed",
+         "sdk": {"version": "0.2.1", "source_sha": SOURCE_SHA},
+         "bundled_fastdb_libs": ["libfastdb.so"],
+         "elf_dynamic": {"runpath": "$ORIGIN/../c_two.libs", "needed": ["libfastdb.so"]},
+         "fastdb": lifecycle["fastdb"], "lifecycle": lifecycle}).encode())
     return root
 
 
@@ -500,6 +492,7 @@ def manifest_args(root: Path, output: Path) -> list[str]:
         "--event", "push", "--ref", "refs/heads/dev-feature",
         "--meta", "c_two_version=0.6.0", "--meta", "c3_version=0.2.0",
         "--meta", "c4_version=0.1.0-rc.1",
+        "--meta", "fastdb_version=0.2.1", "--meta", f"fastdb_source_rev={SOURCE_SHA}",
         "--expect-cli", str(len(TARGETS)),
         "--expect-conduit", str(len(TARGETS)),
         "--expect-wheels", str(len(ABI_ROWS)),
@@ -513,15 +506,15 @@ def manifest_args(root: Path, output: Path) -> list[str]:
         args += ["--require-cli-name", cli_name(target), "--require-conduit-name", conduit_name(target)]
     for python in PYTHONS:
         args += ["--expect-abi-python", python]
-    for prefix in ("rc-context", "abi-", "smoke-", "sdist-"):
+    for prefix in ("rc-context", "abi-", "sdist-"):
         args += ["--require-source-sha-prefix", prefix]
-    for prefix in ("rc-context", "rc-fastdb-public", "fastdb-", "smoke-", "abi-", "sdist-"):
+    for prefix in ("rc-context", "rc-fastdb-public", "fastdb-", "standard-user-", "abi-", "sdist-"):
         args += ["--expect-json-prefix", prefix]
     args += [
         "--expect-json-count", "rc-context=1",
         "--expect-json-count", "rc-fastdb-public=1",
-        "--expect-json-count", "fastdb-=3",
-        "--expect-json-count", "smoke-=1",
+        "--expect-json-count", "fastdb-=4",
+        "--expect-json-count", "standard-user-=2",
         "--expect-json-count", f"abi-={len(ABI_ROWS)}",
         "--expect-json-count", "sdist-=2",
     ]
@@ -600,9 +593,9 @@ def test_manifest_fails_on_missing_sidecar_unexpected_receipt_and_bad_wheel(rc, 
 def test_manifest_fails_on_wrong_receipt_counts(rc, tmp_path, capsys):
     root = candidate_tree(tmp_path)
     args = manifest_args(root, root / "rc-manifest.json")
-    args[args.index("--expect-json-count") + 1] = "smoke-=2"
+    args[args.index("--expect-json-count") + 1] = "fastdb-=5"
     assert rc.main(args) == 1
-    assert "expected 2 receipts with prefix 'smoke-', found 1" in capsys.readouterr().err
+    assert "expected 5 receipts with prefix 'fastdb-', found 4" in capsys.readouterr().err
 
 
 def test_manifest_fails_on_non_passing_receipt_status(rc, tmp_path, capsys):
@@ -657,15 +650,15 @@ def test_manifest_fails_when_receipt_bytes_do_not_match_retained_artifacts(rc, t
     assert rc.main(manifest_args(root, root / "rc-manifest.json")) == 1
     assert "conduit bytes do not match" in capsys.readouterr().err
 
-    root = candidate_tree(tmp_path / "bad-smoke")
-    rewrite_receipt(root, "smoke-x86_64-unknown-linux-gnu.json",
+    root = candidate_tree(tmp_path / "bad-conduit-version")
+    rewrite_receipt(root, "abi-x86_64-unknown-linux-gnu-3.12.json",
                     lambda receipt: receipt.update(conduit_version="c4 9.9.9"))
     assert rc.main(manifest_args(root, root / "rc-manifest.json")) == 1
     assert "conduit_version" in capsys.readouterr().err
 
     root = candidate_tree(tmp_path / "bad-sdist")
     rewrite_receipt(root, "sdist-proof.json",
-                    lambda receipt: receipt["lifecycle"]["artifacts"][0].update(sha256="0" * 64))
+                    lambda receipt: receipt["lifecycle"]["artifacts"][2].update(sha256="0" * 64))
     assert rc.main(manifest_args(root, root / "rc-manifest.json")) == 1
     assert "conduit bytes do not match" in capsys.readouterr().err
 
@@ -691,8 +684,8 @@ def test_manifest_fails_when_fastdb_proof_is_not_verified_metadata(rc, tmp_path,
     args[args.index("--expect-fastdb-proof") + 1] = "7"
     assert rc.main(args) == 1
     errors = capsys.readouterr().err
-    assert f"retained FastDB wheel {stray}" in errors
-    assert "neither the verified published file nor a receipt-built wheel" in errors
+    assert stray in errors
+    assert "unbound by cp312 provisioning receipts" in errors
 
     # A retained sdist whose bytes disagree with the published listing is
     # rejected even though exactly one sdist is present.
@@ -786,6 +779,8 @@ def test_manifest_rejects_incomplete_or_invented_windows_arm64_rows(rc, tmp_path
         sidecar_for_tree(write(root, replacement, original.read_bytes()))
         original.unlink()
         original.with_name(original.name + ".sha256").unlink()
+        machines = receipt["native_architecture"]["pe_machines"]
+        machines[replacement] = machines.pop(wheel["name"])
         wheel["name"] = replacement
         if mutation == "python-3.10":
             receipt["row"]["python"] = "3.10"
@@ -836,7 +831,7 @@ def test_candidate_smoke_reuses_verified_abi_fastdb_bytes(rc, tmp_path, monkeypa
                         built_wheel={"name": wheel_name, "sha256": digest,
                                      "bytes": wheel.stat().st_size,
                                      "derived_from_sdist_sha256": hashlib.sha256(sdist.read_bytes()).hexdigest()})
-    write(tmp_path, f"abi-{target}-3.12.json", json.dumps({
+    write(tmp_path / "abi-staging", f"abi-{target}-3.12.json", json.dumps({
         "status": "passed", "source_commit_sha": "a" * 40,
         "row": {"target": target, "python": "3.12"}, "fastdb": decision,
     }).encode())
@@ -845,6 +840,7 @@ def test_candidate_smoke_reuses_verified_abi_fastdb_bytes(rc, tmp_path, monkeypa
     monkeypatch.setenv("RC_TARGET", target)
     monkeypatch.setenv("SOURCE_SHA", "a" * 40)
     monkeypatch.setenv("ABI_ROOT", abi_root)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "github-output"))
     if tampered:
         wheel.write_bytes(b"changed after the ABI receipt")
         with pytest.raises(AssertionError):
@@ -859,29 +855,6 @@ def test_candidate_smoke_reuses_verified_abi_fastdb_bytes(rc, tmp_path, monkeypa
     assert (proof / wheel_name).read_bytes() == wheel.read_bytes()
     assert json.loads((proof / f"fastdb-{target}.json").read_text()) == decision
     assert rc.main(["verify", str(proof / wheel_name), str(proof / f"fastdb-{target}.json")]) == 0
-
-
-def test_native_abi_staging_does_not_reupload_earlier_rows(tmp_path):
-    import os
-    import subprocess
-    import yaml
-
-    action = yaml.safe_load((_ROOT / ".github/actions/candidate-native-abi/action.yml").read_text())
-    script = next(step["run"] for step in action["runs"]["steps"]
-                  if step.get("name") == "Stage the wheel, its sidecar, and the receipt")
-    for version in ("3.10", "3.11", "3.12"):
-        tag = "cp" + version.replace(".", "")
-        wheel = f"c_two-0.7.4-{tag}-{tag}-macosx_11_0_arm64.whl"
-        receipt = f"abi-aarch64-apple-darwin-{version}.json"
-        for name in (wheel, wheel + ".sha256"):
-            write(tmp_path, f"sdk/python/dist/{version}/{name}", version.encode())
-        for name in (receipt, receipt + ".sha256"):
-            write(tmp_path, name, version.encode())
-        subprocess.run(["bash", "-c", script], cwd=tmp_path, check=True, capture_output=True,
-                       env={**os.environ, "RC_TARGET": "aarch64-apple-darwin", "RC_PYTHON": version})
-        row = tmp_path / "staging" / version
-        assert {path.name for path in row.iterdir()} == {wheel, wheel + ".sha256", receipt, receipt + ".sha256"}
-        assert {path.read_bytes() for path in row.iterdir()} == {version.encode()}
 
 
 def test_sdist_workflow_enables_maturin_pep517_repair(tmp_path, monkeypatch):
@@ -923,19 +896,27 @@ def test_target_workflows_keep_the_complete_abi_inventory_and_local_dependencies
                "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc",
                "aarch64-pc-windows-msvc"}
     rows = []
-    for family, consumer in (("native", "build-wheels-native"), ("linux", "abi-import-linux")):
+    for family, consumer in (("native", "abi-import-native"), ("linux", "abi-import-linux")):
         caller = root["jobs"][family]
         assert caller["needs"] == "context"
         assert caller["with"]["source-sha"] == "${{ needs.context.outputs.source_sha }}"
         workflow = yaml.safe_load((_ROOT / caller["uses"]).read_text())
         job = workflow["jobs"][consumer]
-        assert job["needs"] == ("conduit" if family == "native" else ["conduit", "build-wheels-linux"])
+        assert job["needs"] == ["conduit", f"build-wheels-{family}"]
+        build = workflow["jobs"][f"build-wheels-{family}"]
+        assert "needs" not in build
+        uploads = [step for step in job["steps"] if step.get("uses") == "actions/upload-artifact@v4"]
+        assert job["steps"][-len(uploads):] == uploads
+        assert all(step["with"]["overwrite"] for step in uploads)
+        if family == "native":
+            assert build["steps"][-1]["with"]["name"] == "rc-wheels-${{ inputs.target }}-${{ matrix.label }}"
+            assert sum(step.get("uses") == "actions/upload-artifact@v4" for step in build["steps"]) == 1
         for builder, product in (("cli", "c3"), ("conduit", "c4")):
-            build = workflow["jobs"][builder]
-            assert build["name"] == product and "needs" not in build
-            assert build["steps"][0]["with"]["ref"] == "${{ inputs.source-sha }}"
-            assert build["steps"][1]["uses"] == f"./.github/actions/candidate-{builder}"
-            assert build["steps"][1]["with"]["target"] == "${{ inputs.target }}"
+            binary = workflow["jobs"][builder]
+            assert binary["name"] == product and "needs" not in binary
+            assert binary["steps"][0]["with"]["ref"] == "${{ inputs.source-sha }}"
+            assert binary["steps"][1]["uses"] == f"./.github/actions/candidate-{builder}"
+            assert binary["steps"][1]["with"]["target"] == "${{ inputs.target }}"
         if family == "linux":
             assert workflow["jobs"]["sdist"]["needs"] == "conduit"
             conduit_action = workflow["jobs"]["conduit"]["steps"][1]
@@ -949,17 +930,21 @@ def test_target_workflows_keep_the_complete_abi_inventory_and_local_dependencies
                                6 if platform["target"].endswith("windows-msvc") else 2)
                 assert len(groups) == group_count
                 actual_versions = [version for group in groups for version in group["versions"]]
-                calls = [step for step in job["steps"] if step.get("uses") == "./.github/actions/candidate-native-abi"]
-                assert {step["with"]["python"] for step in calls} == versions
-                for step in calls:
-                    version = step["with"]["python"]
-                    assert step["if"] == f"!cancelled() && contains(matrix.versions, '{version}')"
+                for abi_job, action in ((build, "candidate-native-abi"), (job, "candidate-smoke")):
+                    calls = [step for step in abi_job["steps"] if step.get("uses") == f"./.github/actions/{action}"]
+                    assert {step["with"]["python"] for step in calls} == versions
+                    for step in calls:
+                        version = step["with"]["python"]
+                        assert step["if"] == f"contains(matrix.versions, '{version}')"
             else:
                 actual_versions = job["strategy"]["matrix"]["python"]
             rows.extend((platform["target"], version) for version in actual_versions)
     expected = {(target, version) for target in targets for version in versions
                 if (target, version) != ("aarch64-pc-windows-msvc", "3.10")}
     assert len(rows) == 35 and set(rows) == expected
+    intel = next(platform for platform in root["jobs"]["native"]["strategy"]["matrix"]["include"]
+                 if platform["target"] == "x86_64-apple-darwin")
+    assert [len(group["versions"]) for group in intel["abi-groups"]] == [3, 3]
     assert set(root["jobs"]["manifest"]["needs"]) == {"context", "native", "linux", "java-smoke"}
 
 
@@ -1148,3 +1133,223 @@ def test_manifest_accepts_prerelease_versions_and_rejects_invalid_meta_versions(
     )
     assert rc.main(manifest_args(root4, root4 / "rc-manifest.json")) == 1
     assert "sdist-inspect.json project" in capsys.readouterr().err
+
+
+def test_manifest_seals_all_54_candidate_receipts(rc, tmp_path):
+    code, output = seal_candidate(rc, tmp_path / "candidate", CandidateBuilder())
+    assert code == 0
+    manifest = json.loads(output.read_text())
+    assert manifest["counts"]["receipts"] == 54
+    assert not any(entry["name"].startswith("smoke-") for entry in manifest["receipts"])
+
+
+@pytest.mark.parametrize("target", ["aarch64-apple-darwin", WINDOWS_ARM64_TARGET])
+def test_fastdb_provisioning_cannot_substitute_another_targets_proof(
+    rc, tmp_path: Path, capsys, target: str,
+) -> None:
+    builder = CandidateBuilder()
+    other = json.loads(builder.members["fastdb-x86_64-apple-darwin.json"])
+    builder._rewrite_json(f"fastdb-{target}.json", other)
+    code, plan = seal_candidate(rc, tmp_path / "candidate", builder)
+    assert code == 1 and not plan.exists()
+    assert "FastDB proof wheel" in capsys.readouterr().err
+
+
+def test_fastdb_provisioning_missing_wheel_with_null_digest_is_rejected(
+    rc, tmp_path: Path, capsys,
+) -> None:
+    builder = CandidateBuilder()
+    receipt = f"fastdb-{WINDOWS_ARM64_TARGET}.json"
+    decision = json.loads(builder.members[receipt])
+    decision["filename"] = decision["filename"].replace("-cp312", "-1-cp312", 1)
+    decision["sha256"] = None
+    builder._rewrite_json(receipt, decision)
+    code, plan = seal_candidate(rc, tmp_path / "candidate", builder)
+    assert code == 1 and not plan.exists()
+    assert "has no FastDB decision SHA-256" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("receipt_name", "mutate"),
+    [
+        ("abi-x86_64-unknown-linux-gnu-3.11.json",
+         lambda p: p["artifacts"][1].update(sha256=_digest("0"))),
+        ("abi-x86_64-unknown-linux-gnu-3.11.json",
+         lambda p: p["row"].update(python="3.12")),
+        ("abi-x86_64-pc-windows-msvc-3.14t.json",
+         lambda p: p["wheel_abi"].update(abi="cp314")),
+        ("abi-x86_64-unknown-linux-gnu-3.10.json",
+         lambda p: p["fastdb"].update(filename="fastdb4py-0.2.1-cp310-cp310-unheard-of.whl")),
+        ("abi-x86_64-unknown-linux-gnu-3.10.json",
+         lambda p: p.update(source_commit_sha=OTHER_SHA)),
+        ("abi-x86_64-unknown-linux-gnu-3.12.json",
+         lambda p: p.update(status="failed")),
+        ("abi-x86_64-unknown-linux-gnu-3.12.json",
+         lambda p: p["cleanup"].update(processes_exited=False)),
+        ("abi-aarch64-apple-darwin-3.12.json",
+         lambda p: p.update(borrowed_inputs_invalidated=0)),
+        ("abi-x86_64-apple-darwin-3.12.json",
+         lambda p: p["checks"][0].update(transport="relay")),
+        ("standard-user-x86_64-pc-windows-msvc.json",
+         lambda p: p["identity"].update(administrator=True)),
+        ("standard-user-x86_64-pc-windows-msvc.json.wrapper.json",
+         lambda p: p["cleanup"].update(account_removed=False)),
+        ("standard-user-aarch64-pc-windows-msvc.json",
+         lambda p: p["identity"].update(administrator=True)),
+        ("standard-user-aarch64-pc-windows-msvc.json.wrapper.json",
+         lambda p: p["cleanup"].update(account_removed=False)),
+        ("abi-aarch64-pc-windows-msvc-3.11.json",
+         lambda p: p["row"].update(python="3.10")),
+        ("abi-x86_64-pc-windows-msvc-3.10.json", lambda p: p.pop("base_install")),
+        ("abi-aarch64-apple-darwin-3.12.json", lambda p: p["base_install"].update(optional_modules_loaded=True)),
+        ("abi-x86_64-unknown-linux-gnu-3.12.json", lambda p: p["base_install"].update(optional_dependencies_present=True)),
+        ("sdist-proof.json", lambda p: p["lifecycle"]["base_install"].update(transports=["thread"])),
+        ("sdist-proof.json", lambda p: p.update(standalone_import="failed")),
+        ("sdist-proof.json", lambda p: p["lifecycle"].update(status="failed")),
+        ("sdist-proof.json", lambda p: p["lifecycle"]["cleanup"].update(processes_exited=False)),
+        ("sdist-proof.json", lambda p: p["lifecycle"]["artifacts"][2].update(sha256=_digest("0"))),
+        ("sdist-proof.json", lambda p: p["elf_dynamic"].update(runpath="/tmp/sdk/lib")),
+        ("sdist-proof.json", lambda p: p["sdist"].update(sha256=_digest("0"))),
+    ],
+)
+def test_candidate_receipt_deviations_fail_closed(
+    rc, tmp_path: Path, receipt_name: str, mutate
+) -> None:
+    builder = CandidateBuilder()
+    payload = json.loads(builder.members[receipt_name])
+    mutate(payload)
+    builder._rewrite_json(receipt_name, payload)
+    code, plan = seal_candidate(rc, tmp_path / "candidate", builder)
+    assert code == 1
+    assert not plan.exists()
+
+
+@pytest.mark.parametrize("name,mutate,error", [
+    ("abi-aarch64-pc-windows-msvc-3.12.json",
+     lambda p: p["native_architecture"].update(python_platform="win-amd64"), "native win-arm64 Python"),
+    ("abi-x86_64-pc-windows-msvc-3.12.json",
+     lambda p: p["native_architecture"]["pe_machines"].pop(p["artifacts"][0]["name"]), "lacks native PE evidence"),
+    ("standard-user-aarch64-pc-windows-msvc.json",
+     lambda p: p["native_architecture"]["pe_machines"].update({"wrong.dll": 0x8664}), "PE machines"),
+    ("abi-x86_64-unknown-linux-gnu-3.12.json",
+     lambda p: p["checks"][1].update(observed_mode="ipc"), "observed_mode"),
+    ("abi-x86_64-unknown-linux-gnu-3.12.json",
+     lambda p: p["checks"][0].update(held_view_invalidated=False), "did not invalidate held views"),
+    ("standard-user-aarch64-pc-windows-msvc.json",
+     lambda p: p["cleanup"]["errors"].append("unexpected exit"), "cleanup errors"),
+    ("standard-user-aarch64-pc-windows-msvc.json.wrapper.json",
+     lambda p: p["errors"].append("unexpected exit"), "wrapper errors"),
+    ("sdist-proof.json", lambda p: p["sdk"].update(version="0.0.0"), "Core SDK source/version mismatch"),
+    ("sdist-proof.json", lambda p: p["sdk"].update(source_sha=OTHER_SHA), "Core SDK source/version mismatch"),
+    ("sdist-proof.json", lambda p: p.update(link_mode="source"), "link_mode"),
+    ("sdist-proof.json", lambda p: p.update(bundled_fastdb_libs=[]), "bundled FastDB runtime dependency"),
+    ("sdist-proof.json", lambda p: p["elf_dynamic"].update(runpath="$ORIGIN/libs:/tmp/sdk/lib"),
+     "runtime search paths"),
+    ("fastdb-sdist.json", lambda p: p.update(filename="fastdb4py-0.0.0.tar.gz"),
+     "does not bind the retained FastDB sdist"),
+])
+def test_manifest_reports_the_failing_proof_field(rc, tmp_path, capsys, name, mutate, error):
+    builder = CandidateBuilder()
+    payload = json.loads(builder.members[name])
+    mutate(payload)
+    builder._rewrite_json(name, payload)
+    code, output = seal_candidate(rc, tmp_path / "candidate", builder)
+    assert code == 1 and not output.exists()
+    assert error in capsys.readouterr().err
+
+
+def test_provisioning_receipt_must_derive_from_the_retained_source(rc, tmp_path, capsys):
+    builder = CandidateBuilder()
+    name = "fastdb-aarch64-unknown-linux-gnu.json"
+    receipt = json.loads(builder.members[name])
+    receipt["built_wheel"]["derived_from_sdist_sha256"] = _digest("0")
+    builder._rewrite_json(name, receipt)
+    code, plan = seal_candidate(rc, tmp_path / "candidate", builder)
+    assert code == 1 and not plan.exists()
+    assert "built-wheel derivation" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("receipt_name,mutate", [
+    ("abi-x86_64-unknown-linux-gnu-3.12.json",
+     lambda p: p["artifacts"][1].update(version="0.5.9")),
+    ("abi-x86_64-unknown-linux-gnu-3.12.json",
+     lambda p: p.update(conduit_version="c4 0.1.9")),
+    ("abi-x86_64-unknown-linux-gnu-3.12.json",
+     lambda p: p["checks"][0]["versions"].update({"c-two": "0.5.9"})),
+    ("abi-x86_64-unknown-linux-gnu-3.12.json",
+     lambda p: p.update(conduit_version="c3 0.1.0-rc.1")),
+    (f"standard-user-{WINDOWS_ARM64_TARGET}.json", lambda p: p.pop("conduit_version")),
+    ("sdist-inspect.json",
+     lambda p: p["project"].update(version="0.5.9")),
+    ("sdist-proof.json",
+     lambda p: p["lifecycle"].update(conduit_version="c4 0.1.9")),
+    ("sdist-proof.json",
+     lambda p: p["lifecycle"]["artifacts"][0].update(version="0.5.9")),
+])
+def test_manifest_rejects_receipt_version_mismatches(
+    rc, tmp_path: Path, receipt_name: str, mutate,
+) -> None:
+    builder = CandidateBuilder()
+    payload = json.loads(builder.members[receipt_name])
+    mutate(payload)
+    builder._rewrite_json(receipt_name, payload)
+    code, plan = seal_candidate(rc, tmp_path / "candidate", builder)
+    assert code == 1
+    assert not plan.exists()
+
+
+def test_sdist_proof_rejects_unnormalized_isolated_wheel_filename_spelling(
+    rc, tmp_path: Path, capsys,
+) -> None:
+    builder = CandidateBuilder(c_two_version="0.13.0rc1", c3_version="0.9.0-rc.1")
+    unnormalized = "c_two-0.13.0RC01-cp312-cp312-manylinux_2_39_x86_64.whl"
+    proof = json.loads(builder.members["sdist-proof.json"])
+    proof["isolated_wheel"]["name"] = unnormalized
+    proof["lifecycle"]["artifacts"][0]["name"] = unnormalized
+    builder._rewrite_json("sdist-proof.json", proof)
+    code, plan_path = seal_candidate(rc, tmp_path / "candidate", builder)
+    assert code == 1
+    assert not plan_path.exists()
+    assert "isolated_wheel" in capsys.readouterr().err
+
+
+def test_manifest_rejects_java_smoke_for_different_jar(rc, tmp_path, capsys):
+    builder = CandidateBuilder()
+    name = "java-smoke-linux-x86_64.json"
+    receipt = json.loads(builder.members[name])
+    receipt["jar_sha256"] = "f" * 64
+    builder._rewrite_json(name, receipt)
+    status, output = seal_candidate(rc, tmp_path / "candidate", builder)
+    assert status == 1 and not output.exists()
+    assert f"{name} does not bind the retained main JAR" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mutation", ["renamed-fastdb-receipt", "wrong-fastdb-platform", "wrong-fastdb-abi"])
+def test_manifest_rejects_wrong_fastdb_proof_rows(rc, tmp_path, capsys, mutation):
+    builder = CandidateBuilder()
+    target = WINDOWS_ARM64_TARGET
+    if mutation == "renamed-fastdb-receipt":
+        name = f"fastdb-{target}.json"
+        decision = json.loads(builder.members[name])
+        builder.drop_member(name)
+        builder._record_receipt("fastdb-unrelated-target.json", decision)
+    else:
+        builder.drop_member(_fastdb_wheel_name(target, "3.12"))
+        replacement = (_fastdb_wheel_name(WINDOWS_TARGET, "3.12").replace("-cp312", "-1-cp312", 1)
+                       if mutation == "wrong-fastdb-platform" else _fastdb_wheel_name(target, "3.11"))
+        entry = builder._put(replacement, b"incorrect FastDB proof row")
+        builder.fastdb_proof.append(entry)
+        # Keep provenance and receipt identities consistent so the row's
+        # platform/ABI check, rather than a missing hash binding, rejects it.
+        listing = json.loads(builder.members["rc-fastdb-public.json"])
+        listing["files"].append({"filename": replacement, "sha256": entry["sha256"],
+                                 "packagetype": "bdist_wheel"})
+        builder._rewrite_json("rc-fastdb-public.json", listing)
+        receipt_name = f"fastdb-{target}.json"
+        decision = json.loads(builder.members[receipt_name])
+        decision.update(filename=replacement, sha256=entry["sha256"])
+        builder._rewrite_json(receipt_name, decision)
+    code, manifest = seal_candidate(rc, tmp_path / "candidate", builder)
+    assert code == 1 and not manifest.exists()
+    assert ("provisioning receipts must be exactly" if mutation == "renamed-fastdb-receipt"
+            else "does not support the cp312 target") in capsys.readouterr().err

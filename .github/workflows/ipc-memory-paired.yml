@@ -33,6 +33,7 @@ jobs:
     outputs:
       baseline_sha: ${{ steps.commits.outputs.baseline_sha }}
       candidate_sha: ${{ steps.commits.outputs.candidate_sha }}
+      fastdb_source_sha: ${{ steps.fastdb.outputs.fastdb_source_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +54,9 @@ jobs:
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
             printf '%s_sha=%s\n' "$side" "$sha" >> "$GITHUB_OUTPUT"
           done
+      - name: Read the candidate FastDB pin
+        id: fastdb
+        run: python refs/candidate/tools/ci/fastdb_pin.py --emit-github
 
   paired:
     needs: resolve-refs
@@ -77,13 +81,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: world-in-progress/fastdb
-          ref: 9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057
+          ref: ${{ needs.resolve-refs.outputs.fastdb_source_sha }}
           path: baseline/fastdb
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: world-in-progress/fastdb
-          ref: 9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057
+          ref: ${{ needs.resolve-refs.outputs.fastdb_source_sha }}
           path: candidate/fastdb
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

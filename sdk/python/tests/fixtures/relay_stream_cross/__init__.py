@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -22,6 +23,9 @@ from tests.fixtures.stream_matrix import (
     Portable, REPOSITORY, RUST_SOURCE, RustHarness, SPEC, build_payload, inspect,
     process_environment,
 )
+
+sys.path.insert(0, str(REPOSITORY))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
 
 
 ITEM_BYTES = 128 * 1024
@@ -365,6 +369,7 @@ def relay_cross_rust(tmp_path_factory):
         (root / "fixtures" / name).write_text(json.dumps(value), encoding="utf-8")
     # Match the CLI/native extension's immutable FastDB source input. Cargo
     # patches belong to the root manifest and are not inherited from sdk/rust.
+    fastdb_pin = load_fastdb_pin()
     (root / "Cargo.toml").write_text(f'''[package]
 name = "c-two-relay-stream-cross"
 version = "0.0.0"
@@ -373,11 +378,11 @@ publish = false
 
 [dependencies]
 c-two = {{ path = {json.dumps(str(REPOSITORY / "sdk/rust"))} }}
-fastdb = "=0.4.1"
+fastdb = "={fastdb_pin.core_version}"
 serde_json = "1"
 
 [patch.crates-io]
-fastdb-sys = {{ git = "https://github.com/world-in-progress/fastdb", rev = "9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057" }}
+fastdb-sys = {{ git = "https://github.com/world-in-progress/fastdb", rev = "{fastdb_pin.source_rev}" }}
 ''', encoding="utf-8")
     target = REPOSITORY / "core/target"
     result = subprocess.run(

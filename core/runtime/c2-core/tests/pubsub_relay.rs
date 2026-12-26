@@ -771,7 +771,7 @@ fn evicted_http_client_reports_transport_failure_without_a_partial_delivery() {
     let slow = fixture.sub();
     let fast = fixture.sub();
     let publisher = fixture.registration.publisher("state").unwrap();
-    for seq in 1..=2 {
+    let publish_and_check = |seq| {
         assert_eq!(
             publisher
                 .publish(vec![seq as u8; frame_size as usize])
@@ -780,15 +780,24 @@ fn evicted_http_client_reports_transport_failure_without_a_partial_delivery() {
         );
         let item = fast.next_delivery().unwrap();
         assert_eq!(item.seq(), seq);
+        assert_eq!(item.bytes().len(), frame_size as usize);
         assert!(item.bytes().iter().all(|byte| *byte == seq as u8));
+    };
+    let slow_evicted = || fixture.relay.domain_snapshot().operations.used_operations == 1;
+    let slow_blocked = || fixture.relay.blocked_topic_subscribers_for_test() > 0;
+    // The loopback socket and the client's background reader can absorb
+    // several frames before an unread subscription blocks the relay.
+    let mut published = 0;
+    while published < 12 && !slow_blocked() && !slow_evicted() {
+        published += 1;
+        publish_and_check(published);
     }
-    wait_until(|| {
-        fixture.relay.blocked_topic_subscribers_for_test() > 0
-            || fixture.relay.domain_snapshot().operations.used_operations == 1
-    });
-    assert_eq!(publisher.publish(vec![3; frame_size as usize]).unwrap(), 3);
-    assert_eq!(fast.next_delivery().unwrap().seq(), 3);
-    wait_until(|| fixture.relay.domain_snapshot().operations.used_operations == 1);
+    wait_until(|| slow_blocked() || slow_evicted());
+    if !slow_evicted() {
+        published += 1;
+        publish_and_check(published);
+    }
+    wait_until(slow_evicted);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -796,7 +805,7 @@ fn evicted_http_client_reports_transport_failure_without_a_partial_delivery() {
         .unwrap();
     let mut last_seq = 0;
     let mut terminal = None;
-    for _ in 0..4 {
+    for _ in 0..=published {
         match runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(15), slow.next_delivery_async()).await
@@ -804,7 +813,7 @@ fn evicted_http_client_reports_transport_failure_without_a_partial_delivery() {
             .expect("slow client did not observe connection termination")
         {
             Ok(item) => {
-                assert!(item.seq() > last_seq);
+                assert!(item.seq() > last_seq && item.seq() <= published);
                 assert_eq!(item.bytes().len(), frame_size as usize);
                 assert!(item.bytes().iter().all(|byte| *byte == item.seq() as u8));
                 last_seq = item.seq();

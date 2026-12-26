@@ -38,6 +38,9 @@ from tests.fixtures.portable_interop import (
 )
 
 REPOSITORY = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(REPOSITORY))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
+
 RUST_HARNESS_SOURCE = (
     REPOSITORY
     / "sdk/python/tests/fixtures/portable_interop_rust.rs"
@@ -154,7 +157,7 @@ publish = false
 
 [dependencies]
 c-two = {{ version = "0.1.0", path = {_path_dependency(REPOSITORY / "sdk/rust")} }}
-fastdb = "=0.4.1"
+fastdb = "={load_fastdb_pin().core_version}"
 """
     (work / "Cargo.toml").write_text(manifest, encoding="utf-8")
 

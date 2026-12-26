@@ -273,11 +273,14 @@ def test_workflow_keeps_manual_separate_source_environments():
     assert resolver['outputs'] == {
         'baseline_sha': '${{ steps.commits.outputs.baseline_sha }}',
         'candidate_sha': '${{ steps.commits.outputs.candidate_sha }}',
+        'fastdb_source_sha': '${{ steps.fastdb.outputs.fastdb_source_sha }}',
     }
     assert {step['with']['path']: step['with']['ref'] for step in resolver['steps'] if 'uses' in step} == {
         'refs/baseline': '${{ inputs.baseline_ref }}',
         'refs/candidate': '${{ inputs.candidate_ref || github.sha }}',
     }
+    pin_step = next(step for step in resolver['steps'] if step.get('id') == 'fastdb')
+    assert pin_step['run'] == 'python refs/candidate/tools/ci/fastdb_pin.py --emit-github'
     paired_job = workflow['jobs']['paired']
     assert paired_job['needs'] == 'resolve-refs'
     assert set(paired_job['strategy']['matrix']['os']) == {
@@ -289,6 +292,10 @@ def test_workflow_keeps_manual_separate_source_environments():
         'baseline/c-two': '${{ needs.resolve-refs.outputs.baseline_sha }}',
         'candidate/c-two': '${{ needs.resolve-refs.outputs.candidate_sha }}',
     }
+    fastdb_checkouts = {step['with']['path']: step['with']['ref'] for step in steps
+                        if step.get('with', {}).get('repository') == 'world-in-progress/fastdb'}
+    assert fastdb_checkouts == dict.fromkeys(
+        ('baseline/fastdb', 'candidate/fastdb'), '${{ needs.resolve-refs.outputs.fastdb_source_sha }}')
     assert not any('prepare_fastdb_sdk.py' in step.get('run', '') for step in steps)
     build = next(step['run'] for step in steps if step.get('name', '').startswith('Build separate'))
     assert 'source_mode_environment' in build

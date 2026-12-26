@@ -24,8 +24,12 @@ import sys
 import tarfile
 import urllib.request
 
-RELEASE_VERSION = "0.4.1"
-EXPECTED_SOURCE_SHA = "9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
+
+FASTDB_PIN = load_fastdb_pin()
+RELEASE_VERSION = FASTDB_PIN.core_version
+EXPECTED_SOURCE_SHA = FASTDB_PIN.source_rev
 RELEASE_MANIFEST_NAME = "release-manifest.json"
 RELEASE_MANIFEST_SHA256 = (
     "6b05eb7c8fbae93a05aae85028f530088e6e1bcb666ab5a0709d72b8c612ed69"

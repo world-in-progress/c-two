@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -19,6 +20,9 @@ from tests.fixtures.process_control import readline_with_timeout
 
 
 REPOSITORY = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(REPOSITORY))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
+
 RUST_SOURCE = Path(__file__).with_name("stream_matrix_rust.rs")
 SPEC = {
     "schema": "fastdb.payload.v1",
@@ -174,7 +178,7 @@ publish = false
 
 [dependencies]
 c-two = {{ path = {json.dumps(str(REPOSITORY / 'sdk/rust'))} }}
-fastdb = "=0.4.1"
+fastdb = "={load_fastdb_pin().core_version}"
 serde_json = "1"
 """
         (root / "Cargo.toml").write_text(manifest, encoding="utf-8")

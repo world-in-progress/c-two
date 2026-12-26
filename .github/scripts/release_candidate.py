@@ -22,8 +22,9 @@ Subcommands:
 ``manifest``
     Aggregate the immutable, source-bound candidate manifest: every retained
     artifact with its SHA-256, the exact expected CLI/wheel/sdist matrix,
-    receipt counts, and a passing-status gate on every receipt that carries
-    one. Product packages, FastDB dependency-proof inputs, and installer
+    receipt counts, and validation of lifecycle, cleanup, architecture and
+    dependency proof against the retained bytes. Product packages, FastDB
+    dependency-proof inputs, and installer
     assets are classified separately so FastDB archives can never be counted
     as C-Two publishables.
 """
@@ -40,6 +41,9 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 MANIFEST_SCHEMA = "c-two.release-candidate.v1"
+LIFECYCLE_SCHEMA = "c-two.installed-wheel-smoke.v1"
+STANDARD_USER_WRAPPER_SCHEMA = "c-two.standard-user-wrapper.v1"
+SDIST_PROOF_SCHEMA = "c-two.release-candidate.sdist-proof.v1"
 SDIST_REPORT_SCHEMA = "c-two.release-candidate.sdist-inspection.v1"
 # Cargo resolves dev-dependencies only for the root package being built;
 # transitive path dependencies' dev-dependencies (such as c2-core -> c2-mesh)
@@ -597,7 +601,7 @@ def _python_abi_pair(python: str) -> tuple[str, str]:
     return interpreter, abi
 
 
-def wheel_platform_matches_target(platform: str, target: str) -> bool:
+def wheel_platform_matches_target(platform: str, target: str, *, allow_universal: bool = False) -> bool:
     if target == "x86_64-pc-windows-msvc":
         return platform == "win_amd64"
     if target == "aarch64-pc-windows-msvc":
@@ -614,7 +618,8 @@ def wheel_platform_matches_target(platform: str, target: str) -> bool:
     system, architecture = expected
     prefix_ok = (platform.startswith(("linux_", "manylinux"))
                  if system == "linux" else platform.startswith("macosx_"))
-    return prefix_ok and platform.endswith("_" + architecture)
+    return prefix_ok and (platform.endswith("_" + architecture)
+                          or (allow_universal and system == "macos" and platform.endswith("_universal2")))
 
 
 def target_supports_python(target: str, python: str) -> bool:
@@ -622,298 +627,335 @@ def target_supports_python(target: str, python: str) -> bool:
     return (target, python) != ("aarch64-pc-windows-msvc", "3.10")
 
 
-def _validate_fastdb_decisions(problems: list[str], decisions: list[tuple[str, dict]],
-                               retained_sdists: list[dict], listing: dict | None) -> None:
-    """Bind every receipt FastDB decision to verified published metadata."""
-    for name, decision in decisions:
-        mode = decision.get("mode")
-        if mode == "wheel":
-            if listing is None or listing.get(decision.get("filename")) != decision.get("sha256"):
-                problems.append(
-                    f"receipt {name} fastdb wheel {decision.get('filename')} is not the "
-                    "verified published file from rc-fastdb-public.json")
-        elif mode == "sdist":
-            if len(retained_sdists) != 1 or retained_sdists[0]["sha256"] != decision.get("sha256"):
-                problems.append(
-                    f"receipt {name} fastdb sdist sha256 does not match the single retained "
-                    "verified sdist")
-            built = decision.get("built_wheel")
-            if isinstance(built, dict) and built.get("derived_from_sdist_sha256") != decision.get("sha256"):
-                problems.append(
-                    f"receipt {name} built-wheel derivation does not match its own sdist sha256")
-        else:
-            problems.append(f"receipt {name} fastdb decision has no wheel/sdist mode")
+def _require_receipt(condition: object, name: str, message: str) -> None:
+    if not condition:
+        raise HelperError(f"receipt {name} {message}")
+
+
+def _receipt_object(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _receipt_identity(entry: dict) -> tuple[str, str]:
+    return str(entry.get("name", "")), str(entry.get("sha256", ""))
+
+
+def _bound_artifact(name: str, artifacts: list, predicate, label: str) -> dict:
+    matches = [entry for entry in artifacts if isinstance(entry, dict) and predicate(entry)]
+    _require_receipt(len(matches) == 1, name, f"does not bind exactly one {label}")
+    return matches[0]
+
+
+def _validate_lifecycle(name: str, payload: dict, source_sha: str, c_two_version: str,
+                        target: str, c4_version: str, conduit: dict) -> tuple[tuple[str, str], tuple[str, str]]:
+    def require(condition: object, message: str) -> None:
+        _require_receipt(condition, name, message)
+
+    require(payload.get("schema") == LIFECYCLE_SCHEMA, "schema mismatch")
+    require(payload.get("status") == "passed", "status is not passed")
+    require(payload.get("source_commit_sha") == source_sha, f"does not bind source sha {source_sha}")
+    base = _receipt_object(payload.get("base_install"))
+    require(base.get("status") == "passed" and base.get("transports") == ["thread", "ipc"]
+            and base.get("optional_dependencies_present") is False
+            and base.get("optional_modules_loaded") is False,
+            "does not prove a dependency-free base installation")
+    checks = payload.get("checks")
+    require(isinstance(checks, list) and len(checks) == 2,
+            "does not record both consumer checks")
+    transports = []
+    for check in checks:
+        check = _receipt_object(check)
+        require(check.get("status") == "passed", "has a non-passing consumer check")
+        transport = check.get("transport")
+        require(transport in ("direct", "relay"), f"has invalid transport {transport!r}")
+        transports.append(transport)
+        require(check.get("observed_mode") == ("ipc" if transport == "direct" else "http"),
+                f"{transport} observed_mode is inconsistent")
+        require(check.get("held_view_invalidated") is True, f"{transport} did not invalidate held views")
+        installed = _receipt_object(check.get("versions")).get("c-two")
+        require(installed == c_two_version,
+                f"{transport} installed c-two version {installed!r} does not match {c_two_version!r}")
+    require(set(transports) == {"direct", "relay"}, "transports are not direct+relay")
+    require(payload.get("borrowed_inputs_invalidated") == 4, "borrowed_inputs_invalidated is not 4")
+    cleanup = _receipt_object(payload.get("cleanup"))
+    for key in ("host_orderly_shutdown", "processes_exited", "temporary_directory_removed"):
+        require(cleanup.get(key) is True, f"cleanup.{key} is not true")
+    require(not cleanup.get("errors"), f"cleanup errors {cleanup.get('errors')!r}")
+
+    artifacts = payload.get("artifacts")
+    require(isinstance(artifacts, list) and all(isinstance(entry, dict) for entry in artifacts),
+            "has no valid artifact inventory")
+    ctwo = _bound_artifact(name, artifacts, lambda entry: entry.get("distribution") == "c-two", "c-two wheel")
+    fastdb = _bound_artifact(name, artifacts, lambda entry: entry.get("distribution") == "fastdb4py", "FastDB wheel")
+    c4 = _bound_artifact(name, artifacts, lambda entry: str(entry.get("name", "")).startswith("c4-"), "c4 executable")
+    require(ctwo.get("version") == c_two_version,
+            f"c-two wheel version {ctwo.get('version')!r} does not match {c_two_version!r}")
+    windows = target.endswith("-pc-windows-msvc")
+    conduit_name = f"c4-{target}{'.exe' if windows else ''}"
+    require(c4.get("name") == conduit_name, f"conduit artifact does not match {conduit_name}")
+    require(conduit.get(conduit_name) == c4.get("sha256") and conduit_name in conduit,
+            f"conduit bytes do not match the retained {conduit_name}")
+    require(payload.get("conduit_version") == f"c4 {c4_version}",
+            f"conduit_version {payload.get('conduit_version')!r} does not match 'c4 {c4_version}'")
+    if windows:
+        platform, machine = ("win-arm64", 0xAA64) if target.startswith("aarch64") else ("win-amd64", 0x8664)
+        facts = _receipt_object(payload.get("native_architecture"))
+        require(facts.get("python_platform") == platform, f"did not use native {platform} Python")
+        machines = _receipt_object(facts.get("pe_machines"))
+        require(machines and all(value == machine for value in machines.values()),
+                f"PE machines do not match {platform}")
+        for artifact in artifacts:
+            artifact_name, _ = _receipt_identity(artifact)
+            require(artifact_name and any(member == artifact_name or member.startswith(artifact_name + "/")
+                                          for member in machines),
+                    f"lacks native PE evidence for {artifact_name}")
+    return _receipt_identity(ctwo), _receipt_identity(fastdb)
+
+
+def _fastdb_decision_wheel(name: str, decision: dict, listing: dict, sdist: dict) -> tuple[str, str]:
+    filename, digest = decision.get("filename"), decision.get("sha256")
+    _require_receipt(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
+                     name, "has no FastDB decision SHA-256")
+    if decision.get("mode") == "wheel":
+        _require_receipt(isinstance(filename, str) and listing.get(filename) == digest,
+                         name, f"fastdb wheel {filename} is not the verified published file from rc-fastdb-public.json")
+        return filename, digest
+    _require_receipt(decision.get("mode") == "sdist", name, "fastdb decision has no wheel/sdist mode")
+    _require_receipt((filename, digest) == _receipt_identity(sdist),
+                     name, "fastdb sdist name/SHA-256 does not match the single retained verified sdist")
+    built = _receipt_object(decision.get("built_wheel"))
+    _require_receipt(built.get("derived_from_sdist_sha256") == digest, name,
+                     "built-wheel derivation does not match its own sdist sha256")
+    wheel = _receipt_identity(built)
+    _require_receipt(wheel[0].endswith(".whl") and re.fullmatch(r"[0-9a-f]{64}", wheel[1]),
+                     name, "sdist decision has no valid built_wheel")
+    return wheel
+
+
+def _validate_sdist_receipts(receipts: dict, sdist: list[dict], source_sha: str,
+                             meta: dict, conduit: dict, listing: dict, fastdb_sdist: dict) -> None:
+    if not sdist and not any(name in receipts for name in ("sdist-inspect.json", "sdist-proof.json")):
+        return
+    name = "sdist-inspect.json"
+    _require_receipt(len(sdist) == 1, name, "requires one retained C-Two sdist")
+    c_two_version = meta.get("c_two_version")
+    inspect = _receipt_object(receipts.get(name))
+    _require_receipt(inspect.get("schema") == SDIST_REPORT_SCHEMA and inspect.get("status") == "passed"
+                     and inspect.get("source_commit_sha") == source_sha, name, "schema/status/source mismatch")
+    _require_receipt(inspect.get("archive") == sdist[0]["name"], name, "archive mismatch")
+    project = _receipt_object(inspect.get("project"))
+    _require_receipt(str(project.get("name", "")).replace("_", "-").lower() == "c-two"
+                     and project.get("version") == c_two_version,
+                     name, f"project metadata does not match c-two {c_two_version!r}")
+
+    name = "sdist-proof.json"
+    proof = _receipt_object(receipts.get(name))
+    def require(condition: object, message: str) -> None:
+        _require_receipt(condition, name, message)
+
+    require(proof.get("schema") == SDIST_PROOF_SCHEMA and proof.get("status") == "executed"
+            and proof.get("source_commit_sha") == source_sha, "schema/status/source mismatch")
+    require(_receipt_identity(_receipt_object(proof.get("sdist"))) == _receipt_identity(sdist[0]),
+            "does not bind the manifest sdist bytes")
+    isolated = _receipt_identity(_receipt_object(proof.get("isolated_wheel")))
+    distribution, version, _, _ = _parse_candidate_wheel(isolated[0])
+    require(isolated[0].startswith(f"c_two-{c_two_version}-") and distribution == "c-two"
+            and str(version) == c_two_version and re.fullmatch(r"[0-9a-f]{64}", isolated[1]),
+            f"isolated_wheel {isolated[0]!r} does not match c-two {c_two_version}")
+    require(proof.get("link_mode") == "system", "link_mode is not the packaged-consumer system mode")
+    require(proof.get("standalone_import") == "passed", "standalone import did not pass")
+    lifecycle = _receipt_object(proof.get("lifecycle"))
+    ctwo, fastdb = _validate_lifecycle(f"{name} lifecycle", lifecycle, source_sha, c_two_version,
+                                     "x86_64-unknown-linux-gnu", meta.get("c4_version"), conduit)
+    require(ctwo == isolated, "lifecycle did not consume the recorded derived wheel")
+    decision = _receipt_object(proof.get("fastdb"))
+    require(decision.get("mode") == "wheel"
+            and fastdb == _fastdb_decision_wheel(name, decision, listing, fastdb_sdist),
+            "lifecycle FastDB bytes differ from its wheel decision")
+    sdk = _receipt_object(proof.get("sdk"))
+    require(sdk.get("version") == meta.get("fastdb_version") and sdk.get("version")
+            and sdk.get("source_sha") == meta.get("fastdb_source_rev") and sdk.get("source_sha"),
+            "Core SDK source/version mismatch")
+    bundled = proof.get("bundled_fastdb_libs")
+    elf = _receipt_object(proof.get("elf_dynamic"))
+    needed = elf.get("needed")
+    require(isinstance(bundled, list) and any(isinstance(entry, str) and "libfastdb" in entry for entry in bundled)
+            and isinstance(needed, list) and any(isinstance(entry, str) and "libfastdb" in entry for entry in needed),
+            "has no bundled FastDB runtime dependency")
+    runpath = elf.get("runpath")
+    require(isinstance(runpath, str) and all(part.startswith("$ORIGIN/") for part in runpath.split(":")),
+            "runtime search paths are not wheel-relative")
+
+
+def _parse_candidate_wheel(name: str):
+    from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+
+    try:
+        return parse_wheel_filename(name)
+    except (InvalidWheelFilename, ValueError) as error:
+        raise HelperError(f"invalid wheel filename {name!r}: {error}") from error
 
 
 def _validate_candidate_bindings(options: argparse.Namespace, problems: list[str],
-                                 conduit: list[dict], wheels: list[dict], fastdb_proof: list[dict],
-                                 parsed_receipts: dict[str, dict | None],
-                                 meta: dict[str, str] | None = None) -> tuple[int, dict]:
-    """Cross-bind retained bytes, receipts, published metadata, and row coverage.
-
-    Returns the ABI-row count for the manifest counts section. Deep checks are
-    opt-in: ``--expect-abi-python`` activates the row-set/binding validation
-    and the FastDB proof checks run whenever a FastDB proof inventory exists
-    alongside the published listing receipt.
-    """
-    from packaging.utils import InvalidWheelFilename, parse_wheel_filename
-
-    rows: dict[tuple[str, str], tuple[str, dict]] = {}
-    conduit_by_name = {entry["name"]: entry for entry in conduit}
-    wheels_by_identity = {(entry["name"], entry["sha256"]): entry for entry in wheels}
-    proof_by_name = {entry["name"]: entry for entry in fastdb_proof}
-    referenced_wheels: set[tuple[str, str]] = set()
-
-    listing_payload = parsed_receipts.get("rc-fastdb-public.json")
-    listing = None
-    if isinstance(listing_payload, dict):
-        listing = {file["filename"]: file["sha256"]
-                   for file in listing_payload.get("files", [])
-                   if isinstance(file, dict) and "filename" in file and "sha256" in file}
-
-    decisions: list[tuple[str, dict]] = []
-    built_wheels: dict[tuple[str, str], dict] = {}
-    for name, payload in sorted(parsed_receipts.items()):
-        if not isinstance(payload, dict):
-            continue
-        decision = payload.get("fastdb")
-        if name.startswith("fastdb-"):
-            if payload.get("schema") != "c-two.fastdb-release.resolution.v1":
-                problems.append(f"provisioning receipt {name} has an invalid schema")
-                continue
-            decision = payload
-        if isinstance(decision, dict) and "sha256" in decision:
-            decisions.append((name, decision))
-            built = decision.get("built_wheel")
-            if isinstance(built, dict) and "name" in built and "sha256" in built:
-                built_wheels[(built["name"], built["sha256"])] = decision
-
-    retained_sdists = [entry for entry in fastdb_proof
-                       if entry["name"].startswith("fastdb4py-") and entry["name"].endswith(".tar.gz")]
-    if fastdb_proof and options.expect_fastdb_proof is not None:
-        if len(retained_sdists) != 1:
-            problems.append(f"expected exactly one retained FastDB sdist, found "
-                            f"{len(retained_sdists)}: {[e['name'] for e in retained_sdists]}")
-        elif listing is None or listing.get(retained_sdists[0]["name"]) != retained_sdists[0]["sha256"]:
-            problems.append(f"retained FastDB sdist {retained_sdists[0]['name']} does not "
-                            "match the verified published listing")
-        for entry in fastdb_proof:
-            if not entry["name"].endswith(".whl"):
-                continue
-            published = listing is not None and listing.get(entry["name"]) == entry["sha256"]
-            referenced = (entry["name"], entry["sha256"]) in built_wheels
-            if not published and not referenced:
-                problems.append(f"retained FastDB wheel {entry['name']} is neither the "
-                                "verified published file nor a receipt-built wheel")
-
-    _validate_fastdb_decisions(problems, decisions, retained_sdists, listing)
-
-    if options.expect_abi_python:
-        allowed_pairs = {_python_abi_pair(python) for python in options.expect_abi_python}
-        for name, payload in sorted(parsed_receipts.items()):
-            if not name.startswith("abi-") or not isinstance(payload, dict):
-                continue
-            row = payload.get("row")
-            if not isinstance(row, dict) or "target" not in row or "python" not in row:
-                problems.append(f"receipt {name} has no row.target/row.python binding")
-                continue
-            key = (str(row["target"]), str(row["python"]))
-            if key in rows:
-                problems.append(f"duplicate ABI row {key[0]}/{key[1]}: {name} and {rows[key][0]}")
-            rows[key] = (name, payload)
-        targets = {name.removeprefix("c4-").removesuffix(".exe") for name in conduit_by_name}
-        expected = {(target, python) for target in targets for python in options.expect_abi_python
-                    if target_supports_python(target, python)}
-        for key in sorted(expected - set(rows)):
-            problems.append(f"missing ABI row {key[0]}/{key[1]}")
-        for key in sorted(set(rows) - expected):
-            problems.append(f"unexpected ABI row {key[0]}/{key[1]} ({rows[key][0]})")
-
-        for (target, python), (name, payload) in sorted(rows.items()):
-            artifacts = payload.get("artifacts")
-            if not isinstance(artifacts, list):
-                problems.append(f"receipt {name} has no artifact inventory")
-                continue
-
-            def artifact(predicate) -> dict | None:
-                return next((entry for entry in artifacts
-                             if isinstance(entry, dict) and predicate(entry)), None)
-
-            ctwo_art = artifact(lambda entry: entry.get("distribution") == "c-two")
-            fastdb_art = artifact(lambda entry: entry.get("distribution") == "fastdb4py")
-            conduit_art = artifact(lambda entry: str(entry.get("name", "")).startswith("c4-"))
-            for label, found in (("c-two wheel", ctwo_art), ("fastdb4py wheel", fastdb_art),
-                                 ("c4 executable", conduit_art)):
-                if found is None:
-                    problems.append(f"receipt {name} does not bind its {label}")
-            decision = payload.get("fastdb")
-            if not isinstance(decision, dict) or "sha256" not in decision:
-                problems.append(f"receipt {name} has no fastdb decision")
-
-            if ctwo_art is not None:
-                identity = (ctwo_art.get("name"), ctwo_art.get("sha256"))
-                if identity not in wheels_by_identity:
-                    problems.append(f"receipt {name} c-two wheel {identity[0]} is not a "
-                                    "retained wheel with those bytes")
-                else:
-                    referenced_wheels.add(identity)
-                    if options.expect_wheel_version and ctwo_art.get("version") != options.expect_wheel_version:
-                        problems.append(
-                            f"receipt {name} c-two wheel version is {ctwo_art.get('version')!r}, "
-                            f"expected {options.expect_wheel_version!r}"
-                        )
-                    try:
-                        _, _, _, wheel_tags = parse_wheel_filename(str(identity[0]))
-                    except InvalidWheelFilename:
-                        problems.append(f"receipt {name} c-two wheel has an unparseable name")
-                        wheel_tags = ()
-                    if not any(wheel_platform_matches_target(tag.platform, target)
-                               for tag in wheel_tags):
-                        problems.append(f"receipt {name} wheel platform does not match row target {target}")
-                    try:
-                        pair = _python_abi_pair(python)
-                    except HelperError as error:
-                        problems.append(f"receipt {name}: {error}")
-                        pair = None
-                    if pair is not None:
-                        if pair not in allowed_pairs:
-                            problems.append(f"receipt {name} advertises unsupported python {python}")
-                        elif not any((tag.interpreter, tag.abi) == pair for tag in wheel_tags):
-                            problems.append(f"receipt {name} wheel {identity[0]} does not carry "
-                                            f"the {pair[0]}-{pair[1]} tag of row python {python}")
-                        recorded = payload.get("wheel_abi")
-                        if (isinstance(recorded, dict)
-                                and (recorded.get("interpreter"), recorded.get("abi")) != pair):
-                            problems.append(f"receipt {name} wheel_abi {recorded} differs from "
-                                            f"row python {python}")
-
-            if conduit_art is not None:
-                conduit_name = str(conduit_art.get("name"))
-                suffix = ".exe" if target.endswith("-pc-windows-msvc") else ""
-                if conduit_name != f"c4-{target}{suffix}":
-                    problems.append(f"receipt {name} conduit artifact {conduit_name} does not match "
-                                    f"row target {target}")
-                inventory = conduit_by_name.get(conduit_name)
-                if inventory is None or inventory["sha256"] != conduit_art.get("sha256"):
-                    problems.append(f"receipt {name} conduit bytes do not match the retained {conduit_name}")
-            if meta and "c4_version" in meta:
-                expected_conduit_version = f"c4 {meta['c4_version']}"
-                if payload.get("conduit_version") != expected_conduit_version:
-                    problems.append(
-                        f"receipt {name} conduit_version {payload.get('conduit_version')!r} "
-                        f"does not match {expected_conduit_version!r}"
-                    )
-
-            expected_ctwo_version = (
-                meta.get("c_two_version") if meta else None
-            ) or options.expect_wheel_version
-            if expected_ctwo_version:
-                checks = payload.get("checks")
-                if isinstance(checks, list):
-                    for check in checks:
-                        if not isinstance(check, dict):
-                            continue
-                        installed_versions = check.get("versions")
-                        actual_version = (
-                            installed_versions.get("c-two")
-                            if isinstance(installed_versions, dict)
-                            else None
-                        )
-                        if actual_version != expected_ctwo_version:
-                            problems.append(
-                                f"receipt {name} check installed c-two version "
-                                f"{actual_version!r} does not match {expected_ctwo_version!r}"
-                            )
-
-            if fastdb_art is not None and isinstance(decision, dict):
-                mode = decision.get("mode")
-                if mode == "wheel":
-                    if (fastdb_art.get("name"), fastdb_art.get("sha256")) != \
-                            (decision.get("filename"), decision.get("sha256")):
-                        problems.append(f"receipt {name} consumed fastdb wheel differs from "
-                                        "its decision")
-                elif mode == "sdist":
-                    built = decision.get("built_wheel")
-                    if not isinstance(built, dict) or \
-                            (fastdb_art.get("name"), fastdb_art.get("sha256")) != \
-                            (built.get("name"), built.get("sha256")):
-                        problems.append(f"receipt {name} consumed fastdb wheel differs from "
-                                        "its built_wheel decision")
-
-        for identity in sorted(set(wheels_by_identity) - referenced_wheels):
-            problems.append(f"retained wheel {identity[0]} is not consumed by any ABI row")
-
-    if conduit_by_name and meta and "c4_version" in meta:
-        expected_conduit_version = f"c4 {meta['c4_version']}"
-
-        def check_conduit_receipt(receipt_name: str, payload: dict, target: str) -> None:
-            suffix = ".exe" if target.endswith("-pc-windows-msvc") else ""
-            expected_name = f"c4-{target}{suffix}"
-            artifacts = payload.get("artifacts")
-            conduit_art = (
-                next((entry for entry in artifacts
-                      if isinstance(entry, dict) and str(entry.get("name", "")).startswith("c4-")), None)
-                if isinstance(artifacts, list) else None
-            )
-            if conduit_art is None:
-                problems.append(f"receipt {receipt_name} does not bind its c4 executable")
-            else:
-                actual_name = str(conduit_art.get("name"))
-                if actual_name != expected_name:
-                    problems.append(
-                        f"receipt {receipt_name} conduit artifact {actual_name} does not match "
-                        f"target {target}"
-                    )
-                inventory = conduit_by_name.get(expected_name)
-                if inventory is None or inventory["sha256"] != conduit_art.get("sha256"):
-                    problems.append(
-                        f"receipt {receipt_name} conduit bytes do not match the retained {expected_name}"
-                    )
-            if payload.get("conduit_version") != expected_conduit_version:
-                problems.append(
-                    f"receipt {receipt_name} conduit_version {payload.get('conduit_version')!r} "
-                    f"does not match {expected_conduit_version!r}"
-                )
-
-        for name, payload in sorted(parsed_receipts.items()):
-            if not isinstance(payload, dict):
-                continue
-            if name.startswith("smoke-") and name.endswith(".json"):
-                target = name.removeprefix("smoke-").removesuffix(".json")
-                check_conduit_receipt(name, payload, target)
-            elif (name.startswith("standard-user-") and name.endswith(".json")
-                  and not name.endswith(".wrapper.json")):
-                target = name.removeprefix("standard-user-").removesuffix(".json")
-                check_conduit_receipt(name, payload, target)
-            elif name == "sdist-proof.json":
-                lifecycle = payload.get("lifecycle")
-                if not isinstance(lifecycle, dict):
-                    problems.append("receipt sdist-proof.json has no embedded lifecycle receipt")
-                else:
-                    check_conduit_receipt("sdist-proof.json", lifecycle, "x86_64-unknown-linux-gnu")
-
-    if options.expect_wheel_name or options.expect_wheel_version:
-        expected_name = (options.expect_wheel_name.replace("_", "-").lower()
-                         if options.expect_wheel_name else None)
-        allowed_pairs = ({_python_abi_pair(python) for python in options.expect_abi_python}
-                         if options.expect_abi_python else None)
+                                 conduit: list[dict], wheels: list[dict], sdist: list[dict],
+                                 fastdb_proof: list[dict], receipts: dict, meta: dict) -> int:
+    """Bind the installed consumers to their ABI rows and retained artifacts."""
+    conduit_by_name = {entry["name"]: entry["sha256"] for entry in conduit}
+    targets = {name.removeprefix("c4-").removesuffix(".exe") for name in conduit_by_name}
+    expected = {(target, python) for target in targets for python in options.expect_abi_python
+                if target_supports_python(target, python)}
+    allowed_pairs = {_python_abi_pair(python) for python in options.expect_abi_python}
+    c_two_version = meta.get("c_two_version") or options.expect_wheel_version
+    wheels_by_identity = {_receipt_identity(entry): entry for entry in wheels}
+    if allowed_pairs or options.expect_wheel_name or options.expect_wheel_version:
         for entry in wheels:
-            try:
-                wheel_name, wheel_version, _, wheel_tags = parse_wheel_filename(entry["name"])
-            except InvalidWheelFilename:
-                problems.append(f"retained wheel {entry['name']} has an unparseable filename")
-                continue
-            if expected_name and wheel_name != expected_name:
-                problems.append(f"wheel {entry['name']} distribution is {wheel_name}, expected "
-                                f"{expected_name}")
-            if options.expect_wheel_version and str(wheel_version) != options.expect_wheel_version:
-                problems.append(f"wheel {entry['name']} version is {wheel_version}, expected "
-                                f"{options.expect_wheel_version}")
-            if allowed_pairs is not None and not any(
-                    (tag.interpreter, tag.abi) in allowed_pairs for tag in wheel_tags):
-                problems.append(f"wheel {entry['name']} carries none of the advertised ABI tags")
+            name = entry["name"]
+            distribution, version, _, tags = _parse_candidate_wheel(name)
+            if options.expect_wheel_name:
+                expected_distribution = options.expect_wheel_name.replace("_", "-").lower()
+                if distribution != expected_distribution:
+                    problems.append(f"wheel {name} distribution is {distribution}, expected {expected_distribution}")
+            if options.expect_wheel_version and str(version) != options.expect_wheel_version:
+                problems.append(f"wheel {name} version is {version}, expected {options.expect_wheel_version}")
+            if allowed_pairs and len({(tag.interpreter, tag.abi) for tag in tags} & allowed_pairs) != 1:
+                problems.append(f"wheel {name} does not carry exactly one advertised ABI pair")
 
-    return len(rows), {name: entry for name, entry in proof_by_name.items()}
+    listing_payload = _receipt_object(receipts.get("rc-fastdb-public.json"))
+    listing_files = listing_payload.get("files")
+    listing = {
+        file["filename"]: file["sha256"]
+        for file in (listing_files if isinstance(listing_files, list) else [])
+        if isinstance(file, dict) and isinstance(file.get("filename"), str)
+        and isinstance(file.get("sha256"), str)
+    }
+    sdists = [entry for entry in fastdb_proof if entry["name"].endswith(".tar.gz")]
+    fastdb_sdist = sdists[0] if len(sdists) == 1 else {}
+    if fastdb_proof or options.expect_fastdb_proof:
+        if not fastdb_sdist:
+            problems.append(f"expected exactly one retained FastDB sdist, found {len(sdists)}")
+        elif listing.get(fastdb_sdist["name"]) != fastdb_sdist["sha256"]:
+            problems.append(f"retained FastDB sdist {fastdb_sdist['name']} does not match the verified published listing")
+        if "fastdb_sdist_sha256" in meta and fastdb_sdist.get("sha256") != meta["fastdb_sdist_sha256"]:
+            problems.append("retained FastDB sdist does not match meta.fastdb_sdist_sha256")
+
+    rows = {}
+    consumed_wheels = set()
+    for name, payload in sorted(receipts.items()):
+        if not name.startswith("abi-"):
+            continue
+        payload = _receipt_object(payload)
+        row = _receipt_object(payload.get("row"))
+        target, python = str(row.get("target", "")), str(row.get("python", ""))
+        key = (target, python)
+        if key in rows:
+            problems.append(f"duplicate ABI row {target}/{python}: {name} and {rows[key][0]}")
+            continue
+        rows[key] = (name, payload)
+    for target, python in sorted(expected - rows.keys()):
+        problems.append(f"missing ABI row {target}/{python}")
+    for target, python in sorted(rows.keys() - expected):
+        problems.append(f"unexpected ABI row {target}/{python}")
+
+    cp312 = {}
+    for (target, python), (name, payload) in sorted(rows.items()):
+        if (target, python) not in expected:
+            continue
+        try:
+            ctwo, fastdb = _validate_lifecycle(name, payload, options.source_sha, c_two_version,
+                                             target, meta.get("c4_version"), conduit_by_name)
+            _require_receipt(ctwo in wheels_by_identity, name,
+                             f"c-two wheel {ctwo[0]} is not a retained wheel with those bytes")
+            consumed_wheels.add(ctwo)
+            _, _, _, tags = _parse_candidate_wheel(ctwo[0])
+            platforms = {t for t in targets if any(wheel_platform_matches_target(tag.platform, t) for tag in tags)}
+            _require_receipt(platforms == {target}, name, f"wheel platform does not match row target {target}")
+            pair = _python_abi_pair(python)
+            _require_receipt(any((tag.interpreter, tag.abi) == pair for tag in tags), name,
+                             f"wheel {ctwo[0]} does not carry the {pair[0]}-{pair[1]} tag of row python {python}")
+            recorded = _receipt_object(payload.get("wheel_abi"))
+            _require_receipt((recorded.get("interpreter"), recorded.get("abi")) == pair, name,
+                             f"wheel_abi {recorded} differs from row python {python}")
+            decision = _receipt_object(payload.get("fastdb"))
+            _require_receipt(fastdb == _fastdb_decision_wheel(name, decision, listing, fastdb_sdist),
+                             name, "consumed FastDB wheel differs from its decision")
+            if python == "3.12":
+                cp312[target] = (ctwo, fastdb)
+        except HelperError as error:
+            problems.append(str(error))
+    if allowed_pairs:
+        for name, _ in sorted(wheels_by_identity.keys() - consumed_wheels):
+            problems.append(f"retained wheel {name} is not consumed by any ABI row")
+
+    if fastdb_proof or options.expect_fastdb_proof:
+        try:
+            _validate_fastdb_proof(receipts, meta.get("fastdb_version"), fastdb_proof,
+                                   fastdb_sdist, listing, targets, cp312)
+        except HelperError as error:
+            problems.append(str(error))
+    for target in sorted(t for t in targets if t.endswith("-pc-windows-msvc")):
+        try:
+            _validate_standard_user(receipts, target, options.source_sha, c_two_version,
+                                    meta.get("c4_version"), conduit_by_name, cp312.get(target))
+        except HelperError as error:
+            problems.append(str(error))
+    try:
+        _validate_sdist_receipts(receipts, sdist, options.source_sha, meta,
+                                 conduit_by_name, listing, fastdb_sdist)
+    except HelperError as error:
+        problems.append(str(error))
+    return len(rows)
+
+
+def _validate_standard_user(receipts: dict, target: str, source_sha: str, c_two_version: str,
+                            c4_version: str, conduit: dict, cp312: tuple | None) -> None:
+    name = f"standard-user-{target}.json"
+    standard = _receipt_object(receipts.get(name))
+    identity = _receipt_object(standard.get("identity"))
+    _require_receipt(identity.get("administrator") is False, name,
+                     "was not run by a non-administrator identity")
+    identities = _validate_lifecycle(name, standard, source_sha, c_two_version, target, c4_version, conduit)
+    _require_receipt(identities == cp312, name, "did not consume the same C-Two and FastDB wheels as the cp312 ABI row")
+    name += ".wrapper.json"
+    wrapper = _receipt_object(receipts.get(name))
+    _require_receipt(wrapper.get("schema") == STANDARD_USER_WRAPPER_SCHEMA, name, "wrapper schema mismatch")
+    _require_receipt(wrapper.get("status") == "passed", name, "wrapper status is not passed")
+    _require_receipt(not wrapper.get("errors"), name, f"wrapper errors {wrapper.get('errors')!r}")
+    cleanup = _receipt_object(wrapper.get("cleanup"))
+    for key in ("processes_exited", "workspace_removed", "account_removed"):
+        _require_receipt(cleanup.get(key) is True, name, f"wrapper cleanup.{key} is not true")
+
+
+def _validate_fastdb_proof(receipts: dict, version: str, proof: list[dict], sdist: dict,
+                          listing: dict, targets: set[str], cp312: dict) -> None:
+    wheels = {_receipt_identity(entry) for entry in proof if entry["name"].endswith(".whl")}
+    provisioning = {"fastdb-sdist.json", *(f"fastdb-{target}.json" for target in targets)}
+    if {name for name in receipts if name.startswith("fastdb-")} != provisioning:
+        raise HelperError(f"FastDB provisioning receipts must be exactly {sorted(provisioning)}")
+    for name in sorted(provisioning):
+        decision = _receipt_object(receipts.get(name))
+        _require_receipt(decision.get("schema") == "c-two.fastdb-release.resolution.v1"
+                         and decision.get("project") == "fastdb4py" and version
+                         and decision.get("version") == version, name, "provisioning identity mismatch")
+        if name == "fastdb-sdist.json":
+            _require_receipt(decision.get("mode") == "sdist" and sdist
+                             and (decision.get("filename"), decision.get("sha256")) == _receipt_identity(sdist),
+                             name, "does not bind the retained FastDB sdist")
+            continue
+        target = name.removeprefix("fastdb-").removesuffix(".json")
+        wheel = _fastdb_decision_wheel(name, decision, listing, sdist)
+        _require_receipt(wheel in wheels, name, f"FastDB proof wheel {wheel[0]} is not a distinct retained wheel")
+        distribution, wheel_version, _, tags = _parse_candidate_wheel(wheel[0])
+        _require_receipt(distribution == "fastdb4py" and str(wheel_version) == version,
+                         name, f"FastDB proof wheel {wheel[0]} distribution/version mismatch")
+        _require_receipt(any((tag.interpreter, tag.abi) == ("cp312", "cp312")
+                             and wheel_platform_matches_target(tag.platform, target, allow_universal=True)
+                             for tag in tags),
+                         name, f"FastDB proof wheel {wheel[0]} does not support the cp312 target {target}")
+        _require_receipt(target in cp312 and cp312[target][1] == wheel, name,
+                         f"FastDB proof wheel {wheel[0]} differs from the verified cp312 ABI row")
+        wheels.remove(wheel)
+    if wheels:
+        raise HelperError(f"retained FastDB wheels are unbound by cp312 provisioning receipts: {sorted(wheels)}")
 
 
 def command_manifest(options: argparse.Namespace) -> int:
@@ -1049,19 +1091,6 @@ def command_manifest(options: argparse.Namespace) -> int:
                 problems.append(
                     f"sdist {entry['name']} does not match expected {expected_sdist_name}"
                 )
-        inspect_payload = parsed_receipts.get("sdist-inspect.json")
-        if isinstance(inspect_payload, dict):
-            project = inspect_payload.get("project")
-            if (
-                not isinstance(project, dict)
-                or not isinstance(project.get("name"), str)
-                or project["name"].replace("_", "-").lower() != "c-two"
-                or project.get("version") != meta["c_two_version"]
-            ):
-                problems.append(
-                    f"sdist-inspect.json project {project!r} does not match "
-                    f"c-two {meta['c_two_version']!r}"
-                )
     if java or options.expect_java_version or "java_version" in meta:
         if options.expect_java_version and meta.get("java_version") != options.expect_java_version:
             problems.append("meta java_version differs from --expect-java-version")
@@ -1081,8 +1110,8 @@ def command_manifest(options: argparse.Namespace) -> int:
         except HelperError as error:
             problems.append(str(error))
 
-    abi_rows, _proof_by_name = _validate_candidate_bindings(
-        options, problems, conduit, wheels, fastdb_proof, parsed_receipts, meta=meta)
+    abi_rows = _validate_candidate_bindings(
+        options, problems, conduit, wheels, sdist, fastdb_proof, parsed_receipts, meta)
 
     if problems:
         for problem in problems:
@@ -1180,7 +1209,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest.add_argument("--expect-json-prefix", action="append", default=[],
                           help="Receipt name prefix that every JSON receipt must match")
     manifest.add_argument("--expect-json-count", action="append", default=[],
-                          help="prefix=count exact receipt count, such as smoke-=6")
+                          help="prefix=count exact receipt count, such as abi-=35")
     manifest.set_defaults(handler=command_manifest)
 
     options = parser.parse_args(argv)

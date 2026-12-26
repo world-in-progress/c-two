@@ -120,3 +120,5 @@ runs:
       with:
         name: rc-conduit-${{ inputs.target }}
         path: conduit-dist/
+        if-no-files-found: error
+        overwrite: true

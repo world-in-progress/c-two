@@ -43,6 +43,9 @@ from tests.fixtures.portable_interop import (
 
 
 REPOSITORY = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(REPOSITORY))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
+
 RUST_HARNESS_SOURCE = (
     REPOSITORY / "sdk/python/tests/fixtures/portable_matrix_rust.rs"
 )
@@ -293,14 +296,14 @@ class MatrixArtifacts:
             "C2_PORTABLE_MATRIX_CARGO_HOME"
         )
         if candidate_cargo_home:
-            dependencies = """\
+            dependencies = f"""\
 c-two = "=0.1.0"
-fastdb = "=0.4.1"
+fastdb = "={load_fastdb_pin().core_version}"
 """
         else:
             dependencies = f"""\
 c-two = {{ version = "0.1.0", path = {_path_dependency(REPOSITORY / "sdk/rust")} }}
-fastdb = "=0.4.1"
+fastdb = "={load_fastdb_pin().core_version}"
 """
         manifest = f"""\
 [package]
