@@ -103,6 +103,8 @@ jobs:
         with:
           name: rc-wheels-${{ inputs.target }}
           path: linux-wheel-dist/
+          if-no-files-found: error
+          overwrite: true
 
   abi-import-linux:
     needs: [conduit, build-wheels-linux]
@@ -114,122 +116,55 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     env:
-      FASTDB_VERSION: ${{ inputs.fastdb-version }}
       RC_TARGET: ${{ inputs.target }}
-      RC_PYTHON: ${{ matrix.python }}
-      SOURCE_SHA: ${{ inputs.source-sha }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ inputs.source-sha }}
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
       - uses: actions/download-artifact@v4
         with:
           name: rc-wheels-${{ inputs.target }}
           path: wheels
-
       - uses: actions/download-artifact@v4
         with:
           name: rc-conduit-${{ inputs.target }}
-          path: conduit
-
-      # No skipped rows: every row selects the one wheel whose filename
-      # carries this interpreter's exact ABI tag, runs the full installed-
-      # wheel lifecycle with it in this very interpreter, and executes the
-      # same retained c4 artifact.
-      - name: Provision FastDB and verify the retained inputs
+          path: retained-conduit
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "${{ matrix.python }}"
+      - name: Verify and execute retained inputs
+        id: retained
         run: |
           set -euxo pipefail
-          python -m pip install --quiet packaging "swig>=4.4" uv
-          c2_python_scripts="$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')"
-          export PATH="$c2_python_scripts:$PATH"
-          C4_PATH="conduit/c4-${RC_TARGET}"
-          test -f "$C4_PATH" && test -f "${C4_PATH}.sha256"
-          chmod +x "$C4_PATH"
-          python .github/scripts/release_candidate.py verify "$C4_PATH" wheels/*.whl
-          "$C4_PATH" --version
-          export C4_PATH
-          echo "C4_PATH=$C4_PATH" >> "$GITHUB_ENV"
-          CTWO_WHEEL="$(python .github/scripts/resolve_fastdb_release.py pick-wheel wheels)"
-          export CTWO_WHEEL
-          echo "CTWO_WHEEL=$CTWO_WHEEL" >> "$GITHUB_ENV"
-          if [ "${{ inputs.fastdb-mode }}" = "wheel" ]; then
-            python .github/scripts/resolve_fastdb_release.py resolve \
-              --version "$FASTDB_VERSION" \
-              --download-dir fastdb --output fastdb-decision.json
-          else
-            swig -version | head -2
-            python .github/scripts/resolve_fastdb_release.py resolve \
-              --version "$FASTDB_VERSION" --require-sdist \
-              --download-dir fastdb --output fastdb-decision.json
-            python -m pip wheel --no-deps --wheel-dir fastdb-built fastdb/fastdb4py-*.tar.gz
-          fi
-
-      - name: Run the installed-wheel lifecycle for this ABI row
-        run: |
-          set -euxo pipefail
-          FASTDB_WHEEL="$(python .github/scripts/resolve_fastdb_release.py pick-wheel \
-            --unique-file fastdb fastdb-built)"
-          export FASTDB_WHEEL
-          python tools/ci/windows_wheel_smoke.py \
-            --fastdb-wheel "$FASTDB_WHEEL" \
-            --c-two-wheel "$CTWO_WHEEL" \
-            --c4 "$C4_PATH" \
-            --receipt "abi-${RC_TARGET}-${RC_PYTHON}.json" \
-            --source-sha "$SOURCE_SHA"
-
-      - name: Bind the ABI-row receipt to its row and FastDB decision
-        run: |
-          set -euxo pipefail
-          python - <<'PY'
-          import hashlib, json, os, pathlib
-          decision = json.loads(pathlib.Path("fastdb-decision.json").read_text(encoding="utf-8"))
-          built = sorted(pathlib.Path("fastdb-built").glob("*.whl")) \
-              if pathlib.Path("fastdb-built").is_dir() else []
-          if built:
-              assert len(built) == 1, built
-              decision["built_wheel"] = {
-                  "name": built[0].name,
-                  "sha256": hashlib.sha256(built[0].read_bytes()).hexdigest(),
-                  "bytes": built[0].stat().st_size,
-                  "derived_from_sdist_sha256": decision["sha256"],
-              }
-          from packaging.tags import sys_tags
-          first = next(iter(sys_tags()))
-          name = f"abi-{os.environ['RC_TARGET']}-{os.environ['RC_PYTHON']}.json"
-          receipt = json.loads(pathlib.Path(name).read_text(encoding="utf-8"))
-          receipt["row"] = {"target": os.environ["RC_TARGET"],
-                            "python": os.environ["RC_PYTHON"],
-                            "fastdb_mode": decision["mode"]}
-          receipt["wheel_abi"] = {"interpreter": first.interpreter, "abi": first.abi}
-          receipt["fastdb"] = decision
-          pathlib.Path(name).write_text(
-              json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-          print(f"bound {name}")
-          PY
-          python .github/scripts/release_candidate.py checksum abi-*.json
-
+          c4="retained-conduit/c4-${RC_TARGET}"
+          python .github/scripts/release_candidate.py verify "$c4" wheels/*.whl
+          chmod +x "$c4"
+          "$c4" --version
+          echo "c4=$c4" >> "$GITHUB_OUTPUT"
+      - name: Validate the ABI wheel
+        uses: ./.github/actions/candidate-smoke
+        with:
+          python: ${{ matrix.python }}
+          target: ${{ inputs.target }}
+          source-sha: ${{ inputs.source-sha }}
+          fastdb-version: ${{ inputs.fastdb-version }}
+          fastdb-mode: ${{ inputs.fastdb-mode }}
+          wheel-dir: wheels
+          c4-path: ${{ steps.retained.outputs.c4 }}
+      # Finish every gate before publishing any receipt or proof.
       - uses: actions/upload-artifact@v4
         with:
           name: rc-abi-${{ inputs.target }}-${{ matrix.python }}
-          path: |
-            abi-*.json
-            abi-*.json.sha256
-
-      # Share this interpreter and runner with the retained-package checks.
-      # Every ABI still has its own lifecycle receipt; the cp312 row also
-      # retains FastDB proof and verifies downloaded artifacts (including the
-      # Windows standard-user consumer) before the final manifest can run.
-      - name: Validate the retained Python 3.12 package
+          path: abi-staging/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
         if: matrix.python == '3.12'
-        uses: ./.github/actions/candidate-smoke
         with:
-          target: ${{ inputs.target }}
-          source-sha: ${{ env.SOURCE_SHA }}
-          wheel-artifact: rc-wheels-${{ inputs.target }}
+          name: rc-fastdb-${{ inputs.target }}
+          path: fastdb-dist/
+          if-no-files-found: error
+          overwrite: true
 
   sdist:
     needs: conduit
@@ -431,3 +366,5 @@ jobs:
         with:
           name: rc-sdist
           path: staging/
+          if-no-files-found: error
+          overwrite: true

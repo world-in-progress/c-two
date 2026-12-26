@@ -22,7 +22,6 @@ permissions:
   pull-requests: read
 
 env:
-  FASTDB_SOURCE_SHA: 9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057
   EMSDK_SOURCE_SHA: c817c0ca4ba889ee24a185fd954cff7de1bd8afa
   EMSDK_VERSION: "5.0.2"
   CARGO_TERM_COLOR: never
@@ -43,6 +42,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       source: ${{ steps.select.outputs.source }}
+      fastdb_source_sha: ${{ steps.fastdb.outputs.fastdb_source_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,11 +69,17 @@ jobs:
           CHANGED_FILES: ${{ github.event.pull_request.changed_files || 0 }}
         run: python .github/scripts/ci_scope.py
 
+      - name: Read the FastDB pin
+        if: steps.select.outputs.source == 'true'
+        id: fastdb
+        run: python tools/ci/fastdb_pin.py --emit-github
+
   source:
     needs: [changes]
     if: needs.changes.outputs.source == 'true'
     name: source (${{ matrix.os }}, py${{ matrix.python }}, ${{ matrix.scope }})
     env:
+      FASTDB_SOURCE_SHA: ${{ needs.changes.outputs.fastdb_source_sha }}
       CARGO_BUILD_JOBS: ${{ matrix.os == 'macos-15' && '2' || '3' }}
       SOURCE_NODE_RUNTIME: ${{ contains(fromJSON('["py312","py310","python"]'), matrix.scope) }}
       SAVE_CARGO_CACHE: ${{ github.repository == 'world-in-progress/c-two' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && matrix.scope == 'rust' && matrix.os != 'windows-11-arm' }}

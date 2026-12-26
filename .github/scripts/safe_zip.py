@@ -152,12 +152,17 @@ def zip_inventory(
                     )
                 if info.is_dir():
                     continue
-                contents = archive.read(info)
+                digest = hashlib.sha256()
+                size = 0
+                with archive.open(info) as member:
+                    while chunk := member.read(64 * 1024):
+                        digest.update(chunk)
+                        size += len(chunk)
                 records.append(
                     {
                         "path": relative,
-                        "bytes": len(contents),
-                        "sha256": sha256_bytes(contents),
+                        "bytes": size,
+                        "sha256": digest.hexdigest(),
                     }
                 )
     except (zipfile.BadZipFile, OSError) as error:

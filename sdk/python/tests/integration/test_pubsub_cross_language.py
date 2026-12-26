@@ -35,6 +35,9 @@ from fastdb4py.payload import BuildPolicy, Builder, CompiledSpec, Payload
 from tests.fixtures.process_control import readline_with_timeout
 
 REPOSITORY = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(REPOSITORY))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
+
 RUST_HARNESS_SOURCE = (
     REPOSITORY
     / "sdk/python/tests/fixtures/pubsub_interop_rust.rs"
@@ -239,7 +242,7 @@ publish = false
 
 [dependencies]
 c-two = {{ version = "0.1.0", path = {json.dumps(str(REPOSITORY / "sdk/rust"))} }}
-fastdb = "=0.4.1"
+fastdb = "={load_fastdb_pin().core_version}"
 serde_json = "1"
 """
     (work / "Cargo.toml").write_text(manifest, encoding="utf-8")

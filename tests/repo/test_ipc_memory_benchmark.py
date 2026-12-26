@@ -279,6 +279,12 @@ def test_windows_row_reports_residual_processes_before_terminating_job(harness, 
         stop=lambda: trace.append('stop'),
         close=lambda: trace.append('close'),
     )
+    clock = [0.0]
+    fake_time = SimpleNamespace(
+        perf_counter=lambda: clock[0],
+        sleep=lambda dt: clock.__setitem__(0, clock[0] + dt),
+    )
+    monkeypatch.setitem(harness.wait_until_empty.__globals__, 'time', fake_time)
     monkeypatch.setattr(harness, 'row_job', lambda: job)
     monkeypatch.setattr(harness, 'source_commit', lambda: 'fixture')
     monkeypatch.setattr(harness.subprocess, 'Popen', lambda *args, **kwargs: proc)
@@ -299,6 +305,42 @@ def test_windows_row_reports_residual_processes_before_terminating_job(harness, 
     failures = json.dumps(result['failures'])
     assert 'compiler-helper.exe' in failures and 'query_error' in failures
     assert ('join timeout' in failures) is timed_out
+
+
+def test_windows_row_allows_brief_job_teardown_settle_after_clean_exit(harness, monkeypatch, tmp_path):
+    polls = iter([True, True, False])
+    clock = [0.0]
+    trace = []
+    identity = {'native_path': 'fixture-native', 'native_sha256': 'a' * 64}
+    row = {'ok': True, 'failures': [], 'benchmark': {'workers': [identity], 'server': identity}}
+    proc = SimpleNamespace(returncode=0, communicate=lambda timeout: (json.dumps(row), ''))
+    job = SimpleNamespace(
+        assign_and_resume=lambda proc: trace.append('assign_resume'),
+        alive=lambda: next(polls, False),
+        diagnostics=lambda: pytest.fail('transient teardown should not query diagnostics'),
+        stop=lambda: pytest.fail('transient teardown should not terminate job'),
+        close=lambda: trace.append('close'),
+    )
+    fake_time = SimpleNamespace(
+        perf_counter=lambda: clock[0],
+        sleep=lambda dt: clock.__setitem__(0, clock[0] + dt),
+    )
+    monkeypatch.setitem(harness.wait_until_empty.__globals__, 'time', fake_time)
+    monkeypatch.setattr(harness, 'row_job', lambda: job)
+    monkeypatch.setattr(harness, 'source_commit', lambda: 'fixture')
+    monkeypatch.setattr(harness.subprocess, 'Popen', lambda *args, **kwargs: proc)
+    name = 'idle_small_rpc_roomy_memory'
+    args = SimpleNamespace(output_dir=tmp_path, only=name, python=sys.executable,
+        require_complete=False, memory_stats=False, require_memory_stats=False,
+        allow_unavailable_stats_after_shutdown=False, child_timeout=2, row_timeout=2)
+
+    assert harness.run_matrix(args) == 0
+    assert trace == ['assign_resume', 'close']
+    assert clock[0] == pytest.approx(2 * harness.wait_until_empty.__globals__['POST_EXIT_SETTLE_POLL_S'])
+    result = json.loads((tmp_path / 'rows' / f'{name}.json').read_text())
+    assert result['ok'] is True
+    assert result['terminated_by_matrix'] is False
+    assert result['failures'] == []
 
 
 def test_worker_records_every_call_and_only_readies_after_warmup(harness, monkeypatch, tmp_path):

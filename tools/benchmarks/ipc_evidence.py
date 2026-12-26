@@ -443,12 +443,33 @@ def platform_process_support():
     return sys.modules[name]
 
 
+POST_EXIT_SETTLE_TIMEOUT_S = 2.0
+POST_EXIT_SETTLE_POLL_S = 0.02
+
+
+def wait_until_empty(alive, *, timeout: float | None = None,
+                     poll: float | None = None) -> bool:
+    """Wait briefly after process exit so OS Job/group teardown settles."""
+    if not alive():
+        return True
+    timeout_s = POST_EXIT_SETTLE_TIMEOUT_S if timeout is None else timeout
+    poll_s = POST_EXIT_SETTLE_POLL_S if poll is None else poll
+    deadline = time.perf_counter() + timeout_s
+    while True:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_s, remaining))
+        if not alive():
+            return True
+
+
 def run_owned(command, *, cwd, env, stdout, timeout):
     """Bound a controller and its descendants on Unix and Windows alike."""
     tree = platform_process_support().ProcessTree(command, cwd, env, stdout)
     try:
         code = tree.process.wait(timeout=timeout)
-        if tree.alive():
+        if not wait_until_empty(tree.alive):
             raise OSError(f'controller exited with live owned descendants: {tree.diagnostics()}')
         return subprocess.CompletedProcess(command, code)
     finally:

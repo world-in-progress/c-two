@@ -88,7 +88,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from ipc_evidence import (
     INTERNAL_PROBES, CORRECTNESS_FAILURE, Failures, SampleLog,
     TOOL_FAILURE, failure_message, platform_process_support, process_snapshot,
-    publish_marker, read_marker, summarize_samples,
+    publish_marker, read_marker, summarize_samples, wait_until_empty,
 )
 
 
@@ -1048,6 +1048,7 @@ def run_matrix(args: argparse.Namespace) -> int:
         row_file = rows_dir / f"{spec['name']}.json"
         row_started = time.perf_counter_ns()
         timed_out = False
+        clean_exit = False
         job_live_after_completion = False
         drain_failure = None
         residual_processes = []
@@ -1073,6 +1074,7 @@ def run_matrix(args: argparse.Namespace) -> int:
             terminate_owned_session(proc)
             raise
         else:
+            clean_exit = True
             if stdout.strip():
                 try:
                     row_record = json.loads(stdout)
@@ -1081,8 +1083,11 @@ def run_matrix(args: argparse.Namespace) -> int:
         finally:
             if job is not None:
                 try:
-                    if job.alive():
-                        job_live_after_completion = not timed_out
+                    # After clean controller exit, Windows Job ActiveProcesses can lag
+                    # WaitForSingleObject briefly during kernel process rundown.
+                    still_alive = not wait_until_empty(job.alive) if clean_exit else job.alive()
+                    if still_alive:
+                        job_live_after_completion = clean_exit
                         try:
                             residual_processes = job.diagnostics()
                         except OSError as error:

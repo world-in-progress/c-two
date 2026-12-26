@@ -21,6 +21,7 @@ def needs_source(paths: list[str], *, truncated: bool = False) -> bool:
         if path in {
             ".github/workflows/ci.yml",
             ".github/scripts/prepare_fastdb_sdk.py",
+            "tools/ci/fastdb_pin.py",
             "tools/ci/source_validation.py",
             "tools/ci/source_prerequisites.py",
             "tools/ci/windows_wheel_smoke.py",

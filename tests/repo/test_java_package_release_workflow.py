@@ -177,7 +177,7 @@ def test_manifest_binds_all_three_smokes_to_the_main_jar(tmp_path):
     candidate.main(["checksum", *map(str, files)])
     output = tmp_path / "rc-manifest.json"
     args = ["manifest", "--root", str(tmp_path), "--output", str(output), "--source-sha", SHA,
-            "--meta", f"java_version={VERSION}", "--meta", f"fastdb_version={FASTDB}",
+            "--meta", f"java_version={VERSION}", "--meta", f"fastdb_java_version={FASTDB}",
             "--expect-java", "4", "--expect-java-version", VERSION, "--java-prefix", f"c-two-sdk-{VERSION}",
             "--expect-json-prefix", "java-inspect", "--expect-json-prefix", "java-smoke-",
             "--expect-json-count", "java-inspect=1", "--expect-json-count", "java-smoke-=3"]

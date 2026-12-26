@@ -21,6 +21,9 @@ from typing import Any, Sequence
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
+
 LOCAL_PLATFORM_SCOPE = "local-platform"
 PYTHON_SCOPE = "python"
 SCOPES = (LOCAL_PLATFORM_SCOPE, "rust", "py312", "py310", "wheel", PYTHON_SCOPE)
@@ -344,7 +347,7 @@ def gates(python: str, output: Path, scope: str, *, target_platform: str | None 
                             str(retained_conduit)], ("conduit-artifact",)),
         ("rust-sdk-test", ["cargo", "test", "--locked", "--manifest-path", "sdk/rust/Cargo.toml", "--all-features"],
          ("conduit-artifact",)),
-        ("fastdb-wheel-build", ["uv", "run", "--isolated", "--no-project", "--python", python, "--with", "pip", "python", "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(output / "wheels/fastdb"), "fastdb4py==0.4.1"], ()),
+        ("fastdb-wheel-build", ["uv", "run", "--isolated", "--no-project", "--python", python, "--with", "pip", "python", "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(output / "wheels/fastdb"), f"fastdb4py=={load_fastdb_pin().python_version}"], ()),
         ("python-wheel-build", ["uv", "build", "--wheel", "--python", python, "--out-dir", str(output / "wheels/c-two"), "--no-create-gitignore", "sdk/python"], ()),
         ("wheel-consumer", [python, str(ROOT / "tools/ci/windows_wheel_smoke.py"),
                                     "--fastdb-wheel", str(output / "wheels/fastdb"),

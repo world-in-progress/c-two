@@ -28,6 +28,11 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
+
+_FASTDB_PIN = load_fastdb_pin()
+FASTDB_SHA = _FASTDB_PIN.source_rev
+
 from tools.dev.test_platform import ProcessTree, PlatformError as RunnerError, resource_lease, core_library_name, validate_node_runtime
 
 SDK = "sdk/python/tests"
@@ -36,7 +41,6 @@ PORTABLE = (
     f"{SDK}/integration/test_portable_payload_matrix.py",
 )
 TYPESCRIPT = f"{SDK}/integration/test_typescript_real_calls.py"
-FASTDB_SHA = "9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057"
 PLUGIN = "tools.dev.test_python"
 
 
@@ -211,8 +215,8 @@ def capture(command: list[str], environment: dict[str, str]) -> str:
 
 def preflight(options: argparse.Namespace, environment: dict[str, str]) -> dict:
     info = json.loads(capture([options.python, "-c", PROBE], environment).splitlines()[-1])
-    if info["versions"]["fastdb4py"] != "0.4.1":
-        raise RunnerError("需要固定fastdb4py==0.4.1")
+    if info["versions"]["fastdb4py"] != _FASTDB_PIN.python_version:
+        raise RunnerError(f"需要固定fastdb4py=={_FASTDB_PIN.python_version}")
     if not options.c3.is_file():
         raise RunnerError(f"预建c3不存在：{options.c3}")
     if not options.c4.is_file():

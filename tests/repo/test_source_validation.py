@@ -13,6 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
+
 
 def _runner():
     path = Path(__file__).resolve().parents[2] / "tools/ci/source_validation.py"
@@ -257,7 +260,7 @@ def test_source_scopes_preserve_coverage_and_reuse_prepared_outputs(monkeypatch,
         if "wheel-consumer" in commands:
             assert "conduit-artifact" in dependencies["wheel-consumer"]
             assert "--c4" in commands["wheel-consumer"] and "--c3" not in commands["wheel-consumer"]
-            assert "fastdb4py==0.4.1" in commands["fastdb-wheel-build"]
+            assert f"fastdb4py=={load_fastdb_pin().python_version}" in commands["fastdb-wheel-build"]
         if "source-harness-tests" in commands:
             assert dependencies["source-harness-tests"] == {"cli-artifact", "conduit-artifact"}
             assert "--only-group" in commands["source-harness-tests"] and "ci-policy" in commands["source-harness-tests"]

@@ -14,6 +14,8 @@ from fastdb4py.payload import BuildPolicy, Builder, CompiledSpec, Payload
 
 
 FIXTURES = Path(__file__).resolve().parent
+sys.path.insert(0, str(FIXTURES.parents[4]))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
 ECHO_SPEC = (FIXTURES / "echo.json").read_bytes()
 NUMBER_SPEC = (FIXTURES / "number.json").read_bytes()
 ROUTE = "java-interop"
@@ -220,7 +222,7 @@ def codegen_check(descriptor_path, java_tree):
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if mode == "describe":
-        assert importlib.metadata.version("fastdb4py") == "0.4.1"
+        assert importlib.metadata.version("fastdb4py") == load_fastdb_pin().python_version
         Path(args[0]).write_text(cc.contract.export_descriptor(Interop), encoding="utf-8")
     elif mode == "codegen-check":
         codegen_check(*args)

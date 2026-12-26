@@ -70,7 +70,12 @@ def test_candidate_conduit_builds_locked_native_artifacts_without_fastdb_setup()
     assert all("conduit/Cargo.toml --release --target " in step["run"] for step in builds)
     assert all(marker not in text for marker in ("FASTDB_", "cmake"))
     upload = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
-    assert upload["with"] == {"name": "rc-conduit-${{ inputs.target }}", "path": "conduit-dist/"}
+    assert upload["with"] == {
+        "name": "rc-conduit-${{ inputs.target }}",
+        "path": "conduit-dist/",
+        "if-no-files-found": "error",
+        "overwrite": "true",
+    }
 
 
 def test_cargo_cache_uses_stable_toolchain_and_dependency_inputs():
