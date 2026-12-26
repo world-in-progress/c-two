@@ -770,6 +770,7 @@ fn evicted_http_client_reports_transport_failure_without_a_partial_delivery() {
     });
     let slow = fixture.sub();
     let fast = fixture.sub();
+    assert_eq!(fixture.relay.domain_snapshot().operations.used_operations, 2);
     let publisher = fixture.registration.publisher("state").unwrap();
     let publish_and_check = |seq| {
         assert_eq!(
@@ -786,17 +787,26 @@ fn evicted_http_client_reports_transport_failure_without_a_partial_delivery() {
     let slow_evicted = || fixture.relay.domain_snapshot().operations.used_operations == 1;
     let slow_blocked = || fixture.relay.blocked_topic_subscribers_for_test() > 0;
     // The loopback socket and the client's background reader can absorb
-    // several frames before an unread subscription blocks the relay.
+    // several frames before an unread subscription blocks the relay and
+    // triggers budget eviction. Keep publishing until eviction actually happens.
     let mut published = 0;
-    while published < 12 && !slow_blocked() && !slow_evicted() {
-        published += 1;
-        publish_and_check(published);
+    for seq in 1..=16 {
+        publish_and_check(seq);
+        published = seq;
+        if slow_evicted() {
+            break;
+        }
+        if slow_blocked() {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < deadline && !slow_evicted() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if slow_evicted() {
+                break;
+            }
+        }
     }
-    wait_until(|| slow_blocked() || slow_evicted());
-    if !slow_evicted() {
-        published += 1;
-        publish_and_check(published);
-    }
+    assert!(published >= 1);
     wait_until(slow_evicted);
 
     let runtime = tokio::runtime::Builder::new_current_thread()

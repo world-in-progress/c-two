@@ -6,12 +6,15 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tarfile
 
 import pytest
 
 
 REPOSITORY = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPOSITORY))
+from tools.ci.fastdb_pin import load_fastdb_pin  # noqa: E402
 HELPER_PATH = REPOSITORY / ".github" / "scripts" / "prepare_fastdb_sdk.py"
 # Optional official release assets are supplied explicitly for local verification.
 # Hermetic tests below build synthetic releases without downloading anything.
@@ -41,8 +44,9 @@ def load_helper():
 
 def test_official_release_pins():
     module = load_helper()
-    assert module.RELEASE_VERSION == "0.4.1"
-    assert module.EXPECTED_SOURCE_SHA == "9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057"
+    pin = load_fastdb_pin()
+    assert module.RELEASE_VERSION == pin.core_version
+    assert module.EXPECTED_SOURCE_SHA == pin.source_rev
     assert module.RELEASE_MANIFEST_SHA256 == "6b05eb7c8fbae93a05aae85028f530088e6e1bcb666ab5a0709d72b8c612ed69"
 
 

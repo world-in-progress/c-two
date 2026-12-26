@@ -20,6 +20,7 @@ JAVA_VERSION = "0.13.0-rc.2"
 FASTDB_PIN = promote.load_fastdb_pin()
 FASTDB_VERSION = FASTDB_PIN.python_version
 FASTDB_CORE_VERSION = FASTDB_PIN.core_version
+FASTDB_JAVA_VERSION = FASTDB_PIN.java_version
 FASTDB_SOURCE_REV = FASTDB_PIN.source_rev
 CLI_TARGETS = promote.CLI_TARGETS
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
@@ -228,7 +229,7 @@ class CandidateBuilder:
         for name in promote.rc_helper.java_filenames(JAVA_VERSION):
             self.java.append(self._put(name, name.encode()))
         java_identity = {"source_commit_sha": SOURCE_SHA, "version": JAVA_VERSION,
-                         "fastdb_version": FASTDB_VERSION, "status": "passed"}
+                         "fastdb_version": FASTDB_JAVA_VERSION, "status": "passed"}
         self._record_receipt("java-inspect.json", {
             **java_identity, "schema": promote.rc_helper.JAVA_INSPECT_SCHEMA,
             "files": {entry["name"]: entry["sha256"] for entry in self.java},
@@ -250,6 +251,8 @@ class CandidateBuilder:
             "c4_version": self.c4_version,
             "java_version": JAVA_VERSION,
             "fastdb_version": FASTDB_VERSION,
+            "fastdb_core_version": FASTDB_CORE_VERSION,
+            "fastdb_java_version": FASTDB_JAVA_VERSION,
             "fastdb_source_rev": FASTDB_SOURCE_REV,
         })
         self._record_receipt("rc-fastdb-public.json", {
@@ -347,6 +350,8 @@ class CandidateBuilder:
             self._record_receipt(f"standard-user-{target}.json.wrapper.json", {
                 "schema": "c-two.standard-user-wrapper.v1",
                 "status": "passed",
+                "helper_receipt": f"standard-user-{target}.json",
+                "source_commit_sha": SOURCE_SHA,
                 "errors": [],
                 "cleanup": {"processes_exited": True, "workspace_removed": True,
                             "account_removed": True},
@@ -414,6 +419,8 @@ class CandidateBuilder:
                 "c4_version": self.c4_version,
                 "java_version": JAVA_VERSION,
                 "fastdb_version": FASTDB_VERSION,
+                "fastdb_core_version": FASTDB_CORE_VERSION,
+                "fastdb_java_version": FASTDB_JAVA_VERSION,
                 "fastdb_source_rev": FASTDB_SOURCE_REV,
                 "fastdb_sdist_sha256": _sha(self.fastdb_sdist_data),
                 "pr_head_sha": "",

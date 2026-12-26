@@ -254,6 +254,7 @@ def verify_manifest_binding(
     meta = manifest.get("meta")
     _require(isinstance(meta, dict), "rc-manifest meta is missing")
     for key in ("c_two_version", "c3_version", "c4_version", "java_version", "fastdb_version",
+                "fastdb_core_version", "fastdb_java_version",
                 "fastdb_source_rev", "fastdb_sdist_sha256"):
         _require(isinstance(meta.get(key), str) and meta[key], f"rc-manifest meta.{key} is missing")
     fastdb_pin = load_fastdb_pin()
@@ -261,6 +262,10 @@ def verify_manifest_binding(
              "rc-manifest FastDB source differs from the verified source pair")
     _require(meta["fastdb_version"] == fastdb_pin.python_version,
              "rc-manifest FastDB version differs from the pinned release")
+    _require(meta["fastdb_core_version"] == fastdb_pin.core_version,
+             "rc-manifest FastDB Core version differs from the pinned release")
+    _require(meta["fastdb_java_version"] == fastdb_pin.java_version,
+             "rc-manifest FastDB Java version differs from the pinned release")
     c_two_version, c3_version, c4_version = (meta[key] for key in ("c_two_version", "c3_version", "c4_version"))
     try:
         rc_helper.validate_c_two_version(c_two_version)
@@ -386,6 +391,10 @@ def verify_manifest_binding(
     _require(context.get("java_version") == meta["java_version"], "rc-context java_version mismatch")
     _require(context.get("fastdb_version") == meta["fastdb_version"],
              "rc-context fastdb_version mismatch")
+    _require(context.get("fastdb_core_version") == meta["fastdb_core_version"],
+             "rc-context fastdb_core_version mismatch")
+    _require(context.get("fastdb_java_version") == meta["fastdb_java_version"],
+             "rc-context fastdb_java_version mismatch")
     _require(context.get("fastdb_source_rev") == meta["fastdb_source_rev"],
              "rc-context fastdb_source_rev mismatch")
     _require(context.get("pull_request_head_sha") is None,
@@ -394,6 +403,8 @@ def verify_manifest_binding(
     versions = {"c_two_version": c_two_version, "c3_version": c3_version,
                 "c4_version": c4_version, "java_version": meta["java_version"],
                 "fastdb_version": meta["fastdb_version"],
+                "fastdb_core_version": meta["fastdb_core_version"],
+                "fastdb_java_version": meta["fastdb_java_version"],
                 "fastdb_source_rev": meta["fastdb_source_rev"]}
     return versions
 
@@ -801,7 +812,7 @@ def write_release_body(path: Path, plan: dict[str, Any], manifest_sha: str) -> N
         f"- c3 version: `{versions['c3_version']}` (Python package `c-two=={versions['c_two_version']}`)",
         f"- Java SDK candidate: `{rc_helper.MAVEN_GROUP}:{rc_helper.JAVA_ARTIFACT}:{versions['java_version']}`",
         f"- Source commit: `{plan['source_sha']}` (Release Candidate dispatch on canonical `main`)",
-        f"- Native FastDB Core: `{load_fastdb_pin().core_version}`, statically linked "
+        f"- Native FastDB Core: `{versions['fastdb_core_version']}`, statically linked "
         f"from source `{versions['fastdb_source_rev']}`",
         f"- Optional Python FastDB: `fastdb4py=={versions['fastdb_version']}`; "
         "its upstream LICENSE and THIRD_PARTY_NOTICES are attached verbatim",
@@ -819,8 +830,8 @@ def write_release_body(path: Path, plan: dict[str, Any], manifest_sha: str) -> N
     lines += [
         "",
         "Validated coverage: 35 executed Python ABI rows (6 platforms, with Python 3.10–3.14 "
-        "and free-threaded cp314-cp314t except Windows ARM64 starts at 3.11), "
-        "6 installed-wheel lifecycle smokes, "
+        "and free-threaded cp314-cp314t except Windows ARM64 starts at 3.11, each exercising "
+        "installed-wheel lifecycle checks), "
         "4 Windows standard-user lifecycle/cleanup receipts, an isolated auditwheel-repaired "
         "sdist build/import/lifecycle proof, and the 18-row Rust/Python portable matrix plus "
         "12-row TypeScript real-call receipt on Ubuntu 24.04, macOS 15, Windows Server 2025 "
@@ -869,7 +880,7 @@ def write_conduit_release_body(path: Path, plan: dict[str, Any], manifest_sha: s
         "",
         "The candidate ran the retained c4 executables on Linux, macOS and Windows "
         "for x64 and ARM64. It checked version, help and relay and bridge dry runs. "
-        "The 35 installed-wheel ABI rows and six lifecycle smokes bind to those exact c4 bytes. "
+        "The 35 installed-wheel ABI rows bind to those exact c4 bytes. "
         "The Windows Server 2025 x64 and Windows 11 ARM64 lanes also verify PE architecture "
         "and run as standard users. Windows ARM64 covers Python 3.11–3.14 and 3.14t. "
         "The Linux x64 sdist proof exercises the same retained c4 with a wheel built from the sdist.",

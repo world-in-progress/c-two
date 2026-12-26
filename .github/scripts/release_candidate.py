@@ -578,7 +578,7 @@ def verify_java_receipts(java: list[dict], receipts: dict, meta: dict, source_sh
                 or receipt.get("status") != "passed"
                 or receipt.get("source_commit_sha") != source_sha
                 or receipt.get("version") != version
-                or receipt.get("fastdb_version") != meta.get("fastdb_version")):
+                or receipt.get("fastdb_version") != meta.get("fastdb_java_version")):
             raise HelperError(f"{name} does not bind the passing Java and FastDB versions to {source_sha}")
         return receipt
 
@@ -773,7 +773,7 @@ def _validate_sdist_receipts(receipts: dict, sdist: list[dict], source_sha: str,
             and fastdb == _fastdb_decision_wheel(name, decision, listing, fastdb_sdist),
             "lifecycle FastDB bytes differ from its wheel decision")
     sdk = _receipt_object(proof.get("sdk"))
-    require(sdk.get("version") == meta.get("fastdb_version") and sdk.get("version")
+    require(sdk.get("version") == meta.get("fastdb_core_version") and sdk.get("version")
             and sdk.get("source_sha") == meta.get("fastdb_source_rev") and sdk.get("source_sha"),
             "Core SDK source/version mismatch")
     bundled = proof.get("bundled_fastdb_libs")
@@ -908,17 +908,22 @@ def _validate_candidate_bindings(options: argparse.Namespace, problems: list[str
 
 def _validate_standard_user(receipts: dict, target: str, source_sha: str, c_two_version: str,
                             c4_version: str, conduit: dict, cp312: tuple | None) -> None:
-    name = f"standard-user-{target}.json"
-    standard = _receipt_object(receipts.get(name))
+    standard_name = f"standard-user-{target}.json"
+    standard = _receipt_object(receipts.get(standard_name))
     identity = _receipt_object(standard.get("identity"))
-    _require_receipt(identity.get("administrator") is False, name,
+    _require_receipt(identity.get("administrator") is False, standard_name,
                      "was not run by a non-administrator identity")
-    identities = _validate_lifecycle(name, standard, source_sha, c_two_version, target, c4_version, conduit)
-    _require_receipt(identities == cp312, name, "did not consume the same C-Two and FastDB wheels as the cp312 ABI row")
-    name += ".wrapper.json"
+    identities = _validate_lifecycle(standard_name, standard, source_sha, c_two_version, target, c4_version, conduit)
+    _require_receipt(identities == cp312, standard_name,
+                     "did not consume the same C-Two and FastDB wheels as the cp312 ABI row")
+    name = standard_name + ".wrapper.json"
     wrapper = _receipt_object(receipts.get(name))
     _require_receipt(wrapper.get("schema") == STANDARD_USER_WRAPPER_SCHEMA, name, "wrapper schema mismatch")
     _require_receipt(wrapper.get("status") == "passed", name, "wrapper status is not passed")
+    _require_receipt(wrapper.get("helper_receipt") == standard_name, name,
+                     f"helper_receipt does not match {standard_name}")
+    _require_receipt(wrapper.get("source_commit_sha") == source_sha, name,
+                     f"does not bind source sha {source_sha}")
     _require_receipt(not wrapper.get("errors"), name, f"wrapper errors {wrapper.get('errors')!r}")
     cleanup = _receipt_object(wrapper.get("cleanup"))
     for key in ("processes_exited", "workspace_removed", "account_removed"):

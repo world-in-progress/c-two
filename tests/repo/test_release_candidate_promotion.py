@@ -45,7 +45,8 @@ from source_evidence import REQUIRED_JOBS, SOURCE_JOBS
 
 REPOSITORY = "world-in-progress/c-two"
 from release_candidate_fixture import (
-    CandidateBuilder, CLI_TARGETS, C3_VERSION, C4_VERSION, C_TWO_VERSION, FASTDB_PIN, FASTDB_VERSION,
+    CandidateBuilder, CLI_TARGETS, C3_VERSION, C4_VERSION, C_TWO_VERSION, FASTDB_CORE_VERSION,
+    FASTDB_JAVA_VERSION, FASTDB_PIN, FASTDB_VERSION,
     FASTDB_SOURCE_REV, JAVA_VERSION, OTHER_SHA, PLATFORM_TAGS, PYTHONS_BY_TARGET, SOURCE_SHA,
     WINDOWS_TARGET, WINDOWS_ARM64_TARGET,
     _cli_name, _conduit_name, _digest, _fastdb_wheel_name, _sha, _wheel_name,
@@ -304,6 +305,8 @@ def _published_release_inventory(tag_sha: str) -> dict[str, Any]:
             "c_two_version": C_TWO_VERSION,
             "c3_version": C3_VERSION,
             "fastdb_version": FASTDB_VERSION,
+            "fastdb_core_version": FASTDB_CORE_VERSION,
+            "fastdb_java_version": FASTDB_JAVA_VERSION,
             "fastdb_source_rev": FASTDB_SOURCE_REV,
         },
         "cli": cli,
@@ -749,6 +752,8 @@ def test_happy_path_github_release_plan(tmp_path: Path, environment) -> None:
                                 "c4_version": C4_VERSION,
                                 "java_version": JAVA_VERSION,
                                 "fastdb_version": FASTDB_VERSION,
+                                "fastdb_core_version": FASTDB_CORE_VERSION,
+                                "fastdb_java_version": FASTDB_JAVA_VERSION,
                                 "fastdb_source_rev": FASTDB_SOURCE_REV}
     release = plan["github_release"]
     assert release["tag"] == "c3-v0.2.0"

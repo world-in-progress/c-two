@@ -443,7 +443,8 @@ def candidate_tree(tmp_path: Path) -> Path:
                 name = f"standard-user-{target}.json"
                 retain(name, json.dumps(receipt).encode())
                 retain(name + ".wrapper.json", json.dumps({
-                    "schema": "c-two.standard-user-wrapper.v1", "status": "passed", "errors": [],
+                    "schema": "c-two.standard-user-wrapper.v1", "status": "passed",
+                    "helper_receipt": name, "source_commit_sha": SOURCE_SHA, "errors": [],
                     "cleanup": dict.fromkeys(("processes_exited", "workspace_removed", "account_removed"), True),
                 }).encode())
             retain(f"abi-{target}-{python}.json",
@@ -492,7 +493,8 @@ def manifest_args(root: Path, output: Path) -> list[str]:
         "--event", "push", "--ref", "refs/heads/dev-feature",
         "--meta", "c_two_version=0.6.0", "--meta", "c3_version=0.2.0",
         "--meta", "c4_version=0.1.0-rc.1",
-        "--meta", "fastdb_version=0.2.1", "--meta", f"fastdb_source_rev={SOURCE_SHA}",
+        "--meta", "fastdb_version=0.2.1", "--meta", "fastdb_core_version=0.2.1",
+        "--meta", f"fastdb_source_rev={SOURCE_SHA}",
         "--expect-cli", str(len(TARGETS)),
         "--expect-conduit", str(len(TARGETS)),
         "--expect-wheels", str(len(ABI_ROWS)),
@@ -1239,6 +1241,10 @@ def test_candidate_receipt_deviations_fail_closed(
      lambda p: p["cleanup"]["errors"].append("unexpected exit"), "cleanup errors"),
     ("standard-user-aarch64-pc-windows-msvc.json.wrapper.json",
      lambda p: p["errors"].append("unexpected exit"), "wrapper errors"),
+    ("standard-user-aarch64-pc-windows-msvc.json.wrapper.json",
+     lambda p: p.update(helper_receipt="standard-user-x86_64-pc-windows-msvc.json"), "helper_receipt"),
+    ("standard-user-aarch64-pc-windows-msvc.json.wrapper.json",
+     lambda p: p.update(source_commit_sha=OTHER_SHA), "does not bind source sha"),
     ("sdist-proof.json", lambda p: p["sdk"].update(version="0.0.0"), "Core SDK source/version mismatch"),
     ("sdist-proof.json", lambda p: p["sdk"].update(source_sha=OTHER_SHA), "Core SDK source/version mismatch"),
     ("sdist-proof.json", lambda p: p.update(link_mode="source"), "link_mode"),
@@ -1353,3 +1359,36 @@ def test_manifest_rejects_wrong_fastdb_proof_rows(rc, tmp_path, capsys, mutation
     assert code == 1 and not manifest.exists()
     assert ("provisioning receipts must be exactly" if mutation == "renamed-fastdb-receipt"
             else "does not support the cp312 target") in capsys.readouterr().err
+
+
+def test_manifest_validates_independent_fastdb_core_and_java_versions(rc, tmp_path, capsys):
+    builder = CandidateBuilder()
+    proof = json.loads(builder.members["sdist-proof.json"])
+    proof["sdk"]["version"] = "8.1.0"
+    builder._rewrite_json("sdist-proof.json", proof)
+    for name in ("java-inspect.json", *(f"java-smoke-{p}.json" for p in rc.JAVA_NATIVE_LIBRARIES)):
+        receipt = json.loads(builder.members[name])
+        receipt["fastdb_version"] = "9.2.0"
+        builder._rewrite_json(name, receipt)
+
+    def sealed_manifest(root: Path, *, core: str, java: str) -> tuple[int, Path]:
+        orig = builder.manifest
+        def patched():
+            data = orig()
+            data["meta"]["fastdb_core_version"] = core
+            data["meta"]["fastdb_java_version"] = java
+            return data
+        builder.manifest = patched
+        try:
+            return seal_candidate(rc, root, builder)
+        finally:
+            builder.manifest = orig
+
+    code, output = sealed_manifest(tmp_path / "ok", core="8.1.0", java="9.2.0")
+    assert code == 0 and output.is_file()
+    code, output = sealed_manifest(tmp_path / "bad-core", core="0.4.1", java="9.2.0")
+    assert code == 1 and not output.exists()
+    assert "Core SDK source/version mismatch" in capsys.readouterr().err
+    code, output = sealed_manifest(tmp_path / "bad-java", core="8.1.0", java="0.4.1")
+    assert code == 1 and not output.exists()
+    assert "does not bind the passing Java and FastDB versions" in capsys.readouterr().err

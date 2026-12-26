@@ -56,6 +56,8 @@ jobs:
       c4_version: ${{ steps.versions.outputs.c4_version }}
       java_version: ${{ steps.versions.outputs.java_version }}
       fastdb_version: ${{ steps.fastdb.outputs.fastdb_version }}
+      fastdb_core_version: ${{ steps.fastdb.outputs.fastdb_core_version }}
+      fastdb_java_version: ${{ steps.fastdb.outputs.fastdb_java_version }}
       fastdb_source_rev: ${{ steps.fastdb.outputs.fastdb_source_sha }}
       fastdb_sdist_sha256: ${{ steps.listing.outputs.sdist_sha256 }}
     steps:
@@ -129,6 +131,8 @@ jobs:
         id: versions
         env:
           FASTDB_VERSION: ${{ steps.fastdb.outputs.fastdb_version }}
+          FASTDB_CORE_VERSION: ${{ steps.fastdb.outputs.fastdb_core_version }}
+          FASTDB_JAVA_VERSION: ${{ steps.fastdb.outputs.fastdb_java_version }}
           FASTDB_SOURCE_REV: ${{ steps.fastdb.outputs.fastdb_source_sha }}
         run: |
           python - <<'PY'
@@ -147,6 +151,8 @@ jobs:
               "c4_version": conduit_version,
               "java_version": java_version,
               "fastdb_version": os.environ["FASTDB_VERSION"],
+              "fastdb_core_version": os.environ["FASTDB_CORE_VERSION"],
+              "fastdb_java_version": os.environ["FASTDB_JAVA_VERSION"],
               "fastdb_source_rev": os.environ["FASTDB_SOURCE_REV"],
           }
           pathlib.Path("rc-context.json").write_text(
@@ -306,7 +312,7 @@ jobs:
     timeout-minutes: 20
     env:
       JAVA_VERSION: ${{ needs.context.outputs.java_version }}
-      FASTDB_VERSION: ${{ needs.context.outputs.fastdb_version }}
+      FASTDB_VERSION: ${{ needs.context.outputs.fastdb_java_version }}
       SOURCE_SHA: ${{ needs.context.outputs.source_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -363,7 +369,7 @@ jobs:
           - {runner: windows-2025, platform: windows-x86_64}
     env:
       JAVA_VERSION: ${{ needs.context.outputs.java_version }}
-      FASTDB_VERSION: ${{ needs.context.outputs.fastdb_version }}
+      FASTDB_VERSION: ${{ needs.context.outputs.fastdb_java_version }}
       SOURCE_SHA: ${{ needs.context.outputs.source_sha }}
       PLATFORM: ${{ matrix.platform }}
     steps:
@@ -450,6 +456,8 @@ jobs:
             --meta "c4_version=${{ needs.context.outputs.c4_version }}" \
             --meta "java_version=${{ needs.context.outputs.java_version }}" \
             --meta "fastdb_version=${{ needs.context.outputs.fastdb_version }}" \
+            --meta "fastdb_core_version=${{ needs.context.outputs.fastdb_core_version }}" \
+            --meta "fastdb_java_version=${{ needs.context.outputs.fastdb_java_version }}" \
             --meta "fastdb_source_rev=${{ needs.context.outputs.fastdb_source_rev }}" \
             --meta "fastdb_sdist_sha256=${{ needs.context.outputs.fastdb_sdist_sha256 }}" \
             --expect-cli 6 \
