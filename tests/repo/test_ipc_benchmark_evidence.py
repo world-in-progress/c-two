@@ -280,6 +280,7 @@ def test_unix_suspend_resume_signals_only_given_pid(evidence, monkeypatch):
 @pytest.mark.parametrize('state', ['timeout', 'descendants', 'clean'])
 def test_owned_run_closes_process_tree_on_every_exit(evidence, monkeypatch, state):
     trace = []
+    clock = [0.0]
     def wait(timeout):
         trace.append(('wait', timeout))
         if state == 'timeout':
@@ -291,6 +292,11 @@ def test_owned_run_closes_process_tree_on_every_exit(evidence, monkeypatch, stat
         diagnostics=lambda: [{'owned': 123}],
         close=lambda: trace.append('closed'),
     )
+    fake_time = SimpleNamespace(
+        perf_counter=lambda: clock[0],
+        sleep=lambda dt: clock.__setitem__(0, clock[0] + dt),
+    )
+    monkeypatch.setattr(evidence, 'time', fake_time)
     monkeypatch.setattr(evidence, 'platform_process_support', lambda: SimpleNamespace(ProcessTree=lambda *args: tree))
     if state == 'timeout':
         with pytest.raises(subprocess.TimeoutExpired):
@@ -301,3 +307,24 @@ def test_owned_run_closes_process_tree_on_every_exit(evidence, monkeypatch, stat
     else:
         assert evidence.run_owned(['fixture'], cwd='.', env={}, stdout=None, timeout=1).returncode == 0
     assert trace == [('wait', 1), 'closed']
+
+
+def test_owned_run_allows_brief_teardown_settle_after_clean_exit(evidence, monkeypatch):
+    polls = iter([True, True, False])
+    clock = [0.0]
+    closed = []
+    tree = SimpleNamespace(
+        process=SimpleNamespace(wait=lambda timeout: 0),
+        alive=lambda: next(polls, False),
+        diagnostics=lambda: pytest.fail('transient teardown should not query diagnostics'),
+        close=lambda: closed.append(True),
+    )
+    fake_time = SimpleNamespace(
+        perf_counter=lambda: clock[0],
+        sleep=lambda dt: clock.__setitem__(0, clock[0] + dt),
+    )
+    monkeypatch.setattr(evidence, 'time', fake_time)
+    monkeypatch.setattr(evidence, 'platform_process_support', lambda: SimpleNamespace(ProcessTree=lambda *args: tree))
+    assert evidence.run_owned(['fixture'], cwd='.', env={}, stdout=None, timeout=1).returncode == 0
+    assert closed == [True]
+    assert clock[0] == pytest.approx(2 * evidence.POST_EXIT_SETTLE_POLL_S)
