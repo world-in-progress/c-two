@@ -11,9 +11,9 @@ CANONICAL_REPOSITORY = "world-in-progress/c-two"
 SOURCE_JOBS = {
     f"source ({runner}, py{python}, {scope})": f"source-{runner}-py{python}-{scope}"
     for runner, scopes in (
-        ("ubuntu-24.04", ("rust", "py312", "py310", "java", "python")),
-        ("macos-15", ("rust", "py312", "java")),
-        ("windows-2025", ("rust", "py312", "java", "wheel")),
+        ("ubuntu-24.04", ("rust", "py312", "py310", "python")),
+        ("macos-15", ("rust", "py312")),
+        ("windows-2025", ("rust", "py312", "wheel")),
         ("windows-11-arm", ("rust", "py312", "wheel")),
     )
     for scope in scopes

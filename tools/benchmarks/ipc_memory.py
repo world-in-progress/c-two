@@ -1047,8 +1047,11 @@ def run_matrix(args: argparse.Namespace) -> int:
         spec['output_dir'] = str((output_dir / 'raw' / spec['name']).resolve())
         row_file = rows_dir / f"{spec['name']}.json"
         row_started = time.perf_counter_ns()
-        terminated = False
+        timed_out = False
+        job_live_after_completion = False
         drain_failure = None
+        residual_processes = []
+        termination_failures = Failures()
         row_record = None
         job = row_job()
         proc = subprocess.Popen(
@@ -1062,8 +1065,9 @@ def run_matrix(args: argparse.Namespace) -> int:
                 job.assign_and_resume(proc)
             stdout, stderr = proc.communicate(timeout=args.row_timeout)
         except subprocess.TimeoutExpired:
-            terminated = True
-            drain_failure = terminate_owned_session(proc)
+            timed_out = True
+            if job is None:
+                drain_failure = terminate_owned_session(proc)
             stdout, stderr = '', ''
         except BaseException:
             terminate_owned_session(proc)
@@ -1078,20 +1082,34 @@ def run_matrix(args: argparse.Namespace) -> int:
             if job is not None:
                 try:
                     if job.alive():
+                        job_live_after_completion = not timed_out
+                        try:
+                            residual_processes = job.diagnostics()
+                        except OSError as error:
+                            termination_failures.tool(f'could not query Windows row Job processes: {error}')
+                        termination_failures.tool(
+                            f'Windows row Job still had live processes '
+                            f'{"at the controller join timeout" if timed_out else "after controller completion"}; '
+                            f'residual_processes={residual_processes!r}'
+                        )
                         job.stop()
-                        terminated = True
-                        drain_failure = 'Windows row Job still had live descendants after controller completion'
                         deadline = time.perf_counter() + POST_KILL_DRAIN_TIMEOUT_S
                         while job.alive() and time.perf_counter() < deadline:
                             time.sleep(0.02)
                         if job.alive():
-                            raise OSError('Windows row Job did not become empty after termination')
+                            raise OSError(
+                                f'Windows row Job did not become empty after termination: '
+                                f'residual_processes={residual_processes!r}'
+                            )
+                    if timed_out:
+                        drain_failure = drain_killed_child(proc)
                 finally:
                     job.close()
+        terminated = timed_out or job_live_after_completion
         elapsed_ns = time.perf_counter_ns() - row_started
         (rows_dir / f"{spec['name']}.stdout.json").write_text(stdout or '', encoding='utf-8')
         (rows_dir / f"{spec['name']}.stderr.log").write_text(stderr or '', encoding='utf-8')
-        if terminated:
+        if timed_out:
             row_record = {
                 'schema': 'c-two.ipc-memory-row.v1',
                 'row': {'name': spec['name'], 'workload': spec['workload'], 'config': spec['config']},
@@ -1116,6 +1134,9 @@ def run_matrix(args: argparse.Namespace) -> int:
         row_failures = row_record.get('failures', row_record.get('benchmark', {}).get('failures', []))
         if not isinstance(row_failures, list):
             row_failures = [failure_message('row controller emitted an invalid failures field', TOOL_FAILURE)]
+        row_failures.extend(termination_failures)
+        if termination_failures:
+            row_record['residual_processes'] = residual_processes
         if proc.returncode != 0 and not terminated and not row_failures:
             row_failures.append(failure_message(f'row controller exited with nonzero status {proc.returncode} '
                                                'without classified failures', TOOL_FAILURE))
@@ -1123,7 +1144,7 @@ def run_matrix(args: argparse.Namespace) -> int:
         row_record['ok'] = row_record.get('ok') is True and proc.returncode == 0 and not terminated and not row_failures
         row_record['terminated_by_matrix'] = terminated
         row_record['elapsed_ns'] = elapsed_ns
-        row_record['exit_code'] = 1 if terminated else proc.returncode
+        row_record['exit_code'] = 1 if timed_out else proc.returncode
         row_file.write_text(json.dumps(row_record, indent=2) + '\n')
 
         benchmark = row_record.get('benchmark')
@@ -1176,10 +1197,10 @@ def run_matrix(args: argparse.Namespace) -> int:
         'rows_missing_provenance': missing_provenance_rows,
         'rows_inconsistent': inconsistent_provenance_rows,
         'single_installed_hash': distinct[0] if len(distinct) == 1 and not missing_provenance_rows and not inconsistent_provenance_rows else None,
-        'agreement': bool(native_hashes) and not missing_provenance_rows and not inconsistent_provenance_rows and len(distinct) <= 1,
+        'agreement': not missing_provenance_rows and not inconsistent_provenance_rows and len(distinct) == 1,
     }
     matrix['rows_not_selected'] = skipped
-    matrix['complete'] = not skipped
+    matrix['complete'] = bool(all_rows) and len(matrix['rows']) == len(all_rows)
     matrix['totals'] = {
         'rows_total': len(all_rows),
         'rows_selected': len(matrix['rows']),
@@ -1191,6 +1212,8 @@ def run_matrix(args: argparse.Namespace) -> int:
     }
     if matrix['failures']:
         all_ok = False
+    if args.require_complete:
+        all_ok = all_ok and matrix['complete'] is True and matrix['native']['agreement'] is True
     text = json.dumps(matrix, indent=2) + '\n'
     (output_dir / 'matrix.json').write_text(text)
     print(text, end='')
@@ -1253,6 +1276,8 @@ def main() -> None:
     parser.add_argument('--output', type=Path)
     parser.add_argument('--output-dir', type=Path, help='Raw artifact directory; required for matrix and anomaly modes')
     parser.add_argument('--only', help='Comma-separated substrings; run matrix rows whose name contains any')
+    parser.add_argument('--require-complete', action='store_true',
+                        help='Require every matrix row to pass with one agreed native hash')
     parser.add_argument('--list-rows', action='store_true', help='Print the matrix row table and exit')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--address', help=argparse.SUPPRESS)
@@ -1270,6 +1295,13 @@ def main() -> None:
     parser.add_argument('--anomaly-worker-spec', help=argparse.SUPPRESS)
     args = parser.parse_args()
 
+    if args.require_complete:
+        if args.mode != 'matrix':
+            parser.error('--require-complete requires --mode matrix')
+        if args.only is not None:
+            parser.error('--require-complete cannot be combined with --only')
+        if args.list_rows or args.worker or args.row_spec or args.anomaly_worker_spec:
+            parser.error('--require-complete cannot be combined with --list-rows or internal worker modes')
     if args.list_rows:
         list_rows()
         return

@@ -28,7 +28,7 @@ def needs_source(paths: list[str], *, truncated: bool = False) -> bool:
             "tools/ci/test_java.py",
         }:
             return True
-        if path.startswith((".github/", "tests/repo/", "tools/ci/", "tools/local_rc/", "docs/")):
+        if path.startswith((".github/", "tests/repo/", "tools/ci/", "tools/testing/", "docs/")):
             continue
         if path in {"README.md", "README.zh-CN.md", "AGENTS.md", "CHANGELOG.md", "LICENSE"}:
             continue

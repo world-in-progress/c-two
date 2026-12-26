@@ -51,7 +51,7 @@ import sys
 
 sys.path.insert(0, str(REPOSITORY))
 
-from tools.local_rc.portable_matrix_receipt import (  # noqa: E402
+from tools.testing.portable_matrix_receipt import (  # noqa: E402
     EXPECTED_ROW_IDS,
     load_and_validate_receipt,
     write_receipt,

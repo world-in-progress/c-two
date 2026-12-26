@@ -25,6 +25,7 @@ SCRIPT = ROOT / ".github/scripts/ci_scope.py"
     (["tools/ci/windows_wheel_smoke.py"], True),
     (["tools/ci/windows_standard_user.ps1"], True),
     (["tools/ci/test_java.py"], True),
+    (["tools/testing/portable_matrix_receipt.py"], False),
     (["README.md", "core/transport/c2-ipc/src/pool.rs"], True),
     (["core/moved.rs", "docs/moved.rs"], True),
     (["sdk/python/pyproject.toml"], True),

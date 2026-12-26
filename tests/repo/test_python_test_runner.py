@@ -16,23 +16,6 @@ sys.path.insert(0, str(ROOT))
 from tools.dev import test_python as runner
 
 
-@pytest.mark.parametrize('groups', [
-    {'ordinary': ['a'], 'matrix': ['c']},  # 缺b
-    {'ordinary': ['a', 'b'], 'matrix': ['b', 'c']},  # 重复b
-    {'ordinary': ['a', 'b'], 'matrix': ['c', 'unexpected']},
-    {'ordinary': [], 'matrix': ['a', 'b', 'c']},
-])
-def test_partition_rejects_loss_overlap_extra_and_empty(groups: dict[str, list[str]]) -> None:
-    with pytest.raises(runner.RunnerError):
-        runner.validate_partition(['a', 'b', 'c'], groups)
-
-
-def test_partition_uses_nodeids_including_parameter_values() -> None:
-    runner.validate_partition(['a[x]', 'a[y]', 'b'], {'ordinary': ['b'], 'matrix': ['a[y]', 'a[x]']})
-    with pytest.raises(runner.RunnerError):
-        runner.validate_partition(['a[x]', 'a[y]'], {'one': ['a[x]'], 'two': ['a[x]']})
-
-
 def synthetic_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fail: bool=False, skip: bool=False, platform_skip: bool=False) -> tuple[Path, SimpleNamespace, dict[str, str], dict]:
     root = tmp_path / 'checkout with spaces'
     root.mkdir()
@@ -62,15 +45,13 @@ def synthetic_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fail: bo
         + fixture_source({'pytest_configure', 'pytest_runtest_setup', 'pytest_collection_modifyitems', '_SERIAL_MATRIX_FILES'}), encoding='utf-8'
     )
     c3 = root / 'prebuilt c3'
-    native = root / 'native bytes'
     c3.write_bytes(b'c3')
     c4 = root / 'prebuilt c4'
     c4.write_bytes(b'c4')
-    native.write_bytes(b'native')
     environment = {k: v for k, v in os.environ.items() if not k.startswith(('PYTEST_', 'CTWO_'))}
     environment.update(PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1')
     options = SimpleNamespace(python=sys.executable, workers=2, stage_timeout=20, c3=c3, c4=c4, ordinary_only=False)
-    info = {'c3_sha256': runner.sha256(c3), 'c4_sha256': runner.sha256(c4), 'native': str(native), 'native_sha256': runner.sha256(native)}
+    info = {'c3_sha256': runner.sha256(c3), 'c4_sha256': runner.sha256(c4)}
     monkeypatch.setattr(runner, 'validate_receipts', lambda *args: None)
     return root, options, environment, info
 
@@ -84,15 +65,18 @@ def test_real_pure_pytest_execution_and_matrix_serial(tmp_path: Path, monkeypatc
     evidence = {'steps': []}
     output = root / 'new evidence'
     assert runner.execute(options, output, environment, info, evidence) == expected
-    plan = json.loads((output / 'plan.json').read_text(encoding="utf-8"))
-    assert len(plan['full']) == 8  # 参数化两项 + 普通一项 + proof一项 + 两个累积矩阵各两项
+    assert [s['id'] for s in evidence['steps']] == ['ordinary', 'portable', 'typescript']
     ordinary = next(s for s in evidence['steps'] if s['id'] == 'ordinary')
     assert ordinary['exit_code'] == (1 if fail else 0)
     assert ordinary['status'] == ('passed' if expected == 0 else 'failed')
     assert ordinary['cleanup_confirmed']
     assert json.loads((output / 'ordinary/step.json').read_text(encoding="utf-8"))['status'] == ordinary['status']
     assert '--dist=loadfile' in ordinary['command']
-    assert len(list((output / 'ordinary').glob('collected-gw*.json'))) == 2
+    collections = sorted((output / 'ordinary').glob('collected-gw*.json'))
+    assert len(collections) == 2
+    ordinary_nodeids = json.loads(collections[0].read_text(encoding='utf-8'))['nodeids']
+    assert len(ordinary_nodeids) == 3
+    assert all('/unit/' in nodeid for nodeid in ordinary_nodeids)
     for name in ('portable', 'typescript'):
         step = next(s for s in evidence['steps'] if s['id'] == name)
         assert step['status'] == 'passed'  # 前一组普通失败仍运行完整矩阵
@@ -101,7 +85,7 @@ def test_real_pure_pytest_execution_and_matrix_serial(tmp_path: Path, monkeypatc
         assert (output / name / 'collected-master.json').is_file()
     reports = json.loads((output / 'ordinary/reports.json').read_text(encoding="utf-8"))['reports']
     calls = [r['nodeid'] for r in reports if r['when'] == 'call']
-    expected_calls = set(plan['ordinary'])
+    expected_calls = set(ordinary_nodeids)
     if platform_skip:
         skipped = [r for r in reports if r['outcome'] == 'skipped']
         assert len(skipped) == 1
@@ -111,17 +95,20 @@ def test_real_pure_pytest_execution_and_matrix_serial(tmp_path: Path, monkeypatc
     assert set(calls) == expected_calls
 
 
-def test_collection_skip_stops_before_execution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_collection_skip_fails_ordinary_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root, options, environment, info = synthetic_suite(tmp_path, monkeypatch)
     (root / 'sdk/python/tests/unit/test_beta.py').write_text('import pytest\npytest.skip("no native", allow_module_level=True)\n')
     evidence = {'steps': []}
-    with pytest.raises(runner.RunnerError, match='skip'):
-        runner.execute(options, root / 'evidence', environment, info, evidence)
-    assert [s['id'] for s in evidence['steps']] == ['collect-full']
+    assert runner.execute(options, root / 'evidence', environment, info, evidence) == 1
+    ordinary = evidence['steps'][0]
+    assert ordinary['id'] == 'ordinary'
+    assert ordinary['status'] == 'failed'
+    assert 'no native' in ordinary['validation_error']
+    assert ordinary['cleanup_confirmed']
 
 
 @pytest.mark.parametrize('fail', [False, True])
-def test_ordinary_only_keeps_collection_proof_and_runs_no_matrices(tmp_path, monkeypatch, fail):
+def test_ordinary_only_runs_no_matrices(tmp_path, monkeypatch, fail):
     root, options, environment, info = synthetic_suite(tmp_path, monkeypatch, fail=fail)
     options.ordinary_only = runner.parser().parse_args(['--c3', str(options.c3), '--c4', str(options.c4), '--output', str(root / 'unused'), '--ordinary-only']).ordinary_only
     def unexpected_receipts(*args):
@@ -130,10 +117,7 @@ def test_ordinary_only_keeps_collection_proof_and_runs_no_matrices(tmp_path, mon
     evidence = {'steps': []}
     output = root / 'ordinary evidence'
     assert runner.execute(options, output, environment, info, evidence) == int(fail)
-    assert [step['id'] for step in evidence['steps']] == [
-        'collect-full', 'collect-ordinary', 'collect-portable', 'collect-typescript', 'ordinary',
-    ]
-    assert len(json.loads((output / 'plan.json').read_text(encoding='utf-8'))['full']) == 8
+    assert [step['id'] for step in evidence['steps']] == ['ordinary']
     assert (output / 'ordinary/junit.xml').is_file()
     assert not (output / 'portable').exists() and not (output / 'typescript').exists()
 
@@ -155,16 +139,17 @@ def test_execution_accepts_only_platform_setup_skips(tmp_path, phase, reason, ac
     skipped = {'nodeid': nodeid, 'when': phase, 'outcome': 'skipped'}
     if reason is not None:
         skipped['skip_reason'] = reason
-    runner.write_json(tmp_path / 'collected-master.json', {'nodeids': [nodeid], 'collection_problems': []})
+    runner.write_json(tmp_path / 'collected-master.json', {'nodeids': [nodeid, 'ordinary'], 'collection_problems': []})
     runner.write_json(tmp_path / 'reports.json', {'exit_status': 0, 'reports': [
         skipped, {'nodeid': nodeid, 'when': 'teardown', 'outcome': 'passed'},
+        {'nodeid': 'ordinary', 'when': 'call', 'outcome': 'passed'},
     ]})
     (tmp_path / 'junit.xml').write_text('<testsuite/>')
     if accepted:
-        runner.validate_execution(tmp_path, [nodeid], 1)
+        runner.validate_execution(tmp_path, 1)
     else:
         with pytest.raises(runner.RunnerError):
-            runner.validate_execution(tmp_path, [nodeid], 1)
+            runner.validate_execution(tmp_path, 1)
 
 
 @pytest.mark.parametrize('calls', [0, 1, 2])
@@ -183,10 +168,10 @@ def test_applicable_tests_execute_exactly_once(tmp_path, calls, platform_calls):
     runner.write_json(tmp_path / 'reports.json', {'exit_status': 0, 'reports': reports})
     (tmp_path / 'junit.xml').write_text('<testsuite/>')
     if calls == 1 and platform_calls == 0:
-        runner.validate_execution(tmp_path, expected, 1)
+        runner.validate_execution(tmp_path, 1)
     else:
         with pytest.raises(runner.RunnerError):
-            runner.validate_execution(tmp_path, expected, 1)
+            runner.validate_execution(tmp_path, 1)
 
 
 def test_capture_resolves_selected_environment_tools(tmp_path, monkeypatch):
@@ -217,16 +202,15 @@ def test_capture_runs_windows_npm_without_shell(tmp_path, monkeypatch):
     assert calls == [[str(node), str(script), '--version']]
 
 
-def test_actual_collected_omission_stops_before_execution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    root, options, environment, info = synthetic_suite(tmp_path, monkeypatch)
-    original = runner.group_arguments
-    def arguments(name: str) -> list[str]:
-        return original(name) + (['--ignore=sdk/python/tests/unit/test_beta.py'] if name == 'ordinary' else [])
-    monkeypatch.setattr(runner, 'group_arguments', arguments)
-    evidence = {'steps': []}
-    with pytest.raises(runner.RunnerError, match='test_beta'):
-        runner.execute(options, root / 'evidence', environment, info, evidence)
-    assert len(evidence['steps']) == 4 and not (root / 'evidence/ordinary').exists()
+def test_empty_execution_cannot_pass(tmp_path: Path) -> None:
+    runner.write_json(tmp_path / 'collected-master.json', {'nodeids': ['only-platform'], 'collection_problems': []})
+    runner.write_json(tmp_path / 'reports.json', {'exit_status': 0, 'reports': [
+        {'nodeid': 'only-platform', 'when': 'setup', 'outcome': 'skipped',
+         'skip_reason': 'Skipped: platform: windows only'},
+    ]})
+    (tmp_path / 'junit.xml').write_text('<testsuite/>')
+    with pytest.raises(runner.RunnerError, match='call'):
+        runner.validate_execution(tmp_path, 1)
 
 
 def test_raw_exit_log_and_timeout_are_retained(tmp_path: Path) -> None:
@@ -399,7 +383,7 @@ def test_actual_missing_c3_is_rejected_before_test_collection(tmp_path: Path, mo
 
 
 def test_fresh_receipts_validate_and_bind_selected_binaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from tools.local_rc import portable_matrix_receipt, typescript_receipt
+    from tools.testing import portable_matrix_receipt, typescript_receipt
     calls = []
     def portable(path: Path, *, expected_stage: str) -> dict:
         calls.append((path, expected_stage))

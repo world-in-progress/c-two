@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -100,6 +101,7 @@ def test_matrix_requires_successful_process_and_complete_identity(
     monkeypatch.setattr(harness, 'source_commit', lambda: 'fixture')
     args = SimpleNamespace(
         output_dir=tmp_path, only='idle_small_rpc_roomy_memory', python=sys.executable,
+        require_complete=False,
         memory_stats=False, require_memory_stats=False,
         allow_unavailable_stats_after_shutdown=False, child_timeout=2, row_timeout=2,
     )
@@ -207,10 +209,96 @@ def test_windows_row_is_assigned_before_resume_and_job_is_closed(harness, monkey
     monkeypatch.setattr(harness.subprocess, 'Popen', Child)
     monkeypatch.setattr(harness, 'source_commit', lambda: 'fixture')
     args = SimpleNamespace(output_dir=tmp_path, only='idle_small_rpc_roomy_memory',
+        require_complete=False,
         python=sys.executable, memory_stats=False, require_memory_stats=False,
         allow_unavailable_stats_after_shutdown=False, child_timeout=2, row_timeout=2)
     assert harness.run_matrix(args) == 0
     assert trace == ['spawn_suspended', 'assign_resume', 'communicate', 'job_closed']
+
+
+@pytest.mark.parametrize('extra', [['--only', 'idle_'], ['--list-rows']])
+def test_require_complete_rejects_non_full_modes_before_running(harness, monkeypatch, tmp_path, capsys, extra):
+    monkeypatch.setattr(sys, 'argv', [str(HARNESS), '--mode', 'matrix', '--require-complete',
+                                   *extra, '--output-dir', str(tmp_path)])
+    monkeypatch.setattr(harness, 'run_matrix', lambda args: pytest.fail('non-full mode reached matrix execution'))
+    monkeypatch.setattr(harness, 'list_rows', lambda: pytest.fail('list_rows ran with --require-complete'))
+    with pytest.raises(SystemExit) as exc:
+        harness.main()
+    assert exc.value.code == 2
+    assert '--require-complete cannot be combined' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('case', ['valid', 'native_disagreement', 'row_failed', 'missing_provenance'])
+def test_require_complete_uses_all_rows_and_native_agreement(harness, monkeypatch, tmp_path, case):
+    table = harness.matrix_rows()
+
+    def launch(command, **kwargs):
+        spec = json.loads(command[-1])
+        last = spec['name'] == table[-1]['name']
+        digest = 'b' if last and case == 'native_disagreement' else 'a'
+        identity = {'native_path': 'fixture-native', 'native_sha256': digest * 64}
+        workers = [] if last and case == 'missing_provenance' else [identity] * spec['workers']
+        ok = not (last and case == 'row_failed')
+        row = {'ok': ok, 'failures': [],
+               'benchmark': {'workers': workers, 'server': identity}}
+        return SimpleNamespace(returncode=int(not ok), communicate=lambda timeout: (json.dumps(row), ''))
+
+    monkeypatch.setattr(harness, 'row_job', lambda: None)
+    monkeypatch.setattr(harness, 'source_commit', lambda: 'fixture')
+    monkeypatch.setattr(harness.subprocess, 'Popen', launch)
+    monkeypatch.setattr(sys, 'argv', [str(HARNESS), '--mode', 'matrix', '--require-complete',
+                                   '--output-dir', str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        harness.main()
+    assert exc.value.code == int(case != 'valid')
+    result = json.loads((tmp_path / 'matrix.json').read_text())
+    assert result['complete'] is True
+    assert [row['name'] for row in result['rows']] == [row['name'] for row in table]
+    assert result['native']['agreement'] is (case in {'valid', 'row_failed'})
+    assert bool(result['failures']) is (case == 'missing_provenance')
+    assert result['totals']['failed'] == int(case == 'row_failed')
+
+
+@pytest.mark.parametrize('timed_out', [False, True])
+def test_windows_row_reports_residual_processes_before_terminating_job(harness, monkeypatch, tmp_path, timed_out):
+    trace = []
+    residual = [{'pid': 42, 'image': 'compiler-helper.exe'}, {'pid': 43, 'query_error': 5}]
+    identity = {'native_path': 'fixture-native', 'native_sha256': 'a' * 64}
+    row = {'ok': True, 'failures': [], 'benchmark': {'workers': [identity], 'server': identity}}
+
+    def communicate(timeout):
+        if timed_out:
+            raise subprocess.TimeoutExpired('row-controller', timeout)
+        return json.dumps(row), ''
+
+    proc = SimpleNamespace(returncode=0, communicate=communicate)
+    job = SimpleNamespace(
+        assign_and_resume=lambda proc: None,
+        alive=lambda: 'stop' not in trace,
+        diagnostics=lambda: trace.append('diagnostics') or residual,
+        stop=lambda: trace.append('stop'),
+        close=lambda: trace.append('close'),
+    )
+    monkeypatch.setattr(harness, 'row_job', lambda: job)
+    monkeypatch.setattr(harness, 'source_commit', lambda: 'fixture')
+    monkeypatch.setattr(harness.subprocess, 'Popen', lambda *args, **kwargs: proc)
+    monkeypatch.setattr(harness, 'drain_killed_child', lambda proc: trace.append('drain'))
+    name = 'idle_small_rpc_roomy_memory'
+    args = SimpleNamespace(output_dir=tmp_path, only=name, python=sys.executable,
+        require_complete=False, memory_stats=False, require_memory_stats=False,
+        allow_unavailable_stats_after_shutdown=False, child_timeout=2, row_timeout=2)
+
+    assert harness.run_matrix(args) == 1
+    assert trace == (['diagnostics', 'stop', 'drain', 'close'] if timed_out
+                     else ['diagnostics', 'stop', 'close'])
+    result = json.loads((tmp_path / 'rows' / f'{name}.json').read_text())
+    assert result['residual_processes'] == residual
+    assert result['terminated_by_matrix'] is True
+    assert result['exit_code'] == (1 if timed_out else 0)
+    assert result['ok'] is False
+    failures = json.dumps(result['failures'])
+    assert 'compiler-helper.exe' in failures and 'query_error' in failures
+    assert ('join timeout' in failures) is timed_out
 
 
 def test_worker_records_every_call_and_only_readies_after_warmup(harness, monkeypatch, tmp_path):

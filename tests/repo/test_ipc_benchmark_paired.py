@@ -28,10 +28,10 @@ def paired():
     return module
 
 
-def summary(p50=100, p99=200, throughput=2_000_000_000 / 300):
+def summary(p50=100, p99=200, throughput=2_000_000_000 / 300, *, p95=200):
     return {'attempts': 2, 'successes': 2, 'failures': 0, 'timeouts': 0,
             'unsuccessful': 0, 'failure_rate': 0.0,
-            'p50_ns': p50, 'p95_ns': 200, 'p99_ns': p99,
+            'p50_ns': p50, 'p95_ns': p95, 'p99_ns': p99,
             'elapsed_ns': 300,
             'throughput_calls_per_s': throughput,
             'quantile_method': 'nearest-rank: sorted[ceil(p*n)-1]',
@@ -131,14 +131,16 @@ def test_anomaly_checks_normal_raw_evidence_and_native_identity(paired, tmp_path
 def test_paired_ratios_are_per_worker_and_report_only(paired):
     name = paired.NORMAL_ROWS[0]
     groups = []
-    for _ in range(5):
+    for p95 in (193, 215, 205, 210, 200):
         groups.append({'baseline': {name: [summary(100, 200, 1000), summary(100, 200, 1000)]},
-                       'candidate': {name: [summary(106, 221, 940),
-                                            summary(90, 180, 1100)]}})
+                       'candidate': {name: [summary(106, 221, 940, p95=p95),
+                                            summary(90, 180, 1100, p95=180)]}})
     with pytest.raises(paired.EvidenceError, match='at least five'):
         paired.ratio_report(groups[:4], {name})
     report = paired.ratio_report(groups, {name})[name]
-    assert report[0]['median_ratio'] == {'p50': 1.06, 'p99': 1.105, 'throughput': 0.94}
+    assert report[0]['ratios']['p95'] == [0.965, 1.075, 1.025, 1.05, 1.0]
+    assert report[0]['median_ratio'] == {'p50': 1.06, 'p95': 1.025, 'p99': 1.105, 'throughput': 0.94}
+    assert report[1]['median_ratio']['p95'] == 0.9
     assert report[0]['thresholds_report_only'] == {
         'p50_at_most_1_05': False, 'p99_at_most_1_10': False,
         'throughput_at_least_0_95': False}

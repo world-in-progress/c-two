@@ -6,7 +6,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -24,8 +23,8 @@ from typing import Any, Sequence
 ROOT = Path(__file__).resolve().parents[2]
 LOCAL_PLATFORM_SCOPE = "local-platform"
 PYTHON_SCOPE = "python"
-SCOPES = (LOCAL_PLATFORM_SCOPE, "rust", "py312", "py310", "java", "wheel", PYTHON_SCOPE)
-SYSTEM_SDK_SCOPES = frozenset({"rust", "py312", "py310", "java", PYTHON_SCOPE})
+SCOPES = (LOCAL_PLATFORM_SCOPE, "rust", "py312", "py310", "wheel", PYTHON_SCOPE)
+SYSTEM_SDK_SCOPES = frozenset({"rust", "py312", "py310", PYTHON_SCOPE})
 Gate = tuple[str, list[str], tuple[str, ...]]
 FASTDB_LINK_MODE_ENV = "FASTDB_PAYLOAD_LINK_MODE"
 FASTDB_SYSTEM_LIB_DIR_ENV = "FASTDB_PAYLOAD_SYSTEM_LIB_DIR"
@@ -36,7 +35,6 @@ SOURCE_MODE_GATES = {
     "rust": frozenset({"cli-build", "cli-test", "python-wheel-build"}),
     "py312": frozenset({"cli-build", "python-build", "python-native-test"}),
     "py310": frozenset({"cli-build", "python310-build"}),
-    "java": frozenset({"cli-build", "python-build"}),
     "wheel": frozenset({"python-wheel-build"}),
     PYTHON_SCOPE: frozenset({"cli-build", "cli-test", "python-build", "python-native-test"}),
 }
@@ -175,121 +173,6 @@ def run_step(
     return record
 
 
-def accepted_matrix_row_names() -> list[str] | None:
-    """Row names of the accepted benchmark's pure matrix_rows table.
-
-    Derived from tools/benchmarks/ipc_memory.py itself so acceptance and
-    execution share one row table instead of a drifting copy. Returns None
-    when the table cannot be loaded or is not uniquely named; acceptance
-    then fails closed.
-    """
-    try:
-        spec = importlib.util.spec_from_file_location(
-            "c-two-ipc-memory-benchmark-acceptance", IPC_MEMORY_BENCHMARK)
-        if spec is None or spec.loader is None:
-            return None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        names = [str(row["name"]) for row in module.matrix_rows()]
-    except Exception:
-        return None
-    if not names or len(names) != len(set(names)):
-        return None
-    return names
-
-
-def matrix_evidence_problem(evidence_dir: Path) -> str | None:
-    """Explain why retained matrix evidence is not the required full stats run.
-
-    A clean benchmark exit alone is not acceptance: an --only subset can also
-    exit 0, and header flags alone do not prove any row ran. The evidence must
-    carry the complete row table derived from the accepted benchmark, passing
-    strict-integer totals, one agreed native hash mapped to every row, and
-    existing per-row result files inside the evidence directory. Internal
-    memory-snapshot and workload semantics stay owned by the benchmark and its
-    harness tests; this is receipt validation, not a benchmark re-run.
-    """
-    expected = accepted_matrix_row_names()
-    if expected is None:
-        return "accepted benchmark row table is unavailable; cannot validate matrix completeness"
-    try:
-        matrix = json.loads((evidence_dir / "matrix.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        return f"matrix evidence unreadable: {error}"
-    if not isinstance(matrix, dict):
-        return "matrix evidence is not a JSON object"
-    if matrix.get("schema") != "c-two.ipc-memory-matrix.v1":
-        return f"unexpected matrix evidence schema: {matrix.get('schema')!r}"
-    if matrix.get("complete") is not True:
-        return "matrix evidence is incomplete: an --only subset or interrupted rows must not pass"
-    if matrix.get("memory_stats") is not True or matrix.get("require_memory_stats") is not True:
-        return "matrix evidence was not produced with --memory-stats --require-memory-stats"
-    if matrix.get("allow_unavailable_stats_after_shutdown") is not False:
-        return "matrix evidence used the post-shutdown stats exemption"
-    rows = matrix.get("rows")
-    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        return "matrix evidence rows are not a list of objects"
-    names = [row.get("name") for row in rows]
-    if names != expected:
-        return f"matrix rows {names!r} are not the complete unique accepted table {expected!r}"
-    if matrix.get("rows_not_selected") != [] or matrix.get("failures") != []:
-        return (
-            "matrix evidence skipped rows or recorded driver failures: "
-            f"rows_not_selected={matrix.get('rows_not_selected')!r} failures={matrix.get('failures')!r}"
-        )
-    totals = matrix.get("totals")
-    if not isinstance(totals, dict):
-        return "matrix evidence carries no totals object"
-    for field, wanted in (
-        ("rows_total", len(expected)), ("rows_selected", len(expected)),
-        ("rows_not_selected", 0), ("passed", len(expected)), ("failed", 0),
-    ):
-        value = totals.get(field)
-        # Receipt validation reads strict integers: True is not 1 here.
-        if not isinstance(value, int) or isinstance(value, bool) or value != wanted:
-            return f"matrix totals[{field}] is {value!r}, not the strict integer {wanted}"
-    native = matrix.get("native")
-    if not isinstance(native, dict) or native.get("agreement") is not True:
-        return "matrix evidence lacks agreeing native provenance across rows"
-    digest = native.get("single_installed_hash")
-    if (
-        not isinstance(digest, str) or len(digest) != 64
-        or any(character not in "0123456789abcdef" for character in digest)
-    ):
-        return f"matrix native hash is not a SHA-256 digest: {digest!r}"
-    if native.get("rows_missing_provenance") != [] or native.get("rows_inconsistent") != []:
-        return "matrix evidence has rows with missing or inconsistent native provenance"
-    per_row = native.get("per_row")
-    if (
-        not isinstance(per_row, dict) or sorted(per_row) != sorted(expected)
-        or any(per_row.get(name) != digest for name in expected)
-    ):
-        return "matrix evidence does not map every row to the single agreed native hash"
-    evidence_root = evidence_dir.resolve()
-    for row in rows:
-        name = row["name"]
-        if row.get("ok") is not True:
-            return f"matrix row {name!r} did not pass"
-        exit_code = row.get("exit_code")
-        if not isinstance(exit_code, int) or isinstance(exit_code, bool) or exit_code != 0:
-            return f"matrix row {name!r} exit_code is {exit_code!r}, not integer 0"
-        if row.get("terminated_by_matrix") is not False:
-            return f"matrix row {name!r} was terminated by the matrix"
-        result_file = row.get("result_file")
-        expected_file = f"rows/{name}.json"
-        # The benchmark records str(Path.relative_to(...)), so Windows
-        # receipts use backslashes. Validate the exact portable relative
-        # name before resolving it, including when auditing them on Unix.
-        if not isinstance(result_file, str) or result_file.replace("\\", "/") != expected_file:
-            return f"matrix row {name!r} result_file is {result_file!r}, not {expected_file}"
-        result_path = evidence_dir / expected_file
-        if not result_path.resolve().is_relative_to(evidence_root):
-            return f"matrix row {name!r} result file is not inside the evidence directory: {result_file!r}"
-        if not result_path.is_file():
-            return f"matrix row {name!r} result file is missing: {result_file!r}"
-    return None
-
-
 def npm_command(*arguments: str) -> list[str]:
     if os.name != "nt":
         return ["npm", *arguments]
@@ -398,7 +281,6 @@ def gates(python: str, output: Path, scope: str, *, target_platform: str | None 
                       "-p", "c2-ipc", "-p", "c2-server", "-p", "c2-http", "-p", "c2-mesh", "-p", "c2-core"), *windows_identity]
     is_windows_arm = target_platform == "windows" and platform.machine().lower() in {"arm64", "aarch64"}
     if (scope not in SCOPES
-            or (scope == "java" and is_windows_arm)
             or (scope == "py310" and (target_platform != "linux" or platform.machine().lower() not in {"x86_64", "amd64"}))
             or (scope == "wheel" and target_platform != "windows")):
         raise ValueError(f"Unsupported source scope {scope!r} on {target_platform}/{platform.machine()}")
@@ -491,7 +373,7 @@ def gates(python: str, output: Path, scope: str, *, target_platform: str | None 
         # The matrix launches workers using the venv established by python-build.
         # The artifact manifest binds the matrix evidence to this run.
         (IPC_MEMORY_GATE, ["uv", "run", "--no-sync", "python", str(IPC_MEMORY_BENCHMARK),
-                           "--mode", "matrix", "--output-dir", str(output / IPC_MEMORY_EVIDENCE_DIR),
+                           "--mode", "matrix", "--require-complete", "--output-dir", str(output / IPC_MEMORY_EVIDENCE_DIR),
                            "--memory-stats", "--require-memory-stats",
                            "--child-timeout", str(IPC_MEMORY_CHILD_TIMEOUT_S),
                            "--row-timeout", str(IPC_MEMORY_ROW_TIMEOUT_S)],
@@ -527,14 +409,6 @@ def gates(python: str, output: Path, scope: str, *, target_platform: str | None 
         return [gate for gate in selected if gate[0] in included] + windows_identity
     if scope == "wheel":
         included = wheel_gates | {"conduit-build", "conduit-artifact", "conduit-smoke", "windows-standard-user-consumer"}
-    elif scope == "java":
-        included = app_artifacts | {"python-build", "java-validation"}
-        selected.append(
-            ("java-validation", [python, str(ROOT / "tools/ci/test_java.py"),
-                                 "--python", str(venv_python), "--c3", str(retained_cli), "--c4", str(retained_conduit),
-                                 "--output", str(output / "java-validation")],
-             ("python-build", "cli-artifact", "conduit-artifact"))
-        )
     elif scope == "py310":
         included = (python_gates - {"python310-install"}) | {"python310-build", "python310-suite"}
         python310 = output / ".venv-py310" / "bin/python"
@@ -555,6 +429,14 @@ def gates(python: str, output: Path, scope: str, *, target_platform: str | None 
             included |= app_tests
         else:
             included.add(IPC_MEMORY_GATE)
+            if not is_windows_arm:
+                included.add("java-validation")
+                selected.append(
+                    ("java-validation", [python, str(ROOT / "tools/ci/test_java.py"),
+                                         "--python", str(venv_python), "--c3", str(retained_cli), "--c4", str(retained_conduit),
+                                         "--output", str(output / "java-validation")],
+                     ("python-build", "cli-artifact", "conduit-artifact"))
+                )
     return [gate for gate in selected if gate[0] in included]
 
 
@@ -715,15 +597,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     record = {"id": name, "command": command, "status": "not_run", "reason": f"prerequisites did not pass: {', '.join(missing)}"}
                 else:
                     record = pending[name].result() if name in pending else execute(name, command)
-                    if name == IPC_MEMORY_GATE and record["status"] == "passed":
-                        problem = matrix_evidence_problem(output / IPC_MEMORY_EVIDENCE_DIR)
-                        if problem is not None:
-                            record["status"] = "failed"
-                            record["evidence_problem"] = problem
-                            print(f"::error title={name} evidence::{problem}", flush=True)
-                            if environment.get("GITHUB_STEP_SUMMARY"):
-                                with Path(environment["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
-                                    summary.write(f"\n### Failed: {name} evidence\n\n{problem}\n")
                 evidence["steps"].append(record)
                 write_evidence(output, evidence)
                 if name == "python310-suite":

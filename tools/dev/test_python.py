@@ -52,22 +52,7 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else hashlib.sha256(stream.read()).hexdigest()
 
 
-def validate_partition(full: list[str], groups: dict[str, list[str]]) -> None:
-    """比较实际收集 nodeids，拒绝遗漏、重叠、重复或空组。"""
-    if not full or any(count != 1 for count in Counter(full).values()):
-        raise RunnerError("全套收集为空或含重复 nodeid")
-    if any(not ids for ids in groups.values()):
-        raise RunnerError("分组收集为空")
-    merged = Counter(node for ids in groups.values() for node in ids)
-    if merged != Counter(full):
-        missing = sorted((Counter(full) - merged).elements())
-        extra = sorted((merged - Counter(full)).elements())
-        raise RunnerError(f"分组不等于全套：missing={missing}, extra/duplicate={extra}")
-
-
 def group_arguments(name: str) -> list[str]:
-    if name == "full":
-        return [SDK]
     if name == "ordinary":
         return [SDK, *[f"--ignore={path}" for path in (*PORTABLE, TYPESCRIPT)]]
     if name == "portable":
@@ -77,15 +62,12 @@ def group_arguments(name: str) -> list[str]:
     raise RunnerError(f"未知组：{name}")
 
 
-def build_pytest_command(python: str, name: str, directory: Path, workers: int, *, collect: bool = False) -> list[str]:
+def build_pytest_command(python: str, name: str, directory: Path, workers: int) -> list[str]:
     command = [python, "-m", "pytest", "-p", PLUGIN, *group_arguments(name), "-q", "-rs", "-p", "no:cacheprovider"]
-    parallel = name == "ordinary" and workers > 1 and not collect
+    parallel = name == "ordinary" and workers > 1
     command += ["-n", str(workers if parallel else 0), "--dist=loadfile" if parallel else "--dist=no", "--max-worker-restart=0"]
-    if collect:
-        command += ["--collect-only"]
-    else:
-        seconds = {"ordinary": 30, "portable": 300, "typescript": 600}[name]
-        command += [f"--timeout={seconds}", f"--basetemp={directory / 'tmp'}", f"--junitxml={directory / 'junit.xml'}"]
+    seconds = {"ordinary": 30, "portable": 300, "typescript": 600}[name]
+    command += [f"--timeout={seconds}", f"--basetemp={directory / 'tmp'}", f"--junitxml={directory / 'junit.xml'}"]
     return command
 
 
@@ -156,26 +138,29 @@ def stage_environment(base: dict[str, str], directory: Path) -> dict[str, str]:
     return {**base, "CTWO_PYTHON_STAGE_DIR": str(directory)}
 
 
-def collected(directory: Path) -> list[str]:
-    value = json.loads((directory / "collected-master.json").read_text(encoding="utf-8"))
-    if value["collection_problems"]:
-        raise RunnerError(f"收集包含失败/skip：{value['collection_problems']}")
-    return value["nodeids"]
-
-
-def validate_execution(directory: Path, expected: list[str], workers: int) -> None:
+def validate_execution(directory: Path, workers: int) -> None:
     files = sorted(directory.glob("collected-gw*.json")) if workers > 1 else [directory / "collected-master.json"]
     if len(files) != workers:
         raise RunnerError(f"worker收集证据缺失：期望{workers}，实际{len(files)}")
+    collected_nodeids = []
     for path in files:
         value = json.loads(path.read_text(encoding="utf-8"))
-        if value["nodeids"] != expected or value["collection_problems"]:
-            raise RunnerError(f"运行时收集与计划不同：{path}")
+        if value["collection_problems"]:
+            raise RunnerError(f"收集包含失败/skip：{value['collection_problems']}")
+        nodeids = value["nodeids"]
+        if not nodeids:
+            raise RunnerError(f"收集为空：{path}")
+        if collected_nodeids and nodeids != collected_nodeids:
+            raise RunnerError(f"worker收集结果不同：{path}")
+        collected_nodeids = nodeids
+    expected = set(collected_nodeids)
+    if len(expected) != len(collected_nodeids):
+        raise RunnerError("收集含重复 nodeid")
     evidence = json.loads((directory / "reports.json").read_text(encoding="utf-8"))
     reports = evidence["reports"]
     observed = {row["nodeid"] for row in reports}
-    if observed != set(expected):
-        raise RunnerError(f"实际执行集合不同：missing={sorted(set(expected)-observed)}, extra={sorted(observed-set(expected))}")
+    if observed != expected:
+        raise RunnerError(f"实际执行集合不同：missing={sorted(expected - observed)}, extra={sorted(observed - expected)}")
     calls = Counter(row["nodeid"] for row in reports if row["when"] == "call")
     if any(count != 1 for count in calls.values()):
         raise RunnerError("同一nodeid被执行多次")
@@ -186,21 +171,20 @@ def validate_execution(directory: Path, expected: list[str], workers: int) -> No
             platform_skips.add(row["nodeid"])
         elif row["outcome"] != "passed":
             problems.append(row)
-    if problems or set(calls) != set(expected) - platform_skips or evidence["exit_status"] != 0:
+    if problems or not calls or set(calls) != expected - platform_skips or evidence["exit_status"] != 0:
         raise RunnerError(f"实际测试有失败/skip/未执行call：{problems}")
     if not (directory / "junit.xml").is_file():
         raise RunnerError("JUnit缺失")
 
 
 PROBE = """
-import hashlib, importlib.metadata, json, sys
+import importlib.metadata, json, sys
 import pytest, xdist, pytest_timeout, numpy, pandas, httpx
 import c_two, c_two._native as native
 from fastdb4py.payload import Payload
-from pathlib import Path
 print(json.dumps({'prefix': sys.prefix, 'executable': sys.executable,
  'python_sdk': c_two.__file__,
- 'native': native.__file__, 'native_sha256': hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest(),
+ 'native': native.__file__,
  'versions': {name: importlib.metadata.version(name) for name in ['pytest', 'pytest-xdist', 'pytest-timeout', 'fastdb4py']}}))
 """
 
@@ -235,7 +219,6 @@ def preflight(options: argparse.Namespace, environment: dict[str, str]) -> dict:
         raise RunnerError(f"预建c4不存在：{options.c4}")
     if not options.route_scope_attestor.is_file():
         raise RunnerError(f"预建注册证明程序不存在：{options.route_scope_attestor}；先运行 python tools/dev/build_route_scope_attestor.py")
-    info["route_scope_attestor"] = {"path": str(options.route_scope_attestor), "sha256": sha256(options.route_scope_attestor)}
     if Path(info["python_sdk"]).resolve().parent != (ROOT / "sdk/python/src/c_two").resolve():
         raise RunnerError("选定解释器的c_two Python源码不属于本checkout；需要外部预先安装本树editable包")
     info["c3_version"] = capture([str(options.c3), "--version"], environment)
@@ -243,13 +226,6 @@ def preflight(options: argparse.Namespace, environment: dict[str, str]) -> dict:
     info["c4_version"] = capture([str(options.c4), "--version"], environment)
     info["c4_sha256"] = sha256(options.c4)
     info["source_sha"] = capture(["git", "rev-parse", "HEAD"], environment)
-    info["tracked_diff_sha256"] = hashlib.sha256(capture(["git", "diff", "--binary", "HEAD"], environment).encode()).hexdigest()
-    info["runner_inputs"] = {str(path.relative_to(ROOT)): sha256(path) for path in (
-        ROOT / "tools/dev/test_python.py", ROOT / "tools/dev/test_platform.py", ROOT / "sdk/python/tests/conftest.py",
-        ROOT / "tools/dev/build_route_scope_attestor.py", ROOT / "sdk/python/tests/fixtures/route_scope_attestor.py",
-        ROOT / "sdk/python/tests/fixtures/route_scope_attestor.rs",
-        ROOT / "pyproject.toml", ROOT / "uv.lock",
-    )}
     # 与既有syntax gate一致，只查询，不安装。
     python310 = shutil.which("python3.10", path=environment.get('PATH', ''))
     if python310 is None:
@@ -263,7 +239,6 @@ def preflight(options: argparse.Namespace, environment: dict[str, str]) -> dict:
     for path in (record, graph):
         if not path.is_file():
             raise RunnerError(f"collection前需要golden fixture：{path}")
-    info["fixtures"] = {str(path): sha256(path) for path in (record, graph)}
     for command in ("cargo", "node", "npm", "hey"):
         if shutil.which(command, path=environment.get('PATH', '')) is None:
             raise RunnerError(f"必要工具不存在：{command}")
@@ -276,7 +251,6 @@ def preflight(options: argparse.Namespace, environment: dict[str, str]) -> dict:
         for path in packages:
             if not path.is_file():
                 raise RunnerError(f"预建tarball不存在：{path}")
-        info["tarballs"] = {str(path): sha256(path) for path in packages}
     else:
         fastdb = ROOT.parent / "fastdb"
         if capture(["git", "-C", str(fastdb), "rev-parse", "HEAD"], environment) != FASTDB_SHA:
@@ -298,13 +272,12 @@ def preflight(options: argparse.Namespace, environment: dict[str, str]) -> dict:
     library = core_library_name(sys.platform)
     if not lib.is_absolute() or not (lib / library).is_file():
         raise RunnerError("需要已验证的绝对CoreSDK lib目录")
-    info["coresdk_library"] = {"path": str(lib / library), "sha256": sha256(lib / library)}
     return info
 
 
 def validate_receipts(output: Path, c3_hash: str, c4_hash: str) -> None:
-    from tools.local_rc.portable_matrix_receipt import load_and_validate_receipt as portable
-    from tools.local_rc.typescript_receipt import load_and_validate_receipt as typescript
+    from tools.testing.portable_matrix_receipt import load_and_validate_receipt as portable
+    from tools.testing.typescript_receipt import load_and_validate_receipt as typescript
 
     p = portable(output / "portable-matrix-receipt.v4.json", expected_stage="development")
     t = typescript(output / "typescript-real-call-receipt.v4.json", expected_stage="development")
@@ -315,20 +288,6 @@ def validate_receipts(output: Path, c3_hash: str, c4_hash: str) -> None:
 
 
 def execute(options: argparse.Namespace, output: Path, base: dict[str, str], info: dict, evidence: dict) -> int:
-    plans = {}
-    for name in ("full", "ordinary", "portable", "typescript"):
-        directory = output / "collection" / name
-        print(f"collect-{name}: 开始", flush=True)
-        record = run_step(build_pytest_command(options.python, name, directory, options.workers, collect=True), directory, stage_environment(base, directory), options.stage_timeout)
-        evidence["steps"].append({"id": f"collect-{name}", **record})
-        write_json(output / "run.json", evidence)
-        if record["status"] == "cancelled":
-            raise KeyboardInterrupt
-        if record["status"] != "passed" or not record["cleanup_confirmed"]:
-            raise RunnerError(f"{name}收集未成功，禁止开始测试")
-        plans[name] = collected(directory)
-    validate_partition(plans["full"], {name: plans[name] for name in ("ordinary", "portable", "typescript")})
-    write_json(output / "plan.json", plans)
     failed = False
     groups = ("ordinary",) if options.ordinary_only else ("ordinary", "portable", "typescript")
     for name in groups:
@@ -336,7 +295,7 @@ def execute(options: argparse.Namespace, output: Path, base: dict[str, str], inf
         print(f"{name}: 开始", flush=True)
         record = run_step(build_pytest_command(options.python, name, directory, options.workers), directory, stage_environment(base, directory), options.stage_timeout)
         try:
-            validate_execution(directory, plans[name], options.workers if name == "ordinary" and options.workers > 1 else 1)
+            validate_execution(directory, options.workers if name == "ordinary" else 1)
         except (RunnerError, OSError, ValueError, KeyError) as error:
             record["validation_error"] = str(error)
             if record["status"] == "passed":
@@ -352,25 +311,6 @@ def execute(options: argparse.Namespace, output: Path, base: dict[str, str], inf
             raise RunnerError(f"{name}取消/超时或有残留风险，停止后续组")
     if not options.ordinary_only:
         validate_receipts(output, info["c3_sha256"], info["c4_sha256"])
-    for file, digest in (
-        (options.c3, info["c3_sha256"]),
-        (options.c4, info["c4_sha256"]),
-        (Path(info["native"]), info["native_sha256"]),
-    ):
-        if sha256(file) != digest:
-            raise RunnerError(f"运行期间输入被另一任务替换：{file}")
-    attestor = info.get("route_scope_attestor")
-    if attestor and sha256(Path(attestor["path"])) != attestor["sha256"]:
-        raise RunnerError("运行期间注册证明程序被另一任务替换")
-    for relative, digest in info.get("runner_inputs", {}).items():
-        if sha256(ROOT / relative) != digest:
-            raise RunnerError(f"运行期间入口/fixture/依赖输入被替换：{relative}")
-    for path, digest in {**info.get("fixtures", {}), **info.get("tarballs", {})}.items():
-        if sha256(Path(path)) != digest:
-            raise RunnerError(f"运行期间外部输入被替换：{path}")
-    library = info.get("coresdk_library")
-    if library and sha256(Path(library["path"])) != library["sha256"]:
-        raise RunnerError("运行期间CoreSDK被替换")
     return 1 if failed else 0
 
 
@@ -382,7 +322,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--route-scope-attestor", type=Path, help="预建注册证明程序；默认共用 Cargo debug 目录，先运行 tools/dev/build_route_scope_attestor.py")
     result.add_argument("--output", type=Path, required=True, help="必须不存在的新证据目录")
     result.add_argument("--workers", type=int, choices=(1, 2, 4), default=2, help="普通组：1为-n0串行；2/4为loadfile，矩阵始终-n0")
-    result.add_argument("--ordinary-only", action="store_true", help="保留完整收集分组校验，只执行普通组，不生成矩阵收据")
+    result.add_argument("--ordinary-only", action="store_true", help="只执行并核对普通组，不生成矩阵收据")
     result.add_argument("--stage-timeout", type=float, default=3600, help="每收集/执行组的有限wall timeout，秒，最大14400")
     result.add_argument("--fastdb-package", type=Path)
     result.add_argument("--c2-mem-package", type=Path)

@@ -11,7 +11,7 @@ import pytest
 REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY))
 
-from tools.local_rc.typescript_receipt import (  # noqa: E402
+from tools.testing.typescript_receipt import (  # noqa: E402
     DIGEST_ROW_ID,
     EXPECTED_ROW_IDS,
     MODES,

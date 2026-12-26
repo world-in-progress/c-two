@@ -191,7 +191,7 @@ def check_worker(worker: dict, base: Path, normal: bool,
         correctness(summary.get('successes') == attempts and summary.get('failures') == 0
                 and summary.get('timeouts') == 0 and summary.get('unsuccessful', 0) == 0,
                 f'normal row contains unsuccessful calls: {samples}', failures)
-        for metric in ('p50_ns', 'p99_ns', 'throughput_calls_per_s'):
+        for metric in ('p50_ns', 'p95_ns', 'p99_ns', 'throughput_calls_per_s'):
             value = summary.get(metric)
             correctness(type(value) in (int, float) and math.isfinite(value) and value > 0,
                         f'missing or invalid {metric}: {samples}', failures)
@@ -262,7 +262,7 @@ def ratio_report(groups: list[dict], rows: set[str]) -> dict:
         require(count > 0, f'no workers: {name}')
         per_worker = []
         for worker_index in range(count):
-            ratios = {'p50': [], 'p99': [], 'throughput': []}
+            ratios = {'p50': [], 'p95': [], 'p99': [], 'throughput': []}
             for group in groups:
                 baseline = group['baseline'][name]
                 candidate = group['candidate'][name]
@@ -271,7 +271,7 @@ def ratio_report(groups: list[dict], rows: set[str]) -> dict:
                 require((b['quantile_method'], b['quantile_population']) ==
                         (c['quantile_method'], c['quantile_population']),
                         f'quantile definition changed: {name}')
-                for key, field in (('p50', 'p50_ns'), ('p99', 'p99_ns'),
+                for key, field in (('p50', 'p50_ns'), ('p95', 'p95_ns'), ('p99', 'p99_ns'),
                                    ('throughput', 'throughput_calls_per_s')):
                     require(b[field] > 0 and c[field] > 0, f'invalid metric: {name}/{field}')
                     ratios[key].append(c[field] / b[field])
