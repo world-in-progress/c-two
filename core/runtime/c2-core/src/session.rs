@@ -4973,18 +4973,21 @@ mod tests {
                 .any(|(name, _)| name == &route_name)
         );
 
+        let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel();
         let shutdown_session = session.clone();
         let shutdown_server = Arc::clone(&server);
         let shutdown_relay_url = relay_url.clone();
         let shutdown = std::thread::spawn(move || {
-            shutdown_session.shutdown(
+            let outcome = shutdown_session.shutdown(
                 Some(&shutdown_server),
                 Vec::new(),
                 Some(&shutdown_relay_url),
                 &Default::default(),
                 None,
                 Duration::from_secs(5),
-            )
+            );
+            let _ = shutdown_done_tx.send(());
+            outcome
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         while !matches!(
@@ -4998,6 +5001,19 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(session.shutdown_pending(&server));
+        // Prove shutdown stays parked on registration_activity.wait_for while
+        // the in-flight registration is paused before open_route_admission.
+        assert_eq!(
+            shutdown_done_rx.recv_timeout(Duration::from_millis(80)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "shutdown must not finish before the in-flight registration finishes rollback"
+        );
+        assert!(
+            session
+                .capture_registration_scopes(&server)
+                .contains_key(&route_name),
+            "shutdown must not retire the in-flight registration scope early"
+        );
         proceed_tx.send(()).expect("release registration");
         let failure = registration
             .join()

@@ -23,7 +23,7 @@ public final class NativeCalls {
     public static native long recover(long client, String method, String callId, boolean held);
     public static native C2Exception decodeFailure(Throwable failure);
     public static native CallOutcome query(long client, String callId);
-    public static native long streamNext(long stream, boolean held);
+    public static native long[] streamNext(long stream, boolean held);
     public static native void streamCheckDeadline(long stream);
     public static native void streamCancel(long stream);
     public static native StreamCloseReceipt streamClose(long stream, long seconds, int nanos);

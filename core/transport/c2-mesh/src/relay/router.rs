@@ -7793,6 +7793,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_owner_attestation_times_out_as_stale_without_preempting() {
+        use crate::relay::RelayConfig;
+        use crate::relay::test_support::NoopDisseminator;
+        use tokio::io::AsyncReadExt;
+
+        #[cfg(unix)]
+        let root = crate::relay::test_support::EndpointTestRoot::new();
+        #[cfg(unix)]
+        let context = root.context();
+        #[cfg(windows)]
+        let context = c2_config::LocalEndpointContext::default_for_platform().unwrap();
+        let state = Arc::new(RelayState::new_with_context(
+            Arc::new(RelayConfig {
+                relay_id: "test-relay".into(),
+                advertise_url: "http://test-relay:8080".into(),
+                control_timeout: Duration::from_millis(150),
+                ..Default::default()
+            }),
+            Arc::new(NoopDisseminator),
+            context.clone(),
+        ));
+        let old_address = format!(
+            "ipc://relay_stalled_probe_old_{}_{}",
+            std::process::id(),
+            unique_suffix()
+        );
+        let new_address = format!(
+            "ipc://relay_stalled_probe_new_{}_{}",
+            std::process::id(),
+            unique_suffix()
+        );
+
+        let old_server = Arc::new(
+            Server::new_with_identity_and_endpoint(
+                context.endpoint(&old_address).unwrap(),
+                ServerIpcConfig::default(),
+                ServerIdentity {
+                    server_id: "server-old".into(),
+                    server_instance_id: "server-old-instance".into(),
+                },
+            )
+            .unwrap(),
+        );
+        register_echo_route(&old_server, "grid").await;
+        let running_old = old_server.clone();
+        tokio::spawn(async move { running_old.run().await.unwrap() });
+        old_server
+            .wait_until_responsive(Duration::from_secs(2))
+            .await
+            .unwrap();
+        let response = build_local_router(state.clone())
+            .oneshot(
+                Request::post("/_register")
+                    .header("content-type", "application/json")
+                    .header(
+                        LOCAL_ENDPOINT_NAMESPACE_HEADER,
+                        state.endpoint_context().namespace_id(),
+                    )
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "grid",
+                            "server_id": "server-old",
+                            "server_instance_id": "server-old-instance",
+                            "address": old_address,
+                            "max_payload_size": ServerIpcConfig::default().max_payload_size,
+                            "crm_ns": "test.echo",
+                            "crm_name": "Echo",
+                            "crm_ver": "0.1.0",
+                            "abi_hash": TEST_ABI_HASH,
+                            "signature_hash": TEST_SIGNATURE_HASH,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        state.stop_upstream_controls().await;
+        state.evict_connection("grid");
+        shutdown_live_server(&old_server).await;
+
+        let mut listener =
+            c2_local::LocalListener::bind(&context.endpoint(&old_address).unwrap()).unwrap();
+        let ctrl_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer_ctrl_seen = Arc::clone(&ctrl_seen);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let stalled_peer = tokio::spawn(async move {
+            let mut held_streams = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    accepted = listener.accept() => {
+                        let mut stream = accepted.unwrap();
+                        let ctrl_seen = Arc::clone(&peer_ctrl_seen);
+                        let mut conn_stop = stop_rx.clone();
+                        held_streams.push(tokio::spawn(async move {
+                            let mut hello = [0u8; 25];
+                            if stream.read_exact(&mut hello).await.is_err() {
+                                return;
+                            }
+                            let accepted = c2_wire::handshake::encode_version_preamble(
+                                c2_wire::handshake::VersionPreambleKind::Accepted,
+                            );
+                            if stream.write_all(&accepted).await.is_err() {
+                                return;
+                            }
+
+                            let mut hdr = [0u8; c2_wire::frame::HEADER_SIZE];
+                            if stream.read_exact(&mut hdr).await.is_err() {
+                                return;
+                            }
+                            let total_len =
+                                u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                            let request_id = u64::from_le_bytes(hdr[4..12].try_into().unwrap());
+                            let mut body = vec![0u8; total_len - 12];
+                            if stream.read_exact(&mut body).await.is_err() {
+                                return;
+                            }
+
+                            let hs = c2_wire::handshake::encode_server_handshake::<&str, &str>(
+                                0,
+                                &[],
+                                "",
+                                &ServerIdentity {
+                                    server_id: "server-old",
+                                    server_instance_id: "server-old-instance",
+                                },
+                            )
+                            .unwrap();
+                            let ack = c2_wire::frame::encode_frame(
+                                request_id,
+                                c2_wire::flags::FLAG_HANDSHAKE | c2_wire::flags::FLAG_RESPONSE,
+                                &hs,
+                            );
+                            if stream.write_all(&ack).await.is_err() {
+                                return;
+                            }
+
+                            // Read the RouteLookup control frame header, then stall without replying.
+                            let mut ctrl_hdr = [0u8; c2_wire::frame::HEADER_SIZE];
+                            if stream.read_exact(&mut ctrl_hdr).await.is_ok() {
+                                ctrl_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let _ = conn_stop.changed().await;
+                            }
+                        }));
+                    }
+                }
+            }
+            for task in held_streams {
+                let _ = task.await;
+            }
+            listener.close();
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            RouteAuthority::new(&state).prepare_register(
+                "grid",
+                "server-new",
+                "server-new-instance",
+                &new_address,
+            ),
+        )
+        .await
+        .expect("probe_captured_owner must bound stalled attestation by control_timeout")
+        .expect("prepare_register should return DuplicateAlive for stalled owner");
+        assert!(matches!(
+            result,
+            RegisterPreparation::DuplicateAlive { ref existing_address }
+                if existing_address == &old_address
+        ));
+        assert_eq!(
+            ctrl_seen.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "each Stale retry must have sent RouteLookup and timed out by control_timeout"
+        );
+        let _ = stop_tx.send(true);
+        stalled_peer.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn final_replacement_confirmation_allows_still_dead_owner() {
         let state = test_state();
         let old_address = format!(

@@ -41,10 +41,12 @@ public final class Subscription<T> implements AutoCloseable {
     }
 
     private <V> Delivery<V> next(boolean held, LongFunction<V> decoder) {
-        long subscription = handle.id();
-        long[] item = NativeCalls.topicNext(subscription, held);
-        V value = Client.decodeDelivery(item[2], decoder, () -> NativeCalls.topicCheckDeadline(subscription), null);
-        return new Delivery<>(item[0], item[1], value);
+        long[] item = NativeCalls.topicNext(handle.id(), held);
+        try (NativeHandle receiver = new NativeHandle(item[3])) {
+            V value = Client.decodeDelivery(item[2], decoder,
+                    () -> NativeCalls.topicCheckDeadline(receiver.id()), null);
+            return new Delivery<>(item[0], item[1], value);
+        }
     }
 
     public void cancel() { NativeCalls.topicCancel(handle.id()); }

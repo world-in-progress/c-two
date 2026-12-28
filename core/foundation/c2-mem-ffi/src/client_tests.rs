@@ -187,7 +187,9 @@ impl EncodedStream for Items {
 }
 unsafe extern "C" fn complete(user: *mut std::ffi::c_void, value: *mut C2MemFfiResult) {
     let sender = unsafe { Box::from_raw(user as *mut mpsc::Sender<usize>) };
-    sender.send(value as usize).unwrap();
+    if sender.send(value as usize).is_err() {
+        unsafe { c2_mem_ffi_result_free(value) };
+    }
 }
 fn async_result(
     start: impl FnOnce(C2MemFfiComplete, *mut std::ffi::c_void) -> C2MemFfiStatus,
@@ -423,8 +425,10 @@ fn concurrent_prepare_waiter_keeps_its_deadline_without_closing_the_endpoint() {
 
     let long = fixture.prepare(&5000);
     wait_for_gate(initializing);
-    let short = fixture.prepare(&20).recv_timeout(Duration::from_secs(1));
+    let short_rx = fixture.prepare(&20);
+    let short = short_rx.recv_timeout(Duration::from_secs(1));
     resume.send(()).unwrap();
+    drop(short_rx);
 
     let error = unsafe {
         error_details(short.expect("short prepare outlasted a blocked initializer") as *mut _)
@@ -560,6 +564,48 @@ fn awaiting_unsettled_dispatched_call_reports_deadline() {
     assert_eq!(details["code"], ErrorCode::CallDeadlineExceeded as u32);
     assert_eq!(details["transportPhase"], "dispatch_uncertain");
     assert!(!original.state.lock().ready);
+    unsafe { c2_mem_ffi_call_free(call) };
+}
+
+#[test]
+fn ready_for_caller_reports_deadline_when_publication_happens_after_expiry() {
+    let fixture = Fixture::new(64);
+    let call = begin_timed_unary(&fixture, c"ping", 60);
+    let original = Arc::clone(&unsafe { &*call }.0);
+    original.scope.try_begin_dispatch().unwrap();
+    let deadline = original.scope.deadline().unwrap();
+    let waiter = {
+        let original = Arc::clone(&original);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                // Enter before expiry and poll manually while simulating a
+                // scheduler stall across the deadline until ready becomes true.
+                let mut fut = Box::pin(original.ready_for_caller());
+                let waker = futures_util::task::noop_waker();
+                let mut cx = std::task::Context::from_waker(&waker);
+                assert!(fut.as_mut().poll(&mut cx).is_pending());
+                let wait = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(wait + Duration::from_millis(25));
+                {
+                    let mut state = original.state.lock();
+                    state.ready = true;
+                }
+                original.changed.notify_waiters();
+                fut.await
+            })
+        })
+    };
+    let error = waiter
+        .join()
+        .unwrap()
+        .expect_err("publication after expiry must not report success");
+    let details = error_value(&error);
+    assert_eq!(details["code"], ErrorCode::CallDeadlineExceeded as u32);
+    assert_eq!(details["transportPhase"], "dispatch_uncertain");
     unsafe { c2_mem_ffi_call_free(call) };
 }
 

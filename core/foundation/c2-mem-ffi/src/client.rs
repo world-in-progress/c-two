@@ -735,7 +735,7 @@ impl Call {
             }
             None => self.ready().await,
         }
-        Ok(())
+        self.check_deadline()
     }
     fn check_deadline(&self) -> Result<(), Error> {
         check_call_deadline(&self.scope, None)

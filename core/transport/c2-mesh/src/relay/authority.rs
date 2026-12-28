@@ -1028,10 +1028,14 @@ impl<'a> RouteAuthority<'a> {
                     abi_hash: replacement.abi_hash.clone(),
                     signature_hash: replacement.signature_hash.clone(),
                 };
-                let route_probe = client.attest_route_for_registration(&expected).await;
+                let route_probe = tokio::time::timeout(
+                    self.state.config().control_timeout,
+                    client.attest_route_for_registration(&expected),
+                )
+                .await;
                 drop(client);
                 match route_probe {
-                    Ok(_) => {
+                    Ok(Ok(_)) => {
                         if self
                             .state
                             .matches_owner_token(&replacement.route_name, &replacement.token)
@@ -1041,11 +1045,13 @@ impl<'a> RouteAuthority<'a> {
                             OwnerProbe::Stale
                         }
                     }
-                    Err(c2_ipc::IpcError::RouteNotFound(_))
-                    | Err(c2_ipc::IpcError::RouteRemoved { .. })
-                    | Err(c2_ipc::IpcError::RouteClosed { .. })
-                    | Err(c2_ipc::IpcError::ContractMismatch(_)) => OwnerProbe::RouteMissing,
-                    Err(_) => OwnerProbe::Stale,
+                    Ok(
+                        Err(c2_ipc::IpcError::RouteNotFound(_))
+                        | Err(c2_ipc::IpcError::RouteRemoved { .. })
+                        | Err(c2_ipc::IpcError::RouteClosed { .. })
+                        | Err(c2_ipc::IpcError::ContractMismatch(_)),
+                    ) => OwnerProbe::RouteMissing,
+                    Ok(Err(_)) | Err(_) => OwnerProbe::Stale,
                 }
             }
             Err(_) => OwnerProbe::Dead,

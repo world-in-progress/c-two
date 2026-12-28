@@ -29,6 +29,8 @@ public final class Client implements AutoCloseable {
         return new Client(id, expected, defaults);
     }
 
+    long handleId() { return handle.id(); }
+
     public CallOptions callOptions() { return options; }
     public ExpectedRouteContract expectedRoute() { return expected; }
 

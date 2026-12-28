@@ -109,35 +109,13 @@ impl HttpResponseStream {
         let (items_tx, items) = mpsc::channel(1);
         let (outcome_tx, outcome) = watch::channel(None);
         let (local_error_tx, local_error) = watch::channel(None);
-        let cancel_for_delete = cancellation.clone();
-        let mut delete_stop = outcome.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = delete_stop.changed() => {},
-                _ = async {
-                    cancel_for_delete.wait().await;
-                    const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
-                    let mut retry_delay = Duration::from_millis(100);
-                    let url = format!("{base_url}/_calls/{token}");
-                    loop {
-                        let result = client
-                            .delete(&url)
-                            .timeout(super::http_client::CONTROL_REQUEST_TIMEOUT)
-                            .send()
-                            .await;
-                        // ACK only submits intent. The POST actor remains authoritative.
-                        if result.is_ok_and(|response| {
-                            matches!(response.status(), StatusCode::NO_CONTENT | StatusCode::NOT_FOUND)
-                        }) {
-                            break;
-                        }
-                        tokio::time::sleep(retry_delay).await;
-                        retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
-                    }
-                } => {},
-            }
-        });
+        spawn_cancel_delete(
+            client,
+            base_url,
+            token,
+            cancellation.clone(),
+            outcome.clone(),
+        );
         let actor_cancel = cancellation.clone();
         tokio::spawn(async move {
             let result = drive(
@@ -591,6 +569,45 @@ async fn discard(reader: &mut BodyReader, len: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(super) fn spawn_cancel_delete<T: Send + Sync + 'static>(
+    client: reqwest::Client,
+    base_url: String,
+    token: String,
+    cancellation: HttpStreamCancellation,
+    mut outcome: watch::Receiver<Option<T>>,
+) {
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = outcome.changed() => {},
+            _ = async {
+                cancellation.wait().await;
+                const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+                let mut retry_delay = Duration::from_millis(100);
+                let url = format!("{base_url}/_calls/{token}");
+                loop {
+                    let result = client
+                        .delete(&url)
+                        .timeout(super::http_client::CONTROL_REQUEST_TIMEOUT)
+                        .send()
+                        .await;
+                    // ACK only submits intent. The POST actor remains authoritative.
+                    if result.is_ok_and(|response| {
+                        matches!(
+                            response.status(),
+                            StatusCode::NO_CONTENT | StatusCode::NOT_FOUND
+                        )
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
+                }
+            } => {},
+        }
+    });
 }
 
 #[cfg(test)]

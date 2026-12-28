@@ -52,8 +52,7 @@ pub(crate) fn spawn(state: Arc<RelayState>, key: UpstreamOwnerKey) -> UpstreamCo
 
 async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token: Arc<()>) {
     loop {
-        if state.local_routes_for_owner(&key).is_empty() {
-            state.clear_upstream_control_if_matches(&key, &token);
+        if state.clear_upstream_control_if_idle_and_matches(&key, &token) {
             return;
         }
 
@@ -117,15 +116,17 @@ async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token:
             );
             remove_owner_routes(&state, &key, "identity_mismatch").await;
             drop(client);
-            state.clear_upstream_control_if_matches(&key, &token);
-            return;
+            if state.clear_upstream_control_if_idle_and_matches(&key, &token) {
+                return;
+            }
+            tokio::time::sleep(CONTROL_RETRY_DELAY).await;
+            continue;
         }
         state.set_upstream_watch_status(&key, &token, None);
 
         loop {
-            if state.local_routes_for_owner(&key).is_empty() {
+            if state.clear_upstream_control_if_idle_and_matches(&key, &token) {
                 drop(client);
-                state.clear_upstream_control_if_matches(&key, &token);
                 return;
             }
 
@@ -747,6 +748,50 @@ mod tests {
             1
         );
         assert!(observer.close_shared_bounded(STEP).await);
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn clear_upstream_control_if_idle_retains_watch_when_new_uid_registers() {
+        let mut fixture = WatchFixture::new().await;
+        fixture.start_server().await;
+        let key = owner_key_for_route(&fixture.entry).unwrap();
+        fixture.state.start_upstream_control(&fixture.entry);
+        let token = Arc::new(());
+        assert!(
+            !fixture
+                .state
+                .clear_upstream_control_if_idle_and_matches(&key, &token)
+        );
+        assert_eq!(fixture.state.controls_snapshot_for_test().1, 1);
+
+        // Simulate withdrawing the old UID and immediately re-registering a new UID
+        // for the same owner endpoint before the watch task decides to exit.
+        assert!(fixture.server.unregister_route(ROUTE_NAME).await);
+        wait_for_watch(|| fixture.state.local_route(ROUTE_NAME).is_none()).await;
+        crate::relay::test_support::register_echo_route(&fixture.server, ROUTE_NAME).await;
+        let new_uid = fixture
+            .server
+            .registered_route_identity(ROUTE_NAME)
+            .await
+            .unwrap();
+        let mut fresh = fixture.entry.clone();
+        fresh.route_uid = Some(new_uid);
+        fixture.state.with_route_table_mut(|table| {
+            fresh.registered_at = table.next_local_timestamp();
+            assert!(table.register_route(fresh.clone()));
+        });
+        fixture.state.start_upstream_control(&fresh);
+        assert_eq!(fixture.state.controls_snapshot_for_test().1, 1);
+        assert!(
+            !fixture
+                .state
+                .clear_upstream_control_if_idle_and_matches(&key, &token)
+        );
+
+        // Removing the new route on the server must still be observed and withdrawn.
+        assert!(fixture.server.unregister_route(ROUTE_NAME).await);
+        wait_for_watch(|| fixture.state.local_route(ROUTE_NAME).is_none()).await;
         fixture.finish().await;
     }
 }

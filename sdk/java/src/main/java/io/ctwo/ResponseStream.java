@@ -30,10 +30,15 @@ public final class ResponseStream<T> implements AutoCloseable {
     }
 
     private <V> Optional<V> next(boolean held, LongFunction<V> decoder) {
-        long stream = handle.id();
-        long item = NativeCalls.streamNext(stream, held);
-        return item == 0 ? Optional.empty() : Optional.of(Client.decodeDelivery(item, decoder,
-                () -> NativeCalls.streamCheckDeadline(stream), () -> NativeCalls.streamCancel(stream)));
+        long[] next = NativeCalls.streamNext(handle.id(), held);
+        if (next == null) {
+            return Optional.empty();
+        }
+        try (NativeHandle receiver = new NativeHandle(next[1])) {
+            return Optional.of(Client.decodeDelivery(next[0], decoder,
+                    () -> NativeCalls.streamCheckDeadline(receiver.id()),
+                    () -> NativeCalls.streamCancel(receiver.id())));
+        }
     }
 
     public void cancel() { NativeCalls.streamCancel(handle.id()); }

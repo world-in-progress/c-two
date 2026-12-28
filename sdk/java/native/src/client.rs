@@ -10,7 +10,7 @@ use jni::objects::{JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jlongArray, jobject};
 
 use crate::bridge::{
-    Failure, adapter_error, call_options, class, error_object, get, put, run, string,
+    Failure, adapter_error, call_options, class, error_object, get, put, put_arc, run, string,
 };
 use crate::payload::{
     SlabPath, can_direct, direct, plan_size, put_response, record_slab, with_payload_bytes,
@@ -208,13 +208,21 @@ pub extern "system" fn Java_io_ctwo_internal_NativeCalls_streamNext(
     _class: JClass,
     handle: jlong,
     held: jboolean,
-) -> jlong {
-    run(&mut env, 0, |_| {
+) -> jlongArray {
+    run(&mut env, std::ptr::null_mut(), |env| {
         let stream = get::<Receiver<CoreResponseStream>>(handle)?;
-        Ok(stream
-            .core
-            .next_item()?
-            .map_or(0, |item| stream.adopt(item, held != 0)))
+        let Some(item) = stream.core.next_item()? else {
+            return Ok(std::ptr::null_mut());
+        };
+        let result = env.new_long_array(2)?;
+        let owner = stream.adopt(item, held != 0);
+        let pin = put_arc(stream);
+        if let Err(error) = env.set_long_array_region(&result, 0, &[owner, pin]) {
+            crate::bridge::release(owner);
+            crate::bridge::release(pin);
+            return Err(error.into());
+        }
+        Ok(result.into_raw())
     })
 }
 
@@ -391,13 +399,16 @@ pub extern "system" fn Java_io_ctwo_internal_NativeCalls_topicNext(
 ) -> jlongArray {
     run(&mut env, std::ptr::null_mut(), |env| {
         let subscription = get::<Receiver<CoreTopicSubscription>>(handle)?;
-        let result = env.new_long_array(3)?;
+        let result = env.new_long_array(4)?;
         let delivery = subscription.core.next_delivery()?;
         let sequence = delivery.seq() as jlong;
         let dropped = delivery.dropped() as jlong;
         let owner = subscription.adopt(delivery.into_held(), held != 0);
-        if let Err(error) = env.set_long_array_region(&result, 0, &[sequence, dropped, owner]) {
+        let pin = put_arc(subscription);
+        if let Err(error) = env.set_long_array_region(&result, 0, &[sequence, dropped, owner, pin])
+        {
             crate::bridge::release(owner);
+            crate::bridge::release(pin);
             return Err(error.into());
         }
         Ok(result.into_raw())
