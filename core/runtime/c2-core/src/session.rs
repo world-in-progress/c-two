@@ -254,6 +254,61 @@ fn route_close_from_server_outcome(outcome: ServerRouteCloseOutcome) -> RouteClo
 pub struct Runtime {
     inherit_env: bool,
     state: Arc<Mutex<RuntimeState>>,
+    registration_activity: Arc<RegistrationActivity>,
+}
+
+#[derive(Default)]
+struct RegistrationActivity {
+    active: Mutex<HashMap<String, usize>>,
+    completed: Condvar,
+}
+
+struct ActiveRegistration<'a> {
+    activity: &'a RegistrationActivity,
+    key: String,
+}
+
+impl RegistrationActivity {
+    fn enter(
+        &self,
+        server: &c2_server::Server,
+        route_name: &str,
+    ) -> Result<ActiveRegistration<'_>, LifecycleError> {
+        let key = format!("{}:{server:p}", server.server_instance_id());
+        let mut active = self.active.lock();
+        if server.business_admission_closed() {
+            return Err(LifecycleError::Server(crate::ServerFailure::new(format!(
+                "server is shutting down; cannot register route {route_name}"
+            ))));
+        }
+        *active.entry(key.clone()).or_default() += 1;
+        Ok(ActiveRegistration {
+            activity: self,
+            key,
+        })
+    }
+
+    fn wait_for(&self, server: &c2_server::Server) {
+        let key = format!("{}:{server:p}", server.server_instance_id());
+        let mut active = self.active.lock();
+        while active.contains_key(&key) {
+            self.completed.wait(&mut active);
+        }
+    }
+}
+
+impl Drop for ActiveRegistration<'_> {
+    fn drop(&mut self) {
+        let mut active = self.activity.active.lock();
+        let count = active
+            .get_mut(&self.key)
+            .expect("active registration count");
+        *count -= 1;
+        if *count == 0 {
+            active.remove(&self.key);
+            self.activity.completed.notify_all();
+        }
+    }
 }
 
 impl fmt::Debug for Runtime {
@@ -282,6 +337,18 @@ struct ShutdownPublicationGate {
     proceed: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
+#[cfg(test)]
+struct RegistrationPublicationGate {
+    entered: std::sync::mpsc::SyncSender<()>,
+    proceed: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+struct ShutdownStartGate {
+    entered: std::sync::mpsc::SyncSender<()>,
+    proceed: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
 struct RetirementExecution {
     executor: tokio::runtime::Runtime,
     seed: Option<c2_ipc::pool::ClientCloseSeed>,
@@ -297,7 +364,6 @@ pub(crate) struct ShutdownWork {
     pub(crate) relay_client_config: c2_config::ResolvedRelayClientConfig,
     pub(crate) shutdown_timeout: Duration,
     relay_cleanup_config_error: Option<String>,
-    scopes: HashMap<String, RelayRegistrationScope>,
 }
 
 impl ShutdownWork {
@@ -309,7 +375,6 @@ impl ShutdownWork {
             relay_client_config: Default::default(),
             shutdown_timeout,
             relay_cleanup_config_error: None,
-            scopes: HashMap::new(),
         }
     }
 }
@@ -488,6 +553,10 @@ struct RuntimeState {
     forced_relay_config_error: Option<String>,
     #[cfg(test)]
     shutdown_publication_gate: Option<Arc<ShutdownPublicationGate>>,
+    #[cfg(test)]
+    registration_publication_gate: Option<Arc<RegistrationPublicationGate>>,
+    #[cfg(test)]
+    shutdown_start_gate: Option<Arc<ShutdownStartGate>>,
 }
 
 #[derive(Clone)]
@@ -651,7 +720,7 @@ impl Runtime {
                 return observe_existing(transaction);
             }
         }
-        let (mut work, selected, host) = match target {
+        let (work, selected, host) = match target {
             RuntimeShutdownTarget::Host(host) => {
                 (host.retirement_work(deadline)?, None, Some(host.clone()))
             }
@@ -733,13 +802,6 @@ impl Runtime {
         } else {
             None
         };
-        if let Some(key) = &key {
-            work.scopes = state
-                .registration_scopes
-                .get(key)
-                .cloned()
-                .unwrap_or_default();
-        }
         let transaction = ShutdownTransaction::new(
             self,
             required_server.unwrap_or_default(),
@@ -869,6 +931,7 @@ impl Runtime {
         }
         Ok(Self {
             inherit_env,
+            registration_activity: Arc::new(RegistrationActivity::default()),
             state: Arc::new(Mutex::new(RuntimeState {
                 connection_event_source: c2_local::ConnectionEventSource::new(),
                 client_domain,
@@ -899,6 +962,10 @@ impl Runtime {
                 forced_relay_config_error: None,
                 #[cfg(test)]
                 shutdown_publication_gate: None,
+                #[cfg(test)]
+                registration_publication_gate: None,
+                #[cfg(test)]
+                shutdown_start_gate: None,
             })),
         })
     }
@@ -1867,6 +1934,7 @@ impl Runtime {
         relay_client_config: &c2_config::ResolvedRelayClientConfig,
     ) -> Result<RegisterOutcome, LifecycleError> {
         self.ensure_active()?;
+        let _active_registration = self.registration_activity.enter(server, route.name())?;
         let identity = RuntimeIdentity {
             server_id: server.server_id().to_owned(),
             server_instance_id: server.server_instance_id().to_owned(),
@@ -1982,6 +2050,10 @@ impl Runtime {
             )) {
                 Ok(token) => Some(token),
                 Err(err) => {
+                    self.retire_registration_scopes(
+                        server,
+                        &HashMap::from([(route_name.clone(), registration_scope.clone())]),
+                    );
                     return Err(LifecycleError::RegisterFailure(Box::new(
                         RegisterFailureOutcome {
                             route_name: route_name.clone(),
@@ -1999,6 +2071,10 @@ impl Runtime {
             if let Err(err) = rt.block_on(
                 server.commit_reserved_route(reservation.take().expect("reservation should exist")),
             ) {
+                self.retire_registration_scopes(
+                    server,
+                    &HashMap::from([(route_name.clone(), registration_scope.clone())]),
+                );
                 return Err(LifecycleError::RegisterFailure(Box::new(
                     RegisterFailureOutcome {
                         route_name: route_name.clone(),
@@ -2041,6 +2117,16 @@ impl Runtime {
                         relay_cleanup_error,
                     },
                 )));
+            }
+            #[cfg(test)]
+            let publication_gate = self.state.lock().registration_publication_gate.take();
+            #[cfg(test)]
+            if let Some(gate) = publication_gate {
+                gate.entered.send(()).expect("registration gate entered");
+                gate.proceed
+                    .lock()
+                    .recv()
+                    .expect("registration gate released");
             }
             let route_admission_token = route_admission_token
                 .expect("relay-backed registration should have a route admission token");
@@ -2098,9 +2184,14 @@ impl Runtime {
         let local_removed = rt.block_on(server.registered_route_identity(&scope.name))
             == Some(scope.route_uid.clone())
             && rt.block_on(server.unregister_route(&scope.name));
-        current.remove(&scope.name);
-        if current.is_empty() {
-            state.registration_scopes.remove(&key);
+        // Server shutdown can journal this route even when our unregister won
+        // the dispatcher race. Keep its exact scope for the shutdown driver to
+        // consume after the in-flight registration has finished relay cleanup.
+        if !server.business_admission_closed() {
+            current.remove(&scope.name);
+            if current.is_empty() {
+                state.registration_scopes.remove(&key);
+            }
         }
         local_removed
     }
@@ -2150,7 +2241,9 @@ impl Runtime {
         } else {
             None
         };
-        self.retire_registration_scopes(server, &scopes);
+        if !server.business_admission_closed() {
+            self.retire_registration_scopes(server, &scopes);
+        }
         Ok(UnregisterOutcome {
             route_name: route_name.clone(),
             local_removed,
@@ -2246,9 +2339,6 @@ impl Runtime {
             Ok(deadline) => deadline,
             Err(error) => return ShutdownOutcome::invalid_timeout(error),
         };
-        let scopes = server
-            .map(|server| self.capture_registration_scopes(server))
-            .unwrap_or_default();
         let Some(server) = server else {
             return self.shutdown_transaction(
                 None,
@@ -2257,7 +2347,6 @@ impl Runtime {
                 relay_client_config,
                 relay_cleanup_config_error,
                 shutdown_timeout,
-                scopes,
             );
         };
         // Construct before transferring work so construction failures cannot signal a server.
@@ -2270,7 +2359,6 @@ impl Runtime {
                 relay_client_config,
                 relay_cleanup_config_error,
                 shutdown_timeout,
-                scopes,
             );
         }
         let receipt = self.begin_server_shutdown_transaction(
@@ -2280,7 +2368,6 @@ impl Runtime {
             relay_client_config,
             relay_cleanup_config_error,
             shutdown_timeout,
-            scopes,
         );
         let Some(result) = receipt.transaction.observe_until(deadline) else {
             return ShutdownOutcome {
@@ -2306,7 +2393,6 @@ impl Runtime {
         relay_client_config: &c2_config::ResolvedRelayClientConfig,
         shutdown_timeout: Duration,
     ) -> FailedStartShutdownReceipt {
-        let scopes = self.capture_registration_scopes(server);
         self.begin_server_shutdown_transaction(
             server,
             route_names,
@@ -2314,7 +2400,6 @@ impl Runtime {
             relay_client_config,
             None,
             shutdown_timeout,
-            scopes,
         )
     }
 
@@ -2326,7 +2411,6 @@ impl Runtime {
         relay_client_config: &c2_config::ResolvedRelayClientConfig,
         relay_cleanup_config_error: Option<String>,
         shutdown_timeout: Duration,
-        scopes: HashMap<String, RelayRegistrationScope>,
     ) -> FailedStartShutdownReceipt {
         let key = format!("{}:{:p}", server.server_instance_id(), server.as_ref());
         let mut state = self.state.lock();
@@ -2343,7 +2427,6 @@ impl Runtime {
                 relay_client_config: relay_client_config.clone(),
                 relay_cleanup_config_error,
                 shutdown_timeout,
-                scopes,
             };
             let transaction =
                 ShutdownTransaction::new(self, Arc::downgrade(server), work.shutdown_timeout);
@@ -2424,9 +2507,6 @@ impl Runtime {
             historical
         } else {
             let outcome = self.execute_shutdown(&work, execution.as_ref().map(|e| &e.executor));
-            if let Some(server) = &work.server {
-                self.retire_registration_scopes(server, &work.scopes);
-            }
             outcome
         };
         if let Some(mut report) = early_client_close {
@@ -2551,7 +2631,6 @@ impl Runtime {
         relay_client_config: &c2_config::ResolvedRelayClientConfig,
         relay_cleanup_config_error: Option<String>,
         shutdown_timeout: Duration,
-        scopes: HashMap<String, RelayRegistrationScope>,
     ) -> ShutdownOutcome {
         let work = ShutdownWork {
             server: server.cloned(),
@@ -2560,7 +2639,6 @@ impl Runtime {
             relay_client_config: relay_client_config.clone(),
             relay_cleanup_config_error,
             shutdown_timeout,
-            scopes,
         };
         self.execute_shutdown(&work, None)
     }
@@ -2581,10 +2659,10 @@ impl Runtime {
         executor: Option<&tokio::runtime::Runtime>,
     ) -> ShutdownOutcome {
         let server = work.server.as_ref();
-        let route_names = &work.route_names;
+        let mut route_names = work.route_names.clone();
         let relay_anchor_address = work.relay_anchor_address.as_deref();
         let relay_client_config = &work.relay_client_config;
-        let scopes = &work.scopes;
+        let mut scopes = HashMap::new();
         let (mut effective_relay_anchor_address, mut relay_config_errors) =
             match self.effective_relay_anchor_address_arg(relay_anchor_address) {
                 Ok(address) => (address, Vec::new()),
@@ -2599,24 +2677,23 @@ impl Runtime {
             server_was_started,
             ..Default::default()
         };
-        for message in relay_config_errors {
-            for route_name in route_names {
-                outcome.relay_errors.push(RelayCleanupError {
-                    route_name: route_name.clone(),
-                    status_code: None,
-                    message: message.clone(),
-                });
-            }
-        }
-
         if let Some(server) = server {
+            #[cfg(test)]
+            let start_gate = self.state.lock().shutdown_start_gate.take();
+            #[cfg(test)]
+            if let Some(gate) = start_gate {
+                gate.entered.send(()).expect("shutdown gate entered");
+                gate.proceed.lock().recv().expect("shutdown gate released");
+            }
             // A running Server owns the only drain and route journal. Request its close
             // immediately; its admission fence preserves accepted queue waits and
             // callbacks in the run loop. Never race a separate unregister against it.
-            if matches!(
-                server.lifecycle_state(),
-                ServerLifecycleState::Starting | ServerLifecycleState::Ready
-            ) {
+            if !server.business_admission_closed()
+                || matches!(
+                    server.lifecycle_state(),
+                    ServerLifecycleState::Starting | ServerLifecycleState::Ready
+                )
+            {
                 // Establish the observer executor before starting an otherwise
                 // irreversible close; creation failure leaves the live Host alone.
                 match Self::with_shutdown_executor(executor, |_rt| {
@@ -2625,7 +2702,7 @@ impl Runtime {
                     Ok(()) => {}
                     Err(err) => {
                         outcome.route_close_error = Some(err.to_string());
-                        for route_name in route_names {
+                        for route_name in &route_names {
                             outcome.route_outcomes.push(route_close_failure(
                                 route_name,
                                 "shutdown",
@@ -2635,6 +2712,30 @@ impl Runtime {
                         return outcome;
                     }
                 }
+            }
+
+            // Server admission is now closed. Reservations that committed before
+            // the signal may still be publishing to the relay; let their Core
+            // transaction finish its exact rollback or scope publication before
+            // choosing withdrawal targets. The shutdown driver owns this wait,
+            // independently of the caller's observation deadline.
+            self.registration_activity.wait_for(server);
+            scopes = self.capture_registration_scopes(server);
+            let mut late_names: Vec<_> = scopes
+                .keys()
+                .filter(|name| !route_names.contains(name))
+                .cloned()
+                .collect();
+            late_names.sort();
+            route_names.extend(late_names);
+        }
+        for message in relay_config_errors {
+            for route_name in &route_names {
+                outcome.relay_errors.push(RelayCleanupError {
+                    route_name: route_name.clone(),
+                    status_code: None,
+                    message: message.clone(),
+                });
             }
         }
 
@@ -2758,13 +2859,17 @@ impl Runtime {
                 }
             }
         } else if effective_relay_anchor_address.is_some() {
-            for route_name in route_names {
+            for route_name in &route_names {
                 outcome.relay_errors.push(RelayCleanupError {
                     route_name: route_name.clone(),
                     status_code: None,
                     message: "hostless shutdown has no captured registration scope".into(),
                 });
             }
+        }
+
+        if let Some(server) = server {
+            self.retire_registration_scopes(server, &scopes);
         }
 
         outcome
@@ -4660,6 +4765,262 @@ mod tests {
             Duration::from_secs(5),
         );
         assert_eq!(second_outcome, first_outcome);
+    }
+
+    #[test]
+    fn shutdown_withdraws_registration_committed_before_server_stop() {
+        use c2_mesh::relay::{RelayConfig, RelayServer};
+        use std::sync::mpsc;
+
+        let session = Runtime::new(RuntimeOptions {
+            use_process_relay_anchor: false,
+            ..Default::default()
+        })
+        .expect("session");
+        #[cfg(unix)]
+        let ipc_root = tempfile::Builder::new()
+            .prefix("c2-stale-scope-")
+            .tempdir_in("/tmp")
+            .expect("private IPC root");
+        #[cfg(unix)]
+        let endpoint = c2_config::LocalEndpointContext::with_unix_root(ipc_root.path())
+            .expect("isolated endpoint context")
+            .endpoint(&format!(
+                "ipc://{}",
+                unique_route_name("shutdown-stale-scope-server")
+            ))
+            .expect("endpoint");
+        #[cfg(unix)]
+        let server = Arc::new(
+            c2_server::Server::new_with_endpoint(endpoint, ServerIpcConfig::default())
+                .expect("server"),
+        );
+        #[cfg(windows)]
+        let server = test_server("shutdown-stale-scope-server");
+        let route_name = unique_route_name("shutdown-stale-scope");
+
+        let runner = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || {
+                let rt = Runtime::server_runtime().expect("server runtime");
+                rt.block_on(server.run())
+            })
+        };
+        let rt = Runtime::server_runtime().expect("server runtime");
+        rt.block_on(server.wait_until_ready(Duration::from_secs(2)))
+            .expect("server ready");
+        let mut relay = RelayServer::start_with_context(
+            RelayConfig {
+                bind: "127.0.0.1:0".into(),
+                heartbeat_interval: Duration::ZERO,
+                ..RelayConfig::default()
+            },
+            server.local_endpoint().context().clone(),
+        )
+        .expect("relay starts");
+        let relay_url = format!("http://{}", relay.local_addr());
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        session.state.lock().shutdown_start_gate = Some(Arc::new(ShutdownStartGate {
+            entered: entered_tx,
+            proceed: Mutex::new(proceed_rx),
+        }));
+        let shutdown_session = session.clone();
+        let shutdown_server = Arc::clone(&server);
+        let shutdown_relay_url = relay_url.clone();
+        let shutdown = std::thread::spawn(move || {
+            shutdown_session.shutdown(
+                Some(&shutdown_server),
+                Vec::new(),
+                Some(&shutdown_relay_url),
+                &Default::default(),
+                None,
+                Duration::from_secs(5),
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shutdown transaction began before Server stop");
+        assert!(session.shutdown_pending(&server));
+        let registered = session
+            .register_route(
+                &server,
+                dummy_route(&server, &route_name),
+                Some(&relay_url),
+                &Default::default(),
+            )
+            .expect("register after shutdown's original scope snapshot");
+        assert!(registered.relay_registered);
+        let scope = session
+            .capture_registration_scopes(&server)
+            .remove(&route_name)
+            .expect("late route has an exact registration scope");
+        assert_eq!(
+            rt.block_on(server.registered_route_identity(&route_name)),
+            Some(scope.route_uid)
+        );
+        assert!(
+            relay
+                .list_routes()
+                .expect("relay routes")
+                .iter()
+                .any(|(name, _)| name == &route_name)
+        );
+        proceed_tx.send(()).expect("release Server stop");
+        let outcome = shutdown.join().expect("shutdown thread");
+        assert!(outcome.runtime_barrier_error.is_none(), "{outcome:?}");
+        assert!(outcome.route_close_error.is_none(), "{outcome:?}");
+        assert!(outcome.relay_errors.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.removed_routes, vec![route_name]);
+        assert!(
+            relay
+                .list_routes()
+                .expect("relay routes after shutdown")
+                .is_empty()
+        );
+        runner.join().expect("server thread").expect("server stops");
+        relay.stop().expect("relay stops");
+    }
+
+    #[test]
+    fn shutdown_waits_for_inflight_relay_registration_rollback() {
+        use c2_mesh::relay::{RelayConfig, RelayServer};
+        use std::sync::mpsc;
+
+        let session = Runtime::new(RuntimeOptions {
+            use_process_relay_anchor: false,
+            ..Default::default()
+        })
+        .expect("session");
+        #[cfg(unix)]
+        let ipc_root = tempfile::Builder::new()
+            .prefix("c2-inflight-register-")
+            .tempdir_in("/tmp")
+            .expect("private IPC root");
+        #[cfg(unix)]
+        let endpoint = c2_config::LocalEndpointContext::with_unix_root(ipc_root.path())
+            .expect("isolated endpoint context")
+            .endpoint(&format!(
+                "ipc://{}",
+                unique_route_name("shutdown-inflight-server")
+            ))
+            .expect("endpoint");
+        #[cfg(unix)]
+        let server = Arc::new(
+            c2_server::Server::new_with_endpoint(endpoint, ServerIpcConfig::default())
+                .expect("server"),
+        );
+        #[cfg(windows)]
+        let server = test_server("shutdown-inflight-server");
+        let route_name = unique_route_name("shutdown-inflight-route");
+        let runner = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || {
+                let rt = Runtime::server_runtime().expect("server runtime");
+                rt.block_on(server.run())
+            })
+        };
+        let rt = Runtime::server_runtime().expect("server runtime");
+        rt.block_on(server.wait_until_ready(Duration::from_secs(2)))
+            .expect("server ready");
+        let mut relay = RelayServer::start_with_context(
+            RelayConfig {
+                bind: "127.0.0.1:0".into(),
+                heartbeat_interval: Duration::ZERO,
+                ..RelayConfig::default()
+            },
+            server.local_endpoint().context().clone(),
+        )
+        .expect("relay starts");
+        let relay_url = format!("http://{}", relay.local_addr());
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        session.state.lock().registration_publication_gate =
+            Some(Arc::new(RegistrationPublicationGate {
+                entered: entered_tx,
+                proceed: Mutex::new(proceed_rx),
+            }));
+        let registering_session = session.clone();
+        let registering_server = Arc::clone(&server);
+        let registering_route = dummy_route(&server, &route_name);
+        let registering_relay_url = relay_url.clone();
+        let registration = std::thread::spawn(move || {
+            registering_session.register_route(
+                &registering_server,
+                registering_route,
+                Some(&registering_relay_url),
+                &Default::default(),
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("relay publication completed before admission opens");
+        let captured_scope = session
+            .capture_registration_scopes(&server)
+            .remove(&route_name)
+            .expect("in-flight registration published its exact scope");
+        assert_eq!(
+            rt.block_on(server.registered_route_identity(&route_name)),
+            Some(captured_scope.route_uid.clone())
+        );
+        assert!(
+            relay
+                .list_routes()
+                .expect("relay routes")
+                .iter()
+                .any(|(name, _)| name == &route_name)
+        );
+
+        let shutdown_session = session.clone();
+        let shutdown_server = Arc::clone(&server);
+        let shutdown_relay_url = relay_url.clone();
+        let shutdown = std::thread::spawn(move || {
+            shutdown_session.shutdown(
+                Some(&shutdown_server),
+                Vec::new(),
+                Some(&shutdown_relay_url),
+                &Default::default(),
+                None,
+                Duration::from_secs(5),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            server.lifecycle_state(),
+            ServerLifecycleState::Stopping | ServerLifecycleState::Stopped
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "shutdown did not close admission"
+            );
+            std::thread::yield_now();
+        }
+        assert!(session.shutdown_pending(&server));
+        proceed_tx.send(()).expect("release registration");
+        let failure = registration
+            .join()
+            .expect("registration thread")
+            .expect_err("closed Server refuses to open the route");
+        let LifecycleError::RegisterFailure(failure) = failure else {
+            panic!("expected structured registration rollback: {failure:?}");
+        };
+        assert_eq!(failure.failure_source, "route_open");
+        assert!(failure.relay_cleanup_error.is_none(), "{failure:?}");
+        let outcome = shutdown.join().expect("shutdown thread");
+        assert!(outcome.runtime_barrier_error.is_none(), "{outcome:?}");
+        assert!(outcome.route_close_error.is_none(), "{outcome:?}");
+        assert!(outcome.relay_errors.is_empty(), "{outcome:?}");
+        assert!(
+            relay
+                .list_routes()
+                .expect("relay routes after shutdown")
+                .is_empty()
+        );
+        assert!(session.capture_registration_scopes(&server).is_empty());
+        runner.join().expect("server thread").expect("server stops");
+        relay.stop().expect("relay stops");
     }
 
     #[test]

@@ -127,6 +127,13 @@ impl RouteTable {
             return false;
         }
         let key = (entry.name.clone(), entry.relay_id.clone());
+        if self
+            .routes
+            .get(&key)
+            .is_some_and(|current| current.registered_at > entry.registered_at)
+        {
+            return false;
+        }
         if let Some(tombstone) = self.tombstones.get(&key)
             && entry.registered_at <= tombstone.removed_at
         {
@@ -1225,6 +1232,46 @@ mod tests {
             last_heartbeat: Instant::now(),
             status: PeerStatus::Alive,
         });
+    }
+
+    #[test]
+    fn older_active_announcement_cannot_replace_newer_active_registration() {
+        let mut rt = RouteTable::new("relay-b".into());
+        register_alive_peer(&mut rt, "relay-a");
+        let mut newer = peer_entry("grid", "relay-a", 2000.0);
+        newer.crm_ver = "0.2.0".into();
+        assert!(rt.register_route(newer.clone()));
+        assert!(!rt.register_route(peer_entry("grid", "relay-a", 1000.0)));
+        let stored = rt.list_routes().pop().unwrap();
+        assert_eq!(stored.registered_at, 2000.0);
+        assert_eq!(stored.crm_ver, "0.2.0");
+        assert!(rt.register_route(newer));
+    }
+
+    #[test]
+    fn older_full_sync_active_cannot_replace_newer_active_registration() {
+        let mut rt = RouteTable::new("relay-b".into());
+        register_alive_peer(&mut rt, "relay-a");
+        let mut newer = peer_entry("grid", "relay-a", 2000.0);
+        newer.crm_ver = "0.2.0".into();
+        assert!(rt.register_route(newer));
+        merge_full_sync(
+            &mut rt,
+            FullSync {
+                routes: vec![peer_entry("grid", "relay-a", 1000.0)],
+                tombstones: vec![],
+                peers: vec![PeerSnapshot {
+                    relay_id: "relay-a".into(),
+                    address: PeerAddress::http("http://relay-a:8080"),
+                    route_count: 1,
+                    status: PeerStatus::Alive,
+                }],
+            },
+        )
+        .unwrap();
+        let stored = rt.list_routes().pop().unwrap();
+        assert_eq!(stored.registered_at, 2000.0);
+        assert_eq!(stored.crm_ver, "0.2.0");
     }
 
     #[test]

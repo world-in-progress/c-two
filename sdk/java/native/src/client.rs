@@ -219,6 +219,20 @@ pub extern "system" fn Java_io_ctwo_internal_NativeCalls_streamNext(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_ctwo_internal_NativeCalls_streamCheckDeadline(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    run(&mut env, (), |_| {
+        get::<Receiver<CoreResponseStream>>(handle)?
+            .core
+            .check_deadline()?;
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_ctwo_internal_NativeCalls_streamCancel(
     mut env: JNIEnv,
     _class: JClass,
@@ -230,16 +244,47 @@ pub extern "system" fn Java_io_ctwo_internal_NativeCalls_streamCancel(
     });
 }
 
-fn close_timeout(seconds: jlong, nanos: jint) -> Result<Option<Duration>, Failure> {
+#[derive(Debug, PartialEq, Eq)]
+enum CloseObservation {
+    Default,
+    Explicit(Option<Duration>),
+}
+
+fn close_timeout(seconds: jlong, nanos: jint) -> Result<CloseObservation, Failure> {
+    if seconds == -2 && nanos == 0 {
+        return Ok(CloseObservation::Default);
+    }
     if seconds == -1 && nanos == 0 {
-        return Ok(None);
+        return Ok(CloseObservation::Explicit(None));
     }
     if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
         return Err(Failure::argument(
             "Expected a nonnegative close observation timeout",
         ));
     }
-    Ok(Some(Duration::new(seconds as u64, nanos as u32)))
+    Ok(CloseObservation::Explicit(Some(Duration::new(
+        seconds as u64,
+        nanos as u32,
+    ))))
+}
+
+#[cfg(test)]
+#[test]
+fn close_timeout_distinguishes_core_default_from_explicit_observation() {
+    assert_eq!(close_timeout(-2, 0).unwrap(), CloseObservation::Default);
+    assert_eq!(
+        close_timeout(-1, 0).unwrap(),
+        CloseObservation::Explicit(None)
+    );
+    for duration in [Duration::ZERO, Duration::new(1, 2)] {
+        assert_eq!(
+            close_timeout(duration.as_secs() as jlong, duration.subsec_nanos() as jint).unwrap(),
+            CloseObservation::Explicit(Some(duration)),
+        );
+    }
+    for (seconds, nanos) in [(-2, 1), (-1, 1), (-3, 0), (0, -1), (0, 1_000_000_000)] {
+        assert!(close_timeout(seconds, nanos).is_err());
+    }
 }
 
 fn close_receipt<'local>(
@@ -279,9 +324,10 @@ pub extern "system" fn Java_io_ctwo_internal_NativeCalls_streamClose(
 ) -> jobject {
     run(&mut env, std::ptr::null_mut(), |env| {
         let stream = get::<Receiver<CoreResponseStream>>(handle)?;
-        let receipt = stream
-            .core
-            .close_with_timeout(close_timeout(seconds, nanos)?);
+        let receipt = match close_timeout(seconds, nanos)? {
+            CloseObservation::Default => stream.core.close(),
+            CloseObservation::Explicit(timeout) => stream.core.close_with_timeout(timeout),
+        };
         Ok(close_receipt(
             env,
             "io/ctwo/StreamCloseReceipt",
@@ -359,6 +405,20 @@ pub extern "system" fn Java_io_ctwo_internal_NativeCalls_topicNext(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_ctwo_internal_NativeCalls_topicCheckDeadline(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    run(&mut env, (), |_| {
+        get::<Receiver<CoreTopicSubscription>>(handle)?
+            .core
+            .check_deadline()?;
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_ctwo_internal_NativeCalls_topicCancel(
     mut env: JNIEnv,
     _class: JClass,
@@ -382,9 +442,10 @@ pub extern "system" fn Java_io_ctwo_internal_NativeCalls_topicClose(
 ) -> jobject {
     run(&mut env, std::ptr::null_mut(), |env| {
         let subscription = get::<Receiver<CoreTopicSubscription>>(handle)?;
-        let receipt = subscription
-            .core
-            .close_with_timeout(close_timeout(seconds, nanos)?);
+        let receipt = match close_timeout(seconds, nanos)? {
+            CloseObservation::Default => subscription.core.close(),
+            CloseObservation::Explicit(timeout) => subscription.core.close_with_timeout(timeout),
+        };
         Ok(close_receipt(
             env,
             "io/ctwo/TopicCloseReceipt",

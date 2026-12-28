@@ -262,12 +262,59 @@ fn write_payload(payload: &str, out: Option<&str>) -> Result<()> {
 
 fn read_payload(path: &str) -> Result<String> {
     if path == "-" {
-        let mut payload = String::new();
-        io::stdin()
-            .read_to_string(&mut payload)
-            .map_err(|err| anyhow!("failed to read descriptor from stdin: {err}"))?;
-        return Ok(payload);
+        return read_descriptor(io::stdin(), "stdin");
     }
-    std::fs::read_to_string(path)
-        .map_err(|err| anyhow!("failed to read descriptor from {path}: {err}"))
+    let file = std::fs::File::open(path)
+        .map_err(|err| anyhow!("failed to read descriptor from {path}: {err}"))?;
+    read_descriptor(file, path)
+}
+
+fn read_descriptor(reader: impl Read, source: &str) -> Result<String> {
+    let limit = c2_contract::MAX_CONTRACT_SOURCE_BYTES;
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| anyhow!("failed to read descriptor from {source}: {err}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(anyhow!(c2_contract::ContractError::LimitExceeded {
+            metric: c2_contract::ContractLimitMetric::SourceBytes,
+            limit,
+            observed: bytes.len() as u64,
+            path: "$".to_string(),
+        }));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        anyhow!("failed to read descriptor from {source}: stream did not contain valid UTF-8")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct CountingStream<'a> {
+        read: &'a Cell<u64>,
+    }
+
+    impl Read for CountingStream<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = c2_contract::MAX_CONTRACT_SOURCE_BYTES + 8192 - self.read.get();
+            let len = buf.len().min(8192).min(remaining as usize);
+            buf[..len].fill(b' ');
+            self.read.set(self.read.get() + len as u64);
+            Ok(len)
+        }
+    }
+
+    #[test]
+    fn descriptor_stream_reads_at_most_one_byte_past_source_limit() {
+        let read = Cell::new(0);
+        let error = read_descriptor(CountingStream { read: &read }, "stdin")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(read.get(), c2_contract::MAX_CONTRACT_SOURCE_BYTES + 1);
+        assert!(error.contains("SourceBytes at $: limit=16777216, observed=16777217"));
+    }
 }

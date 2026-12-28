@@ -7669,6 +7669,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn committed_unopened_owner_blocks_different_server_registration() {
+        async fn register_in_context(
+            state: Arc<RelayState>,
+            body: serde_json::Value,
+        ) -> StatusCode {
+            build_local_router(state.clone())
+                .oneshot(
+                    Request::post("/_register")
+                        .header("content-type", "application/json")
+                        .header(
+                            LOCAL_ENDPOINT_NAMESPACE_HEADER,
+                            state.endpoint_context().namespace_id(),
+                        )
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+
+        #[cfg(unix)]
+        let root = crate::relay::test_support::EndpointTestRoot::new();
+        #[cfg(unix)]
+        let context = root.context();
+        #[cfg(windows)]
+        let context = c2_config::LocalEndpointContext::default_for_platform().unwrap();
+        let state = namespace_test_state(context.clone());
+        let old_address = format!(
+            "ipc://relay_committed_unopened_old_{}_{}",
+            std::process::id(),
+            unique_suffix()
+        );
+        let new_address = format!(
+            "ipc://relay_committed_unopened_new_{}_{}",
+            std::process::id(),
+            unique_suffix()
+        );
+        let old_server = Arc::new(
+            Server::new_with_identity_and_endpoint(
+                context.endpoint(&old_address).unwrap(),
+                ServerIpcConfig::default(),
+                ServerIdentity {
+                    server_id: "server-old".into(),
+                    server_instance_id: "server-old-instance".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let running_old = old_server.clone();
+        tokio::spawn(async move { running_old.run().await.unwrap() });
+        old_server
+            .wait_until_responsive(Duration::from_secs(2))
+            .await
+            .unwrap();
+        let reservation = reserve_echo_route(&old_server, "grid").await;
+        let admission = old_server
+            .commit_reserved_route_closed(reservation)
+            .await
+            .unwrap();
+        let new_server = Arc::new(
+            Server::new_with_identity_and_endpoint(
+                context.endpoint(&new_address).unwrap(),
+                ServerIpcConfig::default(),
+                ServerIdentity {
+                    server_id: "server-new".into(),
+                    server_instance_id: "server-new-instance".into(),
+                },
+            )
+            .unwrap(),
+        );
+        register_echo_route(&new_server, "grid").await;
+        let running_new = new_server.clone();
+        tokio::spawn(async move { running_new.run().await.unwrap() });
+        new_server
+            .wait_until_responsive(Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            register_in_context(
+                state.clone(),
+                serde_json::json!({
+                    "name": "grid",
+                    "server_id": "server-old",
+                    "server_instance_id": "server-old-instance",
+                    "address": old_address,
+                    "max_payload_size": ServerIpcConfig::default().max_payload_size,
+                    "crm_ns": "test.echo",
+                    "crm_name": "Echo",
+                    "crm_ver": "0.1.0",
+                    "abi_hash": TEST_ABI_HASH,
+                    "signature_hash": TEST_SIGNATURE_HASH,
+                }),
+            )
+            .await,
+            StatusCode::CREATED
+        );
+        state.evict_connection("grid");
+        assert_eq!(
+            register_in_context(
+                state.clone(),
+                serde_json::json!({
+                    "name": "grid",
+                    "server_id": "server-new",
+                    "server_instance_id": "server-new-instance",
+                    "address": new_address,
+                    "max_payload_size": ServerIpcConfig::default().max_payload_size,
+                })
+            )
+            .await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            state.local_route("grid").unwrap().server_id.as_deref(),
+            Some("server-old")
+        );
+
+        old_server.open_route_admission(admission).await.unwrap();
+        shutdown_live_server(&old_server).await;
+        shutdown_live_server(&new_server).await;
+    }
+
+    #[tokio::test]
     async fn final_replacement_confirmation_allows_still_dead_owner() {
         let state = test_state();
         let old_address = format!(

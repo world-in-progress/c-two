@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use c2_mem::{BudgetedBuffer, DomainBudget, MemoryReservation};
+use reqwest::StatusCode;
 use tokio::sync::{Notify, mpsc, watch};
 
 use super::HttpError;
@@ -111,15 +113,30 @@ impl HttpResponseStream {
         let mut delete_stop = outcome.clone();
         tokio::spawn(async move {
             tokio::select! {
-                _ = cancel_for_delete.wait() => {},
-                _ = delete_stop.changed() => return,
+                biased;
+                _ = delete_stop.changed() => {},
+                _ = async {
+                    cancel_for_delete.wait().await;
+                    const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+                    let mut retry_delay = Duration::from_millis(100);
+                    let url = format!("{base_url}/_calls/{token}");
+                    loop {
+                        let result = client
+                            .delete(&url)
+                            .timeout(super::http_client::CONTROL_REQUEST_TIMEOUT)
+                            .send()
+                            .await;
+                        // ACK only submits intent. The POST actor remains authoritative.
+                        if result.is_ok_and(|response| {
+                            matches!(response.status(), StatusCode::NO_CONTENT | StatusCode::NOT_FOUND)
+                        }) {
+                            break;
+                        }
+                        tokio::time::sleep(retry_delay).await;
+                        retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
+                    }
+                } => {},
             }
-            // ACK only submits intent. The POST actor remains authoritative.
-            let _ = client
-                .delete(format!("{base_url}/_calls/{token}"))
-                .timeout(super::http_client::CONTROL_REQUEST_TIMEOUT)
-                .send()
-                .await;
         });
         let actor_cancel = cancellation.clone();
         tokio::spawn(async move {
@@ -579,6 +596,128 @@ async fn discard(reader: &mut BodyReader, len: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stream_cancellation_retries_service_unavailable_until_post_ends() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::{Semaphore, oneshot};
+
+        async fn expect_request(socket: &mut TcpStream, request_line: &str) {
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, request_line);
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+        }
+
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (first_delete, first_delete_seen) = oneshot::channel();
+        let (acknowledge, acknowledged) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut post, _) = listener.accept().await.unwrap();
+            expect_request(&mut post, "POST /stream HTTP/1.1\r\n").await;
+            post.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            let deletes = async {
+                let request = format!("DELETE /_calls/{TOKEN} HTTP/1.1\r\n");
+                let (mut first, _) = listener.accept().await.unwrap();
+                expect_request(&mut first, &request).await;
+                first
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                drop(first);
+                first_delete.send(()).unwrap();
+
+                let (mut second, _) = listener.accept().await.unwrap();
+                expect_request(&mut second, &request).await;
+                acknowledged.await.unwrap();
+                second
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            };
+            tokio::pin!(deletes);
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            let mut item = b"11\r\n".to_vec();
+            item.extend_from_slice(&stream_wire::encode_item_begin(0));
+            item.extend_from_slice(b"\r\n");
+            let mut complete_items = 0;
+            loop {
+                tokio::select! {
+                    () = &mut deletes => break,
+                    _ = tick.tick() => {
+                        post.write_all(&item).await.unwrap();
+                        complete_items += 1;
+                    }
+                }
+            }
+            let terminal = stream_wire::encode_terminal(&HttpStreamTerminal {
+                status: HttpStreamStatus::Failed,
+                complete_items: Some(complete_items),
+                error: Some(c2_error::C2Error::new(
+                    c2_error::ErrorCode::CallCancelled,
+                    "stream closed",
+                )),
+            })
+            .unwrap();
+            post.write_all(format!("{:x}\r\n", terminal.len()).as_bytes())
+                .await
+                .unwrap();
+            post.write_all(&terminal).await.unwrap();
+            post.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let client = crate::tls::relay_client_builder(&Default::default())
+                .unwrap()
+                .build()
+                .unwrap();
+            let response = client
+                .post(format!("{base_url}/stream"))
+                .send()
+                .await
+                .unwrap();
+            let slots = Arc::new(Semaphore::new(1));
+            let slot = slots.clone().try_acquire_owned().unwrap();
+            let mut stream = HttpResponseStream::start(
+                response,
+                client,
+                base_url,
+                TOKEN.into(),
+                crate::payload::memory_only_budget(8),
+                8,
+                Box::new(slot),
+                HttpStreamCancellation::new(),
+            );
+            assert!(stream.recv().await.unwrap().is_some());
+            stream.cancel();
+            first_delete_seen.await.unwrap();
+            assert!(stream.try_completion().is_none());
+            assert!(slots.try_acquire().is_err());
+            acknowledge.send(()).unwrap();
+            let outcome = stream.completion_after_cancel().await.unwrap();
+            assert_eq!(outcome.status, HttpStreamStatus::Failed);
+            assert_eq!(
+                outcome.error.unwrap().code,
+                c2_error::ErrorCode::CallCancelled
+            );
+            assert!(slots.try_acquire().is_ok());
+            server.await.unwrap();
+        })
+        .await
+        .expect("stream still active after the first DELETE failed");
+    }
 
     #[test]
     fn item_published_after_empty_is_delivered_before_its_terminal() {

@@ -21,6 +21,9 @@ pub(crate) mod fault {
         SocketPermissions,
         SocketPermissionsWithDuplicate,
         LeaseAfterLock,
+        GateAfterLock,
+        ReapAfterLeaseLock,
+        ReapAfterLeaseLockThenFinalStat,
         LeaseAfterReplacement,
         LeaseAfterGateReplacement,
         /// Permission failure after replacement must preserve the foreign entry.

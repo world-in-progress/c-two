@@ -1017,28 +1017,35 @@ impl<'a> RouteAuthority<'a> {
             Ok(()) => {
                 let identity_matches = client.server_id() == Some(replacement.server_id.as_str())
                     && client.server_instance_id() == Some(replacement.server_instance_id.as_str());
-                let route_matches = identity_matches
-                    && client
-                        .route_contract(&replacement.route_name)
-                        .is_some_and(|contract| {
-                            contract.route_name == replacement.route_name
-                                && contract.crm_ns == replacement.crm_ns
-                                && contract.crm_name == replacement.crm_name
-                                && contract.crm_ver == replacement.crm_ver
-                                && contract.abi_hash == replacement.abi_hash
-                                && contract.signature_hash == replacement.signature_hash
-                        });
+                if !identity_matches {
+                    return OwnerProbe::RouteMissing;
+                }
+                let expected = ExpectedRouteContract {
+                    route_name: replacement.route_name.clone(),
+                    crm_ns: replacement.crm_ns.clone(),
+                    crm_name: replacement.crm_name.clone(),
+                    crm_ver: replacement.crm_ver.clone(),
+                    abi_hash: replacement.abi_hash.clone(),
+                    signature_hash: replacement.signature_hash.clone(),
+                };
+                let route_probe = client.attest_route_for_registration(&expected).await;
                 drop(client);
-
-                if !route_matches {
-                    OwnerProbe::RouteMissing
-                } else if self
-                    .state
-                    .matches_owner_token(&replacement.route_name, &replacement.token)
-                {
-                    OwnerProbe::Alive
-                } else {
-                    OwnerProbe::Stale
+                match route_probe {
+                    Ok(_) => {
+                        if self
+                            .state
+                            .matches_owner_token(&replacement.route_name, &replacement.token)
+                        {
+                            OwnerProbe::Alive
+                        } else {
+                            OwnerProbe::Stale
+                        }
+                    }
+                    Err(c2_ipc::IpcError::RouteNotFound(_))
+                    | Err(c2_ipc::IpcError::RouteRemoved { .. })
+                    | Err(c2_ipc::IpcError::RouteClosed { .. })
+                    | Err(c2_ipc::IpcError::ContractMismatch(_)) => OwnerProbe::RouteMissing,
+                    Err(_) => OwnerProbe::Stale,
                 }
             }
             Err(_) => OwnerProbe::Dead,

@@ -114,6 +114,8 @@ C2MemFfiStatus c2_mem_ffi_client_domain_stats(const C2MemFfiClientDomain *domain
  * prepare/close complete asynchronously. The nullable prepare timeout is an
  * operation budget in milliseconds, capped by explicit connectTimeoutMs; zero
  * expires immediately. NULL retains the endpoint's connection budget.
+ * Concurrent preparations share IPC acquisition. Each waits within its own
+ * budget, and expiry does not stop another preparation or its connection.
  * Deactivate stops new calls only. */
 C2MemFfiStatus c2_mem_ffi_endpoint_context_new(const C2MemFfiClientDomain *domain, const char *address, const char *options_json, C2MemFfiEndpointContext **out, C2MemFfiError **error);
 C2MemFfiStatus c2_mem_ffi_endpoint_context_prepare(const C2MemFfiEndpointContext *endpoint, const char *route, const char *contract_json, const uint64_t *timeout_millis, C2MemFfiComplete complete, void *user);
@@ -148,7 +150,8 @@ C2MemFfiStatus c2_mem_ffi_call_charge_input(const C2MemFfiCall *call, uint64_t n
 /* On success, dispatch returns JSON with the original call's selected target:
  * {path,serverId,serverInstanceId,connectionId}. IPC identity fields are NULL
  * in JSON for HTTP. connectionId, when present, is decimal text.
- * A failed call retains its original typed error; no target replaces it. */
+ * A failed call retains its original typed error. If Core settles before
+ * expiry, dispatch and next wait for that outcome to be published. */
 C2MemFfiStatus c2_mem_ffi_call_dispatch(const C2MemFfiCall *call, const uint8_t *data, size_t len, C2MemFfiComplete complete, void *user);
 C2MemFfiStatus c2_mem_ffi_call_next(const C2MemFfiCall *call, C2MemFfiComplete complete, void *user);
 C2MemFfiStatus c2_mem_ffi_call_cancel(const C2MemFfiCall *call);

@@ -3,7 +3,9 @@ package io.ctwo;
 import io.ctwo.internal.NativeCalls;
 import io.ctwo.internal.NativeHandle;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongFunction;
 
 /** A Core server-stream receiver. Each decoded item owns its local bytes. */
@@ -11,6 +13,7 @@ public final class ResponseStream<T> implements AutoCloseable {
     private final NativeHandle handle;
     private final LongFunction<T> decode;
     private final LongFunction<Held<T>> decodeHeld;
+    private final AtomicBoolean closeRequested = new AtomicBoolean();
 
     ResponseStream(long id, LongFunction<T> decode, LongFunction<Held<T>> decodeHeld) {
         handle = new NativeHandle(id);
@@ -19,31 +22,43 @@ public final class ResponseStream<T> implements AutoCloseable {
     }
 
     public Optional<T> nextItem() {
-        long item = NativeCalls.streamNext(handle.id(), false);
-        return item == 0 ? Optional.empty() : Optional.of(decode.apply(item));
+        return next(false, decode);
     }
 
     public Optional<Held<T>> nextItemHeld() {
-        long item = NativeCalls.streamNext(handle.id(), true);
-        return item == 0 ? Optional.empty() : Optional.of(decodeHeld.apply(item));
+        return next(true, decodeHeld);
+    }
+
+    private <V> Optional<V> next(boolean held, LongFunction<V> decoder) {
+        long stream = handle.id();
+        long item = NativeCalls.streamNext(stream, held);
+        return item == 0 ? Optional.empty() : Optional.of(Client.decodeDelivery(item, decoder,
+                () -> NativeCalls.streamCheckDeadline(stream), () -> NativeCalls.streamCancel(stream)));
     }
 
     public void cancel() { NativeCalls.streamCancel(handle.id()); }
 
+    /** Submit cancellation and observe the terminal receipt for up to 30 seconds. */
     public StreamCloseReceipt closeReceipt() {
-        return NativeCalls.streamClose(handle.id(), -1, 0);
+        return NativeCalls.streamClose(handle.id(), NativeCalls.CLOSE_DEFAULT, 0);
     }
 
     public StreamCloseReceipt closeReceipt(Duration timeout) {
+        Objects.requireNonNull(timeout);
         if (timeout.isNegative()) {
             throw new IllegalArgumentException("Negative close timeout");
         }
         return NativeCalls.streamClose(handle.id(), timeout.getSeconds(), timeout.getNano());
     }
 
+    /** Submit cancellation and wait without a limit for the terminal receipt. */
+    public StreamCloseReceipt closeReceiptUnbounded() {
+        return NativeCalls.streamClose(handle.id(), NativeCalls.CLOSE_UNBOUNDED, 0);
+    }
+
     @Override
     public void close() {
-        if (!handle.isClosed()) {
+        if (closeRequested.compareAndSet(false, true)) {
             try (handle) {
                 closeReceipt();
             }

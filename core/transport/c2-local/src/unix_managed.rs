@@ -33,6 +33,7 @@ use crate::{
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, ReadDir};
 use std::io::{self, Write};
+use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
@@ -355,18 +356,29 @@ fn directory_error(error: io::Error, create: bool) -> NamespaceError {
 /// A verified managed namespace with the fixed coordinator gate held.
 pub(crate) struct ManagedNamespace {
     directories: NamespaceDirectories,
-    gate: File,
+    gate: FlockGuard,
 }
 
-impl Drop for ManagedNamespace {
+/// Releases an OFD flock even if a fork or dup keeps another descriptor open.
+struct FlockGuard(File);
+
+impl Deref for FlockGuard {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for FlockGuard {
     fn drop(&mut self) {
         if c2_config::is_forked_child() {
             return;
         }
-        // Release the coordinator lock before the descriptor closes so an
-        // inherited duplicate cannot keep the namespace locked.
+        // Closing this descriptor alone cannot release a flock while a
+        // duplicate still refers to the same open file description.
         unsafe {
-            libc::flock(self.gate.as_raw_fd(), libc::LOCK_UN);
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
         }
     }
 }
@@ -408,8 +420,14 @@ impl ManagedNamespace {
             return Err(NamespaceError::Absent);
         }
 
-        let gate = open_gate(&directory, create && marker_stat.is_none())?;
-        lock_gate(&gate, operation)?;
+        let gate = lock_gate(
+            open_gate(&directory, create && marker_stat.is_none())?,
+            operation,
+        )?;
+        #[cfg(test)]
+        if crate::unix_common::fault::take_if(crate::unix_common::fault::Failure::GateAfterLock) {
+            crate::unix_common::fault::retain_duplicate(&gate);
+        }
         if !gate_entry_is_current(&directory, &gate) {
             return Err(NamespaceError::Unverified(
                 EndpointUnverifiedReason::CoordinatorReplaced,
@@ -522,9 +540,9 @@ fn verify_gate_file(file: &File) -> Result<(), NamespaceError> {
     Ok(())
 }
 
-fn lock_gate(gate: &File, operation: libc::c_int) -> Result<(), NamespaceError> {
+fn lock_gate(gate: File, operation: libc::c_int) -> Result<FlockGuard, NamespaceError> {
     if unsafe { libc::flock(gate.as_raw_fd(), operation) } == 0 {
-        return Ok(());
+        return Ok(FlockGuard(gate));
     }
     let error = io::Error::last_os_error();
     if error.kind() == io::ErrorKind::WouldBlock {
@@ -1619,12 +1637,26 @@ fn reap_locked(
         Ok(stat) => stat,
         Err(error) => return namespace_reap_error(error),
     };
-    if let Err(error) = try_lock_lease(&lease) {
-        return if error.kind() == io::ErrorKind::WouldBlock {
-            EndpointReapResult::Busy
-        } else {
-            EndpointReapResult::IoError(error)
-        };
+    let lease = match try_lock_lease(&lease) {
+        Ok(()) => FlockGuard(lease),
+        Err(error) => {
+            return if error.kind() == io::ErrorKind::WouldBlock {
+                EndpointReapResult::Busy
+            } else {
+                EndpointReapResult::IoError(error)
+            };
+        }
+    };
+    #[cfg(test)]
+    if crate::unix_common::fault::take_if(crate::unix_common::fault::Failure::ReapAfterLeaseLock) {
+        crate::unix_common::fault::retain_duplicate(&lease);
+    }
+    #[cfg(test)]
+    if crate::unix_common::fault::take_if(
+        crate::unix_common::fault::Failure::ReapAfterLeaseLockThenFinalStat,
+    ) {
+        crate::unix_common::fault::retain_duplicate(&lease);
+        crate::unix_common::fault::inject(crate::unix_common::fault::Failure::FinalLeaseStat);
     }
     let record = match read_record(&lease) {
         Ok(Some(record)) => record,

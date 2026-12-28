@@ -10,6 +10,7 @@ import io.fastdb.payload.CompiledSpec;
 import io.fastdb.payload.FastDbException;
 import io.fastdb.payload.Payload;
 import java.util.Objects;
+import java.util.function.LongFunction;
 
 /** A Core route-bound client with immutable default call options. */
 public final class Client implements AutoCloseable {
@@ -95,6 +96,37 @@ public final class Client implements AutoCloseable {
 
     private static C2Exception decodeFailure(FastDbException failure) {
         return NativeCalls.decodeFailure(failure);
+    }
+
+    static <T> T decodeDelivery(long id, LongFunction<T> decode, Runnable checkDeadline,
+                                Runnable cancelOnDecodeFailure) {
+        T value;
+        try {
+            value = decode.apply(id);
+        } catch (RuntimeException | Error failure) {
+            checkDeadline.run();
+            if (cancelOnDecodeFailure != null) {
+                try {
+                    cancelOnDecodeFailure.run();
+                } catch (RuntimeException | Error cancellationFailure) {
+                    failure.addSuppressed(cancellationFailure);
+                }
+            }
+            throw failure;
+        }
+        try {
+            checkDeadline.run();
+        } catch (RuntimeException | Error failure) {
+            if (value instanceof AutoCloseable owner) {
+                try {
+                    owner.close();
+                } catch (Exception | Error releaseFailure) {
+                    failure.addSuppressed(releaseFailure);
+                }
+            }
+            throw failure;
+        }
+        return value;
     }
 
     @Override
