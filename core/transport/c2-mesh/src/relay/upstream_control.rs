@@ -8,7 +8,7 @@ use crate::relay::state::RelayState;
 use crate::relay::types::{RouteEntry, UpstreamEndpointKey};
 
 const CONTROL_RETRY_DELAY: Duration = Duration::from_secs(1);
-const CONTROL_OBSERVE_INTERVAL: Duration = Duration::from_millis(50);
+const CONTROL_OBSERVE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) type UpstreamOwnerKey = UpstreamEndpointKey;
 
@@ -58,28 +58,18 @@ async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token:
 
         let endpoint = match state.endpoint_context().endpoint(key.address()) {
             Ok(endpoint) => endpoint,
-            Err(error) => {
-                state.set_upstream_watch_status(
-                    &key,
-                    &token,
-                    Some(format!("control watch endpoint invalid: {error}")),
-                );
+            Err(_) => {
                 tokio::time::sleep(CONTROL_RETRY_DELAY).await;
                 continue;
             }
         };
         let mut client = match state.clients.manage(|| IpcClient::with_endpoint(endpoint)) {
             Ok(client) => client,
-            Err(error) => {
+            Err(_) => {
                 if state.clients.is_closed() {
                     state.clear_upstream_control_if_matches(&key, &token);
                     return;
                 }
-                state.set_upstream_watch_status(
-                    &key,
-                    &token,
-                    Some(format!("control watch client unavailable: {error}")),
-                );
                 tokio::time::sleep(CONTROL_RETRY_DELAY).await;
                 continue;
             }
@@ -87,16 +77,12 @@ async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token:
         match client.connect().await {
             Ok(()) => {}
             Err(err) => {
+                state.with_route_table(|table| table.wake_upstream_intents_for_owner(&key));
                 eprintln!(
                     "[relay] Upstream control watch connect failed: server_id={} server_instance_id={} address={} error={err}",
                     key.server_id(),
                     key.server_instance_id(),
                     key.address()
-                );
-                state.set_upstream_watch_status(
-                    &key,
-                    &token,
-                    Some(format!("control watch connect failed: {err}")),
                 );
                 tokio::time::sleep(CONTROL_RETRY_DELAY).await;
                 continue;
@@ -122,7 +108,6 @@ async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token:
             tokio::time::sleep(CONTROL_RETRY_DELAY).await;
             continue;
         }
-        state.set_upstream_watch_status(&key, &token, None);
 
         loop {
             if state.clear_upstream_control_if_idle_and_matches(&key, &token) {
@@ -137,16 +122,12 @@ async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token:
             }
 
             if !client.is_connected() {
+                state.with_route_table(|table| table.wake_upstream_intents_for_owner(&key));
                 eprintln!(
                     "[relay] Upstream control watch disconnected: server_id={} server_instance_id={} address={}",
                     key.server_id(),
                     key.server_instance_id(),
                     key.address()
-                );
-                state.set_upstream_watch_status(
-                    &key,
-                    &token,
-                    Some("control watch disconnected".into()),
                 );
                 break;
             }
@@ -532,18 +513,23 @@ mod tests {
         async fn observe_transport_failure(&self) {
             // The server is not listening yet: the real control connection
             // fails in this test's endpoint namespace, without an admission seam.
-            self.state.start_upstream_control(&self.entry);
-            wait_for_watch(|| {
-                self.state
-                    .upstream_control_watch_unavailable_for_route(&self.entry)
-                    .is_some()
-            })
-            .await;
-            let reason = self
+            let target = crate::relay::UpstreamTarget::new(
+                self.state.endpoint_context(),
+                self.entry.name.clone(),
+                self.entry.server_id.clone().unwrap(),
+                self.endpoint.address(),
+            )
+            .unwrap();
+            let [intent]: [_; 1] = self
                 .state
-                .upstream_control_watch_unavailable_for_route(&self.entry)
-                .unwrap();
-            assert!(reason.contains("control watch connect failed"), "{reason}");
+                .with_route_table_mut(|table| table.install_upstream_intents(&[target]))
+                .unwrap()
+                .try_into()
+                .unwrap_or_else(|_| panic!("expected one upstream intent"));
+            self.state.start_upstream_control(&self.entry);
+            tokio::time::timeout(STEP, intent.changed.notified())
+                .await
+                .expect("failed IPC connection did not wake the upstream intent");
             assert_eq!(self.state.controls_snapshot_for_test(), (false, 1));
             assert!(self.state.local_route(ROUTE_NAME).is_some());
             assert!(
@@ -608,12 +594,6 @@ mod tests {
             wait_for_watch(|| fixture.state.controls_snapshot_for_test() == (false, 0)).await;
             assert!(fixture.state.clients.is_closed());
             assert!(fixture.state.local_route(ROUTE_NAME).is_some());
-            assert!(
-                fixture
-                    .state
-                    .upstream_control_watch_unavailable_for_route(&fixture.entry)
-                    .is_none()
-            );
         })
         .catch_unwind()
         .await;
@@ -624,20 +604,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_acquire_succeeds_with_transport_watch_unavailable() {
+    async fn live_acquire_succeeds_without_control_watch() {
         let mut fixture = WatchFixture::new().await;
         let result = std::panic::AssertUnwindSafe(async {
             fixture.observe_transport_failure().await;
-            // Stop the failed observer before bringing up the owner. Its real
-            // transport-error record remains, independent of the stopped task.
+            // Stop the observer before bringing up the owner.
             fixture.state.stop_upstream_controls().await;
             fixture.start_server().await;
-            assert!(
-                fixture
-                    .state
-                    .upstream_control_watch_unavailable_for_route(&fixture.entry)
-                    .is_some()
-            );
             let (lease, binding, _) = tokio::time::timeout(
                 STEP,
                 fixture.state.acquire_upstream_for_route(&fixture.entry),
@@ -656,12 +629,6 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(reply.into_owned_bytes().unwrap(), b"echo");
-            assert!(
-                fixture
-                    .state
-                    .upstream_control_watch_unavailable_for_route(&fixture.entry)
-                    .is_some()
-            );
             assert!(fixture.state.local_route(ROUTE_NAME).is_some());
         })
         .catch_unwind()
@@ -678,14 +645,6 @@ mod tests {
         let result = std::panic::AssertUnwindSafe(async {
             fixture.observe_transport_failure().await;
             fixture.start_server().await;
-            wait_for_watch(|| {
-                fixture.state.controls_snapshot_for_test() == (false, 1)
-                    && fixture
-                        .state
-                        .upstream_control_watch_unavailable_for_route(&fixture.entry)
-                        .is_none()
-            })
-            .await;
             assert!(fixture.server.unregister_route(ROUTE_NAME).await);
             wait_for_watch(|| {
                 fixture.state.local_route(ROUTE_NAME).is_none()
@@ -697,12 +656,6 @@ mod tests {
                     .state
                     .with_route_table(|rt| rt.list_tombstones().len()),
                 1
-            );
-            assert!(
-                fixture
-                    .state
-                    .upstream_control_watch_unavailable_for_route(&fixture.entry)
-                    .is_none()
             );
         })
         .catch_unwind()

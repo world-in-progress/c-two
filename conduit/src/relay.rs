@@ -6,7 +6,9 @@ use anyhow::{Result, anyhow};
 use c2_config::{
     ConfigResolver, ConfigSources, DomainLimitsOverrides, EnvCatalog, LocalEndpointOptions,
 };
-use c2_mesh::relay::{RELAY_ENV_KEYS, RelayConfigOverrides, RelayServer, resolve_relay_server};
+use c2_mesh::relay::{
+    RELAY_ENV_KEYS, RelayConfigOverrides, RelayServer, UpstreamTargets, resolve_relay_server,
+};
 use clap::Args;
 
 #[derive(Args)]
@@ -66,7 +68,7 @@ pub struct RelayArgs {
     #[arg(long)]
     pub insecure_plaintext: bool,
 
-    /// Pre-register an upstream CRM as NAME=SERVER_ID@ADDRESS. Repeatable.
+    /// Supervise an upstream CRM as NAME=SERVER_ID@ADDRESS. Repeatable.
     #[arg(long = "upstream", short = 'u', value_parser = parse_upstream)]
     pub upstreams: Vec<(String, String, String)>,
 
@@ -126,15 +128,6 @@ pub fn parse_upstream(value: &str) -> Result<(String, String, String), String> {
             "Invalid upstream {value:?}. Expected NAME=SERVER_ID@ADDRESS"
         ));
     };
-    let name = name.trim();
-    let address = address.trim();
-    if name.is_empty() {
-        return Err("Upstream name cannot be empty".to_string());
-    }
-    c2_config::validate_server_id(server_id).map_err(|reason| format!("Upstream {reason}"))?;
-    if address.is_empty() {
-        return Err("Upstream address cannot be empty".to_string());
-    }
     Ok((name.to_string(), server_id.to_string(), address.to_string()))
 }
 
@@ -180,6 +173,8 @@ pub fn run(args: RelayArgs) -> Result<()> {
         },
         &catalog,
     )?;
+
+    let upstreams = UpstreamTargets::new(&context, args.upstreams).map_err(anyhow::Error::msg)?;
 
     if args.dry_run {
         let limits = config.domain_limits;
@@ -260,8 +255,13 @@ pub fn run(args: RelayArgs) -> Result<()> {
         for seed in &config.seeds {
             println!("seed={seed}");
         }
-        for (name, server_id, address) in &args.upstreams {
-            println!("upstream={name} server_id={server_id} address={address}");
+        for upstream in upstreams.iter() {
+            println!(
+                "upstream={} server_id={} address={}",
+                upstream.name(),
+                upstream.server_id(),
+                upstream.address()
+            );
         }
         return Ok(());
     }
@@ -275,11 +275,9 @@ pub fn run(args: RelayArgs) -> Result<()> {
 
     let mut relay = RelayServer::start_resolved(config, context)
         .map_err(|e| anyhow!("failed to start relay: {e}"))?;
-    for (name, server_id, address) in args.upstreams {
-        relay
-            .register_upstream(&name, &server_id, &address)
-            .map_err(|e| anyhow!("failed to register upstream {name:?}: {e}"))?;
-    }
+    relay
+        .start_upstream_intents(upstreams)
+        .map_err(|error| anyhow!("failed to start upstream intents: {error}"))?;
 
     println!("C-Two relay listening at http://{}", relay.local_addr());
     if let Some(addr) = relay.edge_local_addr() {

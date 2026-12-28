@@ -654,8 +654,8 @@ class TestRelayControlPlane:
                 rejected = http.post(
                     f'{relay_url}/_unregister', json={**scope, key: value},
                 )
-                assert rejected.status_code == 202, rejected.text
-                assert rejected.json()['status'] == 'superseded'
+                assert rejected.status_code == 204, rejected.text
+                assert rejected.content == b''
                 assert _registration_scope(http, relay_url, 'hello', route_scope_attestor_binary) == scope
             incomplete = http.post(
                 f'{relay_url}/_unregister',
@@ -684,8 +684,8 @@ class TestRelayControlPlane:
             assert resp.status_code == 404
             assert resp.json()['code'] == 701
 
-    def test_unregister_missing_404(self, start_c4_relay):
-        """POST /_unregister for unknown name returns 404."""
+    def test_unregister_missing_204(self, start_c4_relay):
+        """POST /_unregister for unknown name returns 204."""
         relay = start_c4_relay()
         relay_url = relay.url
 
@@ -698,7 +698,8 @@ class TestRelayControlPlane:
                     'route_uid': 'missing-route',
                 },
             )
-            assert resp.status_code == 404
+            assert resp.status_code == 204
+            assert resp.content == b''
 
     def test_health_shows_registered_routes(self, start_c4_relay):
         """GET /health lists all registered route names."""

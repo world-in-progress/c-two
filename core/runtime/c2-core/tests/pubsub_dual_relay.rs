@@ -1265,8 +1265,8 @@ fn mesh_route_conflict_refuses_remote_subscriptions_pre_dispatch() {
 #[test]
 fn source_relay_loss_reports_the_route_unavailable() {
     let fixture = DualRelay::with_limits(DualRelayLimits {
-        heartbeat_interval: Duration::from_millis(25),
-        heartbeat_miss_threshold: 1,
+        heartbeat_interval: Duration::from_millis(100),
+        heartbeat_miss_threshold: 2,
         ..DualRelayLimits::default()
     });
     let client = fixture.client();

@@ -606,3 +606,41 @@ fn relay_rejects_invalid_control_timeouts() {
             );
     }
 }
+
+#[test]
+fn upstream_static_errors_precede_listener_binding_and_match_dry_run() {
+    // Holding the requested port distinguishes validation before binding from
+    // validation after the live listener would have been opened.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = occupied.local_addr().unwrap().to_string();
+    for (options, message) in [
+        (
+            vec!["grid\nworker=worker@ipc://worker"],
+            "control-character-free",
+        ),
+        (vec!["grid=bad/id@ipc://worker"], "path separators"),
+        (vec!["grid=worker@http://worker"], "invalid IPC address"),
+        (vec!["grid=worker@ipc://../worker"], "Invalid --upstream"),
+        (
+            vec!["grid=worker@ipc://worker", "grid=other@ipc://other"],
+            "Duplicate --upstream",
+        ),
+    ] {
+        for dry_run in [false, true] {
+            let mut command = isolated_relay_command();
+            command.args(["relay", "--bind", &address]);
+            for upstream in &options {
+                command.args(["--upstream", upstream]);
+            }
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            command
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(message))
+                .stderr(predicate::str::contains("Failed to bind").not())
+                .stdout(predicate::str::contains("C-Two relay listening").not());
+        }
+    }
+}

@@ -1,7 +1,7 @@
 //! Private iroh relay for address discovery and encrypted packet forwarding.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
@@ -14,9 +14,10 @@ pub(crate) use config::valid_token;
 pub use config::{
     BRIDGE_ENV_KEYS, BridgeConfig, BridgeConfigOverrides, DEFAULT_BRIDGE_QUIC_PORT, resolve_bridge,
 };
+use iroh::EndpointId;
 use iroh_relay::server::{
-    Access, AccessControl, CertConfig, ClientRequest, QuicConfig, RelayConfig, Server,
-    ServerConfig, TlsConfig,
+    Access, AccessControl, CertConfig, ClientRequest, ConnectionId, QuicConfig, RelayConfig,
+    Server, ServerConfig, TlsConfig,
 };
 use parking_lot::Mutex;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -51,6 +52,7 @@ impl AuthWarnLimiter {
 struct BridgeAccessControl {
     token_digest: [u8; 32],
     auth_warnings: Mutex<AuthWarnLimiter>,
+    active_sessions: Mutex<HashMap<(EndpointId, ConnectionId), Instant>>,
 }
 
 impl std::fmt::Debug for BridgeAccessControl {
@@ -62,6 +64,8 @@ impl std::fmt::Debug for BridgeAccessControl {
 
 impl AccessControl for BridgeAccessControl {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
+        let endpoint_id = request.endpoint_id();
+        let connection_id = request.connection_id();
         let reason = match request.auth_token() {
             Some(token)
                 if constant_time_eq(
@@ -69,6 +73,10 @@ impl AccessControl for BridgeAccessControl {
                     &self.token_digest,
                 ) =>
             {
+                self.active_sessions
+                    .lock()
+                    .insert((endpoint_id, connection_id), Instant::now());
+                tracing::info!(%endpoint_id, %connection_id, "bridge connection allowed");
                 return Access::Allow;
             }
             Some(_) => "invalid bridge token",
@@ -76,11 +84,20 @@ impl AccessControl for BridgeAccessControl {
         };
         let warning = self.auth_warnings.lock().record(Instant::now());
         if let Some(suppressed) = warning {
-            tracing::warn!(reason, suppressed, "bridge connection denied");
+            tracing::warn!(%endpoint_id, %connection_id, reason, suppressed, "bridge connection denied");
         }
         Access::Deny {
             reason: Some(reason.into()),
         }
+    }
+
+    fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId) {
+        let started = self
+            .active_sessions
+            .lock()
+            .remove(&(endpoint_id, connection_id));
+        let duration_ms = started.map(|started| started.elapsed().as_millis());
+        tracing::info!(%endpoint_id, %connection_id, duration_ms, "bridge connection disconnected");
     }
 }
 
@@ -158,6 +175,7 @@ impl BridgeServer {
         relay.access = Arc::new(BridgeAccessControl {
             token_digest,
             auth_warnings: Mutex::default(),
+            active_sessions: Mutex::default(),
         });
         let mut cfg = ServerConfig::default();
         cfg.relay = Some(relay);
@@ -252,13 +270,70 @@ mod tests {
     use super::*;
     use crate::relay::RelayBridgeSpec;
     use c2_config::RelayTlsTrust;
-    use futures::StreamExt;
-    use iroh::{
-        Endpoint, NetReportConfig, RelayMode, Watcher,
-        endpoint::{PortmapperConfig, presets},
+    use iroh::{RelayUrl, SecretKey, dns::DnsResolver};
+    use iroh_relay::{
+        client::{ClientBuilder, ConnectError},
+        protos::handshake,
+        tls::{CaTlsConfig, default_provider},
     };
-    use iroh_relay::tls::CaTlsConfig;
     use tokio::time::timeout;
+    use tracing::{
+        Event, Level, Metadata, Subscriber,
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+    };
+
+    struct BridgeAudit {
+        _guard: tracing::dispatcher::DefaultGuard,
+        events: tokio::sync::mpsc::UnboundedReceiver<(Level, String)>,
+    }
+
+    impl BridgeAudit {
+        fn capture() -> Self {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Self {
+                _guard: tracing::subscriber::set_default(AuditSubscriber(tx)),
+                events: rx,
+            }
+        }
+
+        async fn next(&mut self) -> (Level, String) {
+            timeout(Duration::from_secs(10), self.events.recv())
+                .await
+                .expect("expected a bridge audit event")
+                .unwrap()
+        }
+    }
+
+    struct AuditSubscriber(tokio::sync::mpsc::UnboundedSender<(Level, String)>);
+
+    impl Subscriber for AuditSubscriber {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.is_event() && metadata.target() == "c2_mesh::bridge"
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            unreachable!("the audit subscriber only enables events")
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            struct Fields(String);
+            impl Visit for Fields {
+                fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                    use std::fmt::Write;
+                    write!(self.0, "{}={value:?} ", field.name()).unwrap();
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            let _ = self.0.send((*event.metadata().level(), fields.0));
+        }
+    }
 
     fn bridge_config(parent: &Path) -> BridgeConfig {
         BridgeConfig {
@@ -278,6 +353,60 @@ mod tests {
         assert_eq!(limiter.record(now + Duration::from_millis(4999)), None);
         assert_eq!(limiter.record(now + Duration::from_secs(5)), Some(2));
         assert_eq!(limiter.record(now + Duration::from_secs(10)), Some(0));
+    }
+
+    #[tokio::test]
+    async fn bridge_denial_audit_reports_suppressed_attempts_without_request_secrets() {
+        let mut audit = BridgeAudit::capture();
+        let access = BridgeAccessControl {
+            token_digest: Sha256::digest(b"configured-bridge-secret").into(),
+            auth_warnings: Mutex::default(),
+            active_sessions: Mutex::default(),
+        };
+        let endpoint_id = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let request = ClientRequest::new(
+            endpoint_id,
+            iroh_relay::http::ProtocolVersion::OLDEST,
+            hyper::Request::builder()
+                .uri("/relay?token=uri-secret")
+                .header("authorization", "Bearer rejected-bridge-secret")
+                .header("x-sensitive", "header-secret")
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0,
+        );
+        assert!(matches!(
+            access.on_connect(&request).await,
+            Access::Deny { .. }
+        ));
+        let (level, first) = audit.next().await;
+        assert_eq!(level, Level::WARN);
+        assert!(first.contains("suppressed=0 "));
+        for _ in 0..2 {
+            assert!(matches!(
+                access.on_connect(&request).await,
+                Access::Deny { .. }
+            ));
+        }
+        assert!(audit.events.try_recv().is_err());
+
+        access.auth_warnings.lock().last_warning = Some(Instant::now() - AUTH_WARN_INTERVAL);
+        assert!(matches!(
+            access.on_connect(&request).await,
+            Access::Deny { .. }
+        ));
+        let (level, aggregated) = audit.next().await;
+        assert_eq!(level, Level::WARN);
+        assert!(aggregated.contains("suppressed=2 "));
+        for event in [first, aggregated] {
+            assert!(event.contains("bridge connection denied"));
+            assert!(event.contains(&format!("endpoint_id={endpoint_id} ")));
+            assert!(event.contains(&format!("connection_id={} ", request.connection_id())));
+            assert!(event.contains("invalid bridge token"));
+            assert!(!event.contains("secret"));
+        }
+        assert!(access.active_sessions.lock().is_empty());
     }
 
     #[tokio::test]
@@ -343,7 +472,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bridge_audits_admission_and_disconnect_over_pinned_tls() {
+        let mut audit = BridgeAudit::capture();
+        let parent = tempfile::tempdir().unwrap();
+        let bridge = BridgeServer::start(bridge_config(parent.path()))
+            .await
+            .unwrap();
+        let spec = RelayBridgeSpec::parse(&bridge.bridge_url_template()).unwrap();
+        let expected_pin = spec.cert_sha256().unwrap();
+        let token = bridge.read_token_for_test();
+        let relay_url: RelayUrl = spec.base_url().parse().unwrap();
+        let tls_config = CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider| {
+            c2_http::tls::relay_server_cert_verifier(
+                &RelayTlsTrust::CertSha256(expected_pin),
+                provider,
+            )
+            .map_err(std::io::Error::other)
+        }))
+        .client_config(default_provider())
+        .unwrap();
+        let secret = SecretKey::from_bytes(&[1; 32]);
+        let endpoint_id = secret.public();
+        let builder = || {
+            ClientBuilder::new(relay_url.clone(), secret.clone(), DnsResolver::new())
+                .tls_client_config(tls_config.clone())
+        };
+
+        let wrong_token = "wrong-bridge-token-for-audit-test";
+        let reject = |result, reason| {
+            assert!(matches!(
+                result,
+                Err(ConnectError::Handshake {
+                    source: handshake::Error::ServerDeniedAuth { reason: actual, .. },
+                    ..
+                }) if actual == reason
+            ));
+        };
+        let invalid = builder().auth_token(wrong_token);
+        reject(
+            timeout(Duration::from_secs(10), invalid.connect())
+                .await
+                .unwrap(),
+            "invalid bridge token",
+        );
+        let (level, denied) = audit.next().await;
+        assert_eq!(level, Level::WARN);
+        assert!(denied.contains("bridge connection denied"));
+        assert!(denied.contains(&format!("endpoint_id={endpoint_id} ")));
+        assert!(denied.contains("connection_id="));
+        assert!(denied.contains("invalid bridge token"));
+        assert!(denied.contains("suppressed=0 "));
+
+        let authorized = builder().auth_token(token.clone());
+        let connection = timeout(Duration::from_secs(10), authorized.connect())
+            .await
+            .unwrap()
+            .unwrap();
+        let (level, allowed) = audit.next().await;
+        assert_eq!(level, Level::INFO);
+        assert!(allowed.contains("bridge connection allowed"));
+        assert!(allowed.contains(&format!("endpoint_id={endpoint_id} ")));
+        let connection_id = allowed
+            .split_whitespace()
+            .find(|field| field.starts_with("connection_id="))
+            .unwrap();
+
+        let connected_for = Duration::from_millis(20);
+        tokio::time::sleep(connected_for).await;
+        drop(connection);
+        let (level, disconnected) = audit.next().await;
+        assert_eq!(level, Level::INFO);
+        assert!(disconnected.contains("bridge connection disconnected"));
+        assert!(disconnected.contains(&format!("endpoint_id={endpoint_id} ")));
+        assert!(disconnected.contains(&format!("{connection_id} ")));
+        let duration_ms: u128 = disconnected
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("duration_ms="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(duration_ms >= connected_for.as_millis());
+
+        for event in [denied, allowed, disconnected] {
+            assert!(!event.contains(&token));
+            assert!(!event.contains(wrong_token));
+        }
+        reject(
+            timeout(Duration::from_secs(10), builder().connect())
+                .await
+                .unwrap(),
+            "missing bridge token",
+        );
+        bridge.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn bridge_accepts_only_its_token_over_pinned_tls() {
+        use futures::StreamExt;
+        use iroh::{
+            Endpoint, NetReportConfig, RelayMode, Watcher,
+            endpoint::{PortmapperConfig, presets},
+        };
+
         let parent = tempfile::tempdir().unwrap();
         let bridge = BridgeServer::start(bridge_config(parent.path()))
             .await

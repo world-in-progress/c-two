@@ -651,7 +651,6 @@ async fn compressed_iroh_responses_reject_length_bombs_and_truncated_frames() {
             client,
             c2_config::LocalEndpointContext::default_for_platform().unwrap(),
             DomainBudget::from_limits(&cfg.domain_limits),
-            c2_config::IDLE_CONNECTION_TIMEOUT,
         )
         .unwrap(),
     );

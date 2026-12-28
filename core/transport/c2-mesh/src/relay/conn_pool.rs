@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::pin::pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use c2_ipc::IpcClient;
 use parking_lot::Mutex;
@@ -42,9 +42,6 @@ struct UpstreamSlot {
     key: UpstreamEndpointKey,
     inner: Mutex<SlotInner>,
     notify: Notify,
-    // Unit tests can exercise pool transitions without opening an IPC stream.
-    #[cfg(test)]
-    test_assume_connected: bool,
 }
 
 struct SlotInner {
@@ -53,11 +50,7 @@ struct SlotInner {
     active_requests: usize,
     state: SlotState,
     reconnect_attempt: Option<Arc<()>>,
-    owner_generation: u64,
     owner_lease_epoch: u64,
-    owner_lease_deadline: Option<Instant>,
-    #[cfg(test)]
-    test_connected_override: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -129,12 +122,6 @@ pub enum CachedClient {
     Missing,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OwnerReplacementEvidence {
-    ConfirmedDead,
-    ConfirmedRouteMissing,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnerReplaceError {
     StaleToken,
@@ -142,18 +129,13 @@ pub enum OwnerReplaceError {
 }
 
 #[derive(Clone)]
-pub struct OwnerSlotToken {
+pub struct OwnerToken {
     slot: Arc<UpstreamSlot>,
-    key: UpstreamEndpointKey,
-    owner_generation: u64,
     owner_lease_epoch: u64,
 }
 
-pub type OwnerToken = OwnerSlotToken;
-
 struct PoolInner {
     entries: HashMap<UpstreamEndpointKey, Arc<UpstreamSlot>>,
-    next_owner_generation: u64,
 }
 
 /// Pool of IPC connections keyed by upstream endpoint identity.
@@ -162,28 +144,14 @@ struct PoolInner {
 /// connection lifecycle. Supports lazy reconnection and idle eviction.
 pub struct ConnectionPool {
     inner: Mutex<PoolInner>,
-    owner_lease_duration: Option<Duration>,
-    #[cfg(test)]
-    test_assume_connected: bool,
 }
 
 impl ConnectionPool {
-    #[cfg(test)]
     pub fn new() -> Self {
-        let mut pool = Self::with_owner_lease_duration(None);
-        pool.test_assume_connected = true;
-        pool
-    }
-
-    pub fn with_owner_lease_duration(owner_lease_duration: Option<Duration>) -> Self {
         Self {
             inner: Mutex::new(PoolInner {
                 entries: HashMap::new(),
-                next_owner_generation: 1,
             }),
-            owner_lease_duration,
-            #[cfg(test)]
-            test_assume_connected: false,
         }
     }
 
@@ -194,11 +162,6 @@ impl ConnectionPool {
     fn slot_matches(&self, key: &UpstreamEndpointKey, expected: &Arc<UpstreamSlot>) -> bool {
         self.slot(key)
             .is_some_and(|current| Arc::ptr_eq(&current, expected))
-    }
-
-    fn owner_lease_deadline(&self) -> Option<Instant> {
-        self.owner_lease_duration
-            .and_then(|duration| Instant::now().checked_add(duration))
     }
 
     pub async fn acquire_with<C, Fut>(
@@ -233,18 +196,9 @@ impl ConnectionPool {
     #[cfg(test)]
     pub fn insert(&self, key: UpstreamEndpointKey, client: Arc<IpcClient>) {
         let mut inner = self.inner.lock();
-        let owner_generation = next_owner_generation(&mut inner);
         let old_slot = inner.entries.insert(
             key.clone(),
-            Arc::new(UpstreamSlot::new(
-                key,
-                Some(client),
-                SlotState::Ready,
-                owner_generation,
-                self.owner_lease_deadline(),
-                #[cfg(test)]
-                self.test_assume_connected,
-            )),
+            Arc::new(UpstreamSlot::new(key, Some(client), SlotState::Ready)),
         );
         drop(inner);
         if let Some(old_slot) = old_slot
@@ -259,21 +213,12 @@ impl ConnectionPool {
         let mut inner = self.inner.lock();
         if let Some(slot) = inner.entries.get(&key).cloned() {
             drop(inner);
-            slot.renew_current_owner_lease(self.owner_lease_deadline());
+            slot.renew_current_owner_lease();
             return;
         }
-        let owner_generation = next_owner_generation(&mut inner);
         inner.entries.insert(
             key.clone(),
-            Arc::new(UpstreamSlot::new(
-                key,
-                None,
-                SlotState::OwnerOnly,
-                owner_generation,
-                self.owner_lease_deadline(),
-                #[cfg(test)]
-                self.test_assume_connected,
-            )),
+            Arc::new(UpstreamSlot::new(key, None, SlotState::OwnerOnly)),
         );
     }
 
@@ -343,11 +288,7 @@ impl ConnectionPool {
     #[cfg(test)]
     pub fn reconnect(&self, key: &UpstreamEndpointKey, client: Arc<IpcClient>) {
         if let Some(slot) = self.slot(key) {
-            let owner_generation = {
-                let mut inner = self.inner.lock();
-                next_owner_generation(&mut inner)
-            };
-            slot.reconnect(client, owner_generation, self.owner_lease_deadline());
+            slot.reconnect(client);
         }
     }
 
@@ -371,10 +312,7 @@ impl ConnectionPool {
     }
 
     pub fn renew_owner_lease(&self, key: &UpstreamEndpointKey, token: &OwnerToken) -> bool {
-        self.slot_matches(key, &token.slot)
-            && token
-                .slot
-                .renew_owner_lease(token, self.owner_lease_deadline())
+        self.slot_matches(key, &token.slot) && token.slot.renew_owner_lease(token)
     }
 
     /// Renew only the slot and physical client captured by this acquisition.
@@ -396,7 +334,6 @@ impl ConnectionPool {
             return false;
         }
         owner.owner_lease_epoch = owner.owner_lease_epoch.saturating_add(1);
-        owner.owner_lease_deadline = self.owner_lease_deadline();
         true
     }
 
@@ -405,14 +342,13 @@ impl ConnectionPool {
         let Some(slot) = self.slot(key) else {
             return false;
         };
-        slot.renew_current_owner_lease(self.owner_lease_deadline())
+        slot.renew_current_owner_lease()
     }
 
     pub fn validate_replaceable_owner_token(
         &self,
         key: &UpstreamEndpointKey,
         token: &OwnerToken,
-        evidence: OwnerReplacementEvidence,
     ) -> Result<(), OwnerReplaceError> {
         let inner = self.inner.lock();
         let Some(current) = inner.entries.get(key).cloned() else {
@@ -422,21 +358,13 @@ impl ConnectionPool {
             return Err(OwnerReplaceError::StaleToken);
         }
 
-        {
-            let locked = current.inner.lock();
-            if current.key != token.key
-                || locked.owner_generation != token.owner_generation
-                || locked.owner_lease_epoch != token.owner_lease_epoch
-            {
-                return Err(OwnerReplaceError::StaleToken);
-            }
-            if locked.active_requests != 0 {
-                return Err(OwnerReplaceError::NotReplaceable);
-            }
-            if !replacement_evidence_allows_locked(&locked, token, evidence) {
-                return Err(OwnerReplaceError::NotReplaceable);
-            }
-        };
+        let locked = current.inner.lock();
+        if locked.owner_lease_epoch != token.owner_lease_epoch {
+            return Err(OwnerReplaceError::StaleToken);
+        }
+        if locked.active_requests != 0 || !locked.state.is_replaceable() {
+            return Err(OwnerReplaceError::NotReplaceable);
+        }
         Ok(())
     }
 
@@ -444,20 +372,6 @@ impl ConnectionPool {
     fn begin_request_for_test(&self, key: &UpstreamEndpointKey) -> Option<UpstreamLease> {
         self.slot(key)?.begin_request_for_test()
     }
-
-    #[cfg(test)]
-    pub(crate) fn set_connected_for_test(&self, key: &UpstreamEndpointKey, connected: bool) {
-        let slot = self.slot(key).expect("test endpoint must exist");
-        let mut inner = slot.inner.lock();
-        assert!(inner.client.is_some(), "test endpoint must have a client");
-        inner.test_connected_override = Some(connected);
-    }
-}
-
-fn next_owner_generation(inner: &mut PoolInner) -> u64 {
-    let generation = inner.next_owner_generation;
-    inner.next_owner_generation = inner.next_owner_generation.saturating_add(1);
-    generation
 }
 
 #[cfg(test)]
@@ -473,14 +387,7 @@ fn close_replaced_client(client: Arc<IpcClient>) {
 }
 
 impl UpstreamSlot {
-    fn new(
-        key: UpstreamEndpointKey,
-        client: Option<Arc<IpcClient>>,
-        state: SlotState,
-        owner_generation: u64,
-        owner_lease_deadline: Option<Instant>,
-        #[cfg(test)] test_assume_connected: bool,
-    ) -> Self {
+    fn new(key: UpstreamEndpointKey, client: Option<Arc<IpcClient>>, state: SlotState) -> Self {
         Self {
             key,
             inner: Mutex::new(SlotInner {
@@ -489,33 +396,10 @@ impl UpstreamSlot {
                 active_requests: 0,
                 state,
                 reconnect_attempt: None,
-                owner_generation,
                 owner_lease_epoch: 0,
-                owner_lease_deadline,
-                #[cfg(test)]
-                test_connected_override: None,
             }),
             notify: Notify::new(),
-            #[cfg(test)]
-            test_assume_connected,
         }
-    }
-
-    fn client_is_connected(&self, _inner: &SlotInner, client: &IpcClient) -> bool {
-        #[cfg(test)]
-        if let Some(connected) = _inner.test_connected_override {
-            return connected;
-        }
-        #[cfg(test)]
-        if self.test_assume_connected {
-            return true;
-        }
-        client.is_connected()
-    }
-
-    #[cfg(test)]
-    fn clear_test_connected_override(&self, inner: &mut SlotInner) {
-        inner.test_connected_override = None;
     }
 
     async fn acquire_with<C, Fut>(
@@ -537,7 +421,7 @@ impl UpstreamSlot {
                     SlotState::OwnerOnly => Some(ReconnectGuard::new(&self, &mut inner)),
                     SlotState::Ready => {
                         if let Some(client) = inner.client.clone()
-                            && self.client_is_connected(&inner, &client)
+                            && client.is_connected()
                         {
                             inner.active_requests += 1;
                             inner.last_activity = now_millis();
@@ -547,8 +431,6 @@ impl UpstreamSlot {
                             });
                         }
                         inner.client = None;
-                        #[cfg(test)]
-                        self.clear_test_connected_override(&mut inner);
                         Some(ReconnectGuard::new(&self, &mut inner))
                     }
                     SlotState::Evicted | SlotState::Disconnected => {
@@ -568,8 +450,6 @@ impl UpstreamSlot {
                             } else {
                                 inner.reconnect_attempt = None;
                                 inner.client = Some(client.clone());
-                                #[cfg(test)]
-                                self.clear_test_connected_override(&mut inner);
                                 inner.state = SlotState::Ready;
                                 inner.active_requests += 1;
                                 inner.last_activity = now_millis();
@@ -611,8 +491,6 @@ impl UpstreamSlot {
                             return Err(AcquireError::NotFound);
                         }
                         inner.client = None;
-                        #[cfg(test)]
-                        self.clear_test_connected_override(&mut inner);
                         inner.reconnect_attempt = None;
                         inner.state = SlotState::Disconnected;
                         inner.last_activity = now_millis();
@@ -638,13 +516,11 @@ impl UpstreamSlot {
                 endpoint: self.key.clone(),
             },
             SlotState::Ready => match &inner.client {
-                Some(client) if self.client_is_connected(&inner, client) => CachedClient::Ready {
+                Some(client) if client.is_connected() => CachedClient::Ready {
                     endpoint: self.key.clone(),
                 },
                 Some(_) => {
                     inner.client = None;
-                    #[cfg(test)]
-                    self.clear_test_connected_override(&mut inner);
                     inner.state = SlotState::Disconnected;
                     CachedClient::Disconnected {
                         endpoint: self.key.clone(),
@@ -671,11 +547,9 @@ impl UpstreamSlot {
             return None;
         }
         let client = inner.client.as_ref()?.clone();
-        if !self.client_is_connected(&inner, &client) {
+        if !client.is_connected() {
             inner.state = SlotState::Disconnected;
             inner.client = None;
-            #[cfg(test)]
-            self.clear_test_connected_override(&mut inner);
             return None;
         }
         inner.active_requests += 1;
@@ -705,41 +579,30 @@ impl UpstreamSlot {
         }
         Some(OwnerToken {
             slot: self.clone(),
-            key: self.key.clone(),
-            owner_generation: inner.owner_generation,
             owner_lease_epoch: inner.owner_lease_epoch,
         })
     }
 
     fn matches_owner_token(&self, token: &OwnerToken) -> bool {
         let inner = self.inner.lock();
-        self.key == token.key
-            && inner.owner_generation == token.owner_generation
-            && inner.owner_lease_epoch == token.owner_lease_epoch
-            && inner.state != SlotState::Retired
+        inner.owner_lease_epoch == token.owner_lease_epoch && inner.state != SlotState::Retired
     }
 
-    fn renew_owner_lease(&self, token: &OwnerToken, deadline: Option<Instant>) -> bool {
+    fn renew_owner_lease(&self, token: &OwnerToken) -> bool {
         let mut inner = self.inner.lock();
-        if self.key != token.key
-            || inner.owner_generation != token.owner_generation
-            || inner.owner_lease_epoch != token.owner_lease_epoch
-            || inner.state == SlotState::Retired
-        {
+        if inner.owner_lease_epoch != token.owner_lease_epoch || inner.state == SlotState::Retired {
             return false;
         }
         inner.owner_lease_epoch = inner.owner_lease_epoch.saturating_add(1);
-        inner.owner_lease_deadline = deadline;
         true
     }
 
-    fn renew_current_owner_lease(&self, deadline: Option<Instant>) -> bool {
+    fn renew_current_owner_lease(&self) -> bool {
         let mut inner = self.inner.lock();
         if inner.state == SlotState::Retired {
             return false;
         }
         inner.owner_lease_epoch = inner.owner_lease_epoch.saturating_add(1);
-        inner.owner_lease_deadline = deadline;
         true
     }
 
@@ -757,8 +620,6 @@ impl UpstreamSlot {
             return None;
         }
         let client = inner.client.take();
-        #[cfg(test)]
-        self.clear_test_connected_override(&mut inner);
         if client.is_some() {
             inner.state = SlotState::Evicted;
         }
@@ -772,8 +633,6 @@ impl UpstreamSlot {
             return None;
         }
         let client = inner.client.take();
-        #[cfg(test)]
-        self.clear_test_connected_override(&mut inner);
         if client.is_some() {
             inner.state = SlotState::Evicted;
         }
@@ -790,8 +649,6 @@ impl UpstreamSlot {
             return None;
         }
         let client = inner.client.take();
-        #[cfg(test)]
-        self.clear_test_connected_override(&mut inner);
         if client.is_some() {
             inner.state = SlotState::Evicted;
         }
@@ -799,25 +656,16 @@ impl UpstreamSlot {
     }
 
     #[cfg(test)]
-    fn reconnect(
-        &self,
-        client: Arc<IpcClient>,
-        owner_generation: u64,
-        owner_lease_deadline: Option<Instant>,
-    ) {
+    fn reconnect(&self, client: Arc<IpcClient>) {
         let mut inner = self.inner.lock();
         if inner.state == SlotState::Retired {
             return;
         }
         inner.client = Some(client);
-        #[cfg(test)]
-        self.clear_test_connected_override(&mut inner);
         inner.reconnect_attempt = None;
         inner.state = SlotState::Ready;
         inner.last_activity = now_millis();
-        inner.owner_generation = owner_generation;
-        inner.owner_lease_epoch = 0;
-        inner.owner_lease_deadline = owner_lease_deadline;
+        inner.owner_lease_epoch = inner.owner_lease_epoch.saturating_add(1);
         self.notify.notify_waiters();
     }
 
@@ -826,8 +674,6 @@ impl UpstreamSlot {
         inner.state = SlotState::Retired;
         inner.reconnect_attempt = None;
         let client = inner.client.take();
-        #[cfg(test)]
-        self.clear_test_connected_override(&mut inner);
         drop(inner);
         self.notify.notify_waiters();
         client
@@ -839,28 +685,9 @@ impl UpstreamSlot {
         }
         let cutoff = now_millis().saturating_sub(idle_timeout_ms);
         match &inner.client {
-            Some(client) if !self.client_is_connected(inner, client) => true,
+            Some(client) if !client.is_connected() => true,
             Some(_) => inner.state == SlotState::Ready && inner.last_activity <= cutoff,
             None => false,
-        }
-    }
-}
-
-fn replacement_evidence_allows_locked(
-    inner: &SlotInner,
-    token: &OwnerToken,
-    evidence: OwnerReplacementEvidence,
-) -> bool {
-    if inner.owner_generation != token.owner_generation
-        || inner.owner_lease_epoch != token.owner_lease_epoch
-    {
-        return false;
-    }
-
-    match evidence {
-        OwnerReplacementEvidence::ConfirmedDead
-        | OwnerReplacementEvidence::ConfirmedRouteMissing => {
-            inner.active_requests == 0 && inner.state.is_replaceable()
         }
     }
 }
@@ -905,6 +732,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use crate::relay::test_support::ConnectedFixture;
+
     #[derive(Default)]
     struct WakeCounter(AtomicUsize);
 
@@ -934,25 +763,15 @@ mod tests {
         assert!(pool.list_connections().is_empty());
     }
 
-    #[test]
-    fn insert_and_lookup_ready() {
+    #[tokio::test]
+    async fn insert_and_lookup_ready() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://test");
-        let client = Arc::new(IpcClient::new("ipc://test").unwrap());
+        let client = fixture.connect().await;
         pool.insert(endpoint.clone(), client);
         assert!(matches!(pool.lookup(&endpoint), CachedClient::Ready { .. }));
-    }
-
-    #[test]
-    fn regular_pool_uses_physical_client_liveness() {
-        let pool = ConnectionPool::with_owner_lease_duration(None);
-        let endpoint = key("ipc://physical");
-        let client = Arc::new(IpcClient::new(endpoint.address()).unwrap());
-        pool.insert(endpoint.clone(), client);
-        assert!(matches!(
-            pool.lookup(&endpoint),
-            CachedClient::Disconnected { .. }
-        ));
+        fixture.stop().await;
     }
 
     #[test]
@@ -999,19 +818,19 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn lookup_distinguishes_ready_evicted_disconnected_and_missing() {
+    #[tokio::test]
+    async fn lookup_distinguishes_ready_evicted_disconnected_and_missing() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let ready_key = key("ipc://ready");
         let disconnected_key = key("ipc://disconnected");
         let evicted_key = key("ipc://evicted");
         let missing_key = key("ipc://missing");
-        let ready = Arc::new(IpcClient::new("ipc://ready").unwrap());
+        let ready = fixture.connect().await;
         pool.insert(ready_key.clone(), ready);
         let disconnected = Arc::new(IpcClient::new("ipc://disconnected").unwrap());
         pool.insert(disconnected_key.clone(), disconnected);
-        pool.set_connected_for_test(&disconnected_key, false);
-        let evicted = Arc::new(IpcClient::new("ipc://evicted").unwrap());
+        let evicted = fixture.connect().await;
         pool.insert(evicted_key.clone(), evicted);
         pool.evict(&evicted_key);
 
@@ -1034,10 +853,12 @@ mod tests {
             _ => panic!("disconnected connection should be explicit"),
         }
         assert!(matches!(pool.lookup(&missing_key), CachedClient::Missing));
+        fixture.stop().await;
     }
 
     #[tokio::test]
     async fn owner_only_slot_acquires_data_plane_client_lazily() {
+        let fixture = ConnectedFixture::start().await;
         let pool = Arc::new(ConnectionPool::new());
         let endpoint = key("ipc://lazy");
         pool.insert_owner(endpoint.clone());
@@ -1045,11 +866,13 @@ mod tests {
         let lease = pool
             .acquire_with(&endpoint, {
                 let attempts = attempts.clone();
-                move |endpoint| {
+                let fixture = fixture.clone();
+                move |_| {
                     let attempts = attempts.clone();
+                    let fixture = fixture.clone();
                     async move {
                         attempts.fetch_add(1, Ordering::SeqCst);
-                        let client = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+                        let client = fixture.connect().await;
                         Ok(client)
                     }
                 }
@@ -1061,10 +884,12 @@ mod tests {
         assert!(matches!(pool.lookup(&endpoint), CachedClient::Ready { .. }));
         drop(lease);
         assert!(matches!(pool.lookup(&endpoint), CachedClient::Ready { .. }));
+        fixture.stop().await;
     }
 
     #[tokio::test]
     async fn cancelled_connector_wakes_waiters_and_allows_reacquire() {
+        let fixture = ConnectedFixture::start().await;
         for initial in [
             SlotState::OwnerOnly,
             SlotState::Evicted,
@@ -1076,7 +901,7 @@ mod tests {
             match initial {
                 SlotState::OwnerOnly => pool.insert_owner(endpoint.clone()),
                 SlotState::Evicted => {
-                    let client = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+                    let client = fixture.connect().await;
                     pool.insert(endpoint.clone(), client);
                     pool.evict(&endpoint);
                 }
@@ -1085,7 +910,6 @@ mod tests {
                         endpoint.clone(),
                         Arc::new(IpcClient::new(endpoint.address()).unwrap()),
                     );
-                    pool.set_connected_for_test(&endpoint, false);
                     if initial == SlotState::Disconnected {
                         pool.lookup(&endpoint);
                     }
@@ -1102,10 +926,10 @@ mod tests {
             poll_pending(connecting.as_mut());
             assert_eq!(owner.slot.inner.lock().state, SlotState::Reconnecting);
             let attempts = AtomicUsize::new(0);
-            let connector = |endpoint: UpstreamEndpointKey| {
+            let client = fixture.connect().await;
+            let connector = |_| {
                 attempts.fetch_add(1, Ordering::SeqCst);
-                let client = Arc::new(IpcClient::new(endpoint.address()).unwrap());
-                std::future::ready(Ok(client))
+                std::future::ready(Ok(client.clone()))
             };
             let mut waiter_a = Box::pin(pool.acquire_with(&endpoint, &connector));
             let mut waiter_b = Box::pin(pool.acquire_with(&endpoint, &connector));
@@ -1129,10 +953,12 @@ mod tests {
             drop((lease_a, lease_b));
             assert_eq!(owner.slot.inner.lock().active_requests, 0);
         }
+        fixture.stop().await;
     }
 
     #[tokio::test]
     async fn connector_success_and_error_wake_waiters_and_preserve_owner() {
+        let fixture = ConnectedFixture::start().await;
         for succeed in [true, false] {
             let pool = ConnectionPool::new();
             let endpoint = key("ipc://completion");
@@ -1146,7 +972,7 @@ mod tests {
             }));
             poll_pending(connecting.as_mut());
 
-            let replacement = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+            let replacement = fixture.connect().await;
             let attempts = AtomicUsize::new(0);
             let connector = |_| {
                 attempts.fetch_add(1, Ordering::SeqCst);
@@ -1154,7 +980,7 @@ mod tests {
             };
             let mut waiter = Box::pin(pool.acquire_with(&endpoint, connector));
             let wake = poll_pending(waiter.as_mut());
-            let connected = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+            let connected = fixture.connect().await;
             finish_tx
                 .send(if succeed {
                     Ok(connected.clone())
@@ -1188,10 +1014,12 @@ mod tests {
             drop(lease);
             assert_eq!(owner.slot.inner.lock().active_requests, 0);
         }
+        fixture.stop().await;
     }
 
     #[tokio::test]
     async fn retired_attempt_cancellation_success_and_error_do_not_touch_replacement_slot() {
+        let fixture = ConnectedFixture::start().await;
         // None cancels; Some completes the old connector successfully or with an error.
         for completion in [None, Some(true), Some(false)] {
             let pool = ConnectionPool::new();
@@ -1224,7 +1052,7 @@ mod tests {
             }));
             poll_pending(current.as_mut());
 
-            let stale_client = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+            let stale_client = fixture.connect().await;
             match completion {
                 None => {
                     drop(connecting);
@@ -1250,17 +1078,19 @@ mod tests {
                 SlotState::Reconnecting
             );
             assert!(pool.matches_owner_token(&endpoint, &current_owner));
-            let replacement = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+            let replacement = fixture.connect().await;
             assert!(new_tx.send(Ok(replacement.clone())).is_ok());
             let lease = current.await.unwrap();
             assert!(Arc::ptr_eq(&lease.client(), &replacement));
             drop(lease);
             assert_eq!(current_owner.slot.inner.lock().active_requests, 0);
         }
+        fixture.stop().await;
     }
 
     #[tokio::test]
     async fn superseded_attempt_does_not_rollback_ready_client_or_new_attempt() {
+        let fixture = ConnectedFixture::start().await;
         for new_attempt in [false, true] {
             for completion in [None, Some(true), Some(false)] {
                 let pool = ConnectionPool::new();
@@ -1274,7 +1104,7 @@ mod tests {
                     async move { rx.await.unwrap() }
                 }));
                 poll_pending(connecting.as_mut());
-                let replacement = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+                let replacement = fixture.connect().await;
                 pool.reconnect(&endpoint, replacement.clone());
                 let current_owner = pool.owner_token(&endpoint).unwrap();
                 assert!(Arc::ptr_eq(&old_owner.slot, &current_owner.slot));
@@ -1290,7 +1120,7 @@ mod tests {
                     pool.evict(&endpoint);
                     poll_pending(current.as_mut());
                 }
-                let stale_client = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+                let stale_client = fixture.connect().await;
                 match completion {
                     None => drop(connecting),
                     Some(succeed) => {
@@ -1323,6 +1153,7 @@ mod tests {
                 assert_eq!(current_owner.slot.inner.lock().active_requests, 0);
             }
         }
+        fixture.stop().await;
     }
 
     #[test]
@@ -1332,18 +1163,18 @@ mod tests {
         let client = Arc::new(IpcClient::new("ipc://test").unwrap());
         // Client starts disconnected.
         pool.insert(endpoint.clone(), client);
-        pool.set_connected_for_test(&endpoint, false);
         assert!(matches!(
             pool.lookup(&endpoint),
             CachedClient::Disconnected { .. }
         ));
     }
 
-    #[test]
-    fn evict_and_reconnect() {
+    #[tokio::test]
+    async fn evict_and_reconnect() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://test");
-        let c1 = Arc::new(IpcClient::new("ipc://test").unwrap());
+        let c1 = fixture.connect().await;
         pool.insert(endpoint.clone(), c1);
         pool.evict(&endpoint);
         assert!(matches!(
@@ -1351,9 +1182,10 @@ mod tests {
             CachedClient::Evicted { .. }
         ));
 
-        let c2 = Arc::new(IpcClient::new("ipc://test").unwrap());
+        let c2 = fixture.connect().await;
         pool.reconnect(&endpoint, c2);
         assert!(matches!(pool.lookup(&endpoint), CachedClient::Ready { .. }));
+        fixture.stop().await;
     }
 
     #[test]
@@ -1366,48 +1198,45 @@ mod tests {
         assert!(matches!(pool.lookup(&endpoint), CachedClient::Missing));
     }
 
-    #[test]
-    fn idle_entries_detects_disconnected() {
-        let pool = ConnectionPool::new();
-        let client = Arc::new(IpcClient::new("ipc://dead").unwrap());
-        pool.insert(key("ipc://dead"), client);
-        pool.set_connected_for_test(&key("ipc://dead"), false);
-        assert_eq!(pool.idle_entries(u64::MAX).len(), 1);
-    }
-
-    #[test]
-    fn idle_entries_do_not_evict_active_connected_client() {
+    #[tokio::test]
+    async fn idle_entries_do_not_evict_active_connected_client() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://active");
-        let client = Arc::new(IpcClient::new("ipc://active").unwrap());
+        let client = fixture.connect().await;
         pool.insert(endpoint.clone(), client);
 
         let lease = pool.begin_request_for_test(&endpoint).unwrap();
         assert!(pool.idle_entries(0).is_empty());
         drop(lease);
+        fixture.stop().await;
     }
 
-    #[test]
-    fn idle_entries_can_evict_inactive_connected_client() {
+    #[tokio::test]
+    async fn idle_entries_can_evict_inactive_connected_client() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://idle");
-        let client = Arc::new(IpcClient::new("ipc://idle").unwrap());
+        let client = fixture.connect().await;
         pool.insert(endpoint.clone(), client);
 
         assert_eq!(pool.idle_entries(0), vec![endpoint]);
+        fixture.stop().await;
     }
 
-    #[test]
-    fn end_request_makes_client_idle_candidate_again() {
+    #[tokio::test]
+    async fn end_request_makes_client_idle_candidate_again() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://active");
-        let client = Arc::new(IpcClient::new("ipc://active").unwrap());
+        let client = fixture.connect().await;
         pool.insert(endpoint.clone(), client);
 
         let lease = pool.begin_request_for_test(&endpoint).unwrap();
         drop(lease);
 
         assert_eq!(pool.idle_entries(0), vec![endpoint]);
+        fixture.stop().await;
     }
 
     #[test]
@@ -1416,55 +1245,59 @@ mod tests {
         let endpoint = key("ipc://dead");
         let client = Arc::new(IpcClient::new("ipc://dead").unwrap());
         pool.insert(endpoint.clone(), client);
-        pool.set_connected_for_test(&endpoint, false);
 
         assert_eq!(pool.idle_entries(u64::MAX), vec![endpoint]);
     }
 
-    #[test]
-    fn active_disconnected_client_is_not_evicted_until_request_finishes() {
+    #[tokio::test]
+    async fn active_disconnected_client_is_not_evicted_until_request_finishes() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://active-dead");
-        let client = Arc::new(IpcClient::new("ipc://active-dead").unwrap());
+        let client = fixture.connect().await;
         pool.insert(endpoint.clone(), client.clone());
 
         let lease = pool.begin_request_for_test(&endpoint).unwrap();
-        pool.set_connected_for_test(&endpoint, false);
+        client.deactivate();
         assert!(pool.idle_entries(u64::MAX).is_empty());
         assert_eq!(pool.evict_idle(u64::MAX).len(), 0);
 
         drop(lease);
         assert_eq!(pool.idle_entries(u64::MAX), vec![endpoint]);
+        fixture.stop().await;
     }
 
-    #[test]
-    fn stale_lease_drop_after_reinsert_does_not_touch_new_slot() {
+    #[tokio::test]
+    async fn stale_lease_drop_after_reinsert_does_not_touch_new_slot() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let old_endpoint = key("ipc://old");
         let new_endpoint = key("ipc://new");
-        let old_client = Arc::new(IpcClient::new("ipc://old").unwrap());
+        let old_client = fixture.connect().await;
         pool.insert(old_endpoint.clone(), old_client);
         let old_lease = pool.begin_request_for_test(&old_endpoint).unwrap();
         pool.remove(&old_endpoint);
 
-        let new_client = Arc::new(IpcClient::new("ipc://new").unwrap());
+        let new_client = fixture.connect().await;
         pool.insert(new_endpoint.clone(), new_client);
         drop(old_lease);
 
         assert_eq!(pool.idle_entries(0), vec![new_endpoint]);
+        fixture.stop().await;
     }
 
-    #[test]
-    fn stale_lease_drop_after_reinsert_does_not_release_new_active_request() {
+    #[tokio::test]
+    async fn stale_lease_drop_after_reinsert_does_not_release_new_active_request() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let old_endpoint = key("ipc://old");
         let new_endpoint = key("ipc://new");
-        let old_client = Arc::new(IpcClient::new("ipc://old").unwrap());
+        let old_client = fixture.connect().await;
         pool.insert(old_endpoint.clone(), old_client);
         let old_lease = pool.begin_request_for_test(&old_endpoint).unwrap();
         pool.remove(&old_endpoint);
 
-        let new_client = Arc::new(IpcClient::new("ipc://new").unwrap());
+        let new_client = fixture.connect().await;
         pool.insert(new_endpoint.clone(), new_client);
         let new_lease = pool.begin_request_for_test(&new_endpoint).unwrap();
 
@@ -1473,19 +1306,21 @@ mod tests {
 
         drop(new_lease);
         assert_eq!(pool.idle_entries(0), vec![new_endpoint]);
+        fixture.stop().await;
     }
 
-    #[test]
-    fn stale_lease_evict_after_reinsert_does_not_evict_new_entry() {
+    #[tokio::test]
+    async fn stale_lease_evict_after_reinsert_does_not_evict_new_entry() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let old_endpoint = key("ipc://old");
         let new_endpoint = key("ipc://new");
-        let old_client = Arc::new(IpcClient::new("ipc://old").unwrap());
+        let old_client = fixture.connect().await;
         pool.insert(old_endpoint.clone(), old_client);
         let old_lease = pool.begin_request_for_test(&old_endpoint).unwrap();
         pool.remove(&old_endpoint);
 
-        let new_client = Arc::new(IpcClient::new("ipc://new").unwrap());
+        let new_client = fixture.connect().await;
         pool.insert(new_endpoint.clone(), new_client);
         assert!(
             pool.evict_client(&new_endpoint, &old_lease.client())
@@ -1495,13 +1330,15 @@ mod tests {
             pool.lookup(&new_endpoint),
             CachedClient::Ready { .. }
         ));
+        fixture.stop().await;
     }
 
-    #[test]
-    fn matching_client_evict_removes_current_entry_client() {
+    #[tokio::test]
+    async fn matching_client_evict_removes_current_entry_client() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://current");
-        let client = Arc::new(IpcClient::new("ipc://current").unwrap());
+        let client = fixture.connect().await;
         pool.insert(endpoint.clone(), client);
         let lease = pool.begin_request_for_test(&endpoint).unwrap();
         assert!(pool.evict_client(&endpoint, &lease.client()).is_some());
@@ -1509,32 +1346,36 @@ mod tests {
             pool.lookup(&endpoint),
             CachedClient::Evicted { .. }
         ));
+        fixture.stop().await;
     }
 
-    #[test]
-    fn stale_client_evict_after_reconnect_does_not_evict_reconnected_client() {
+    #[tokio::test]
+    async fn stale_client_evict_after_reconnect_does_not_evict_reconnected_client() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://old");
-        let old_client = Arc::new(IpcClient::new("ipc://old").unwrap());
+        let old_client = fixture.connect().await;
         pool.insert(endpoint.clone(), old_client);
         let old_lease = pool.begin_request_for_test(&endpoint).unwrap();
         assert!(pool.evict_client(&endpoint, &old_lease.client()).is_some());
 
-        let new_client = Arc::new(IpcClient::new("ipc://old").unwrap());
+        let new_client = fixture.connect().await;
         pool.reconnect(&endpoint, new_client);
         assert!(pool.evict_client(&endpoint, &old_lease.client()).is_none());
         assert!(matches!(pool.lookup(&endpoint), CachedClient::Ready { .. }));
+        fixture.stop().await;
     }
 
-    #[test]
-    fn stale_lease_drop_after_reconnect_does_not_release_new_active_request() {
+    #[tokio::test]
+    async fn stale_lease_drop_after_reconnect_does_not_release_new_active_request() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://old");
-        let old_client = Arc::new(IpcClient::new("ipc://old").unwrap());
+        let old_client = fixture.connect().await;
         pool.insert(endpoint.clone(), old_client);
         let old_lease = pool.begin_request_for_test(&endpoint).unwrap();
 
-        let new_client = Arc::new(IpcClient::new("ipc://old").unwrap());
+        let new_client = fixture.connect().await;
         pool.reconnect(&endpoint, new_client);
         assert!(pool.idle_entries(0).is_empty());
 
@@ -1545,19 +1386,21 @@ mod tests {
 
         drop(new_lease);
         assert_eq!(pool.idle_entries(0), vec![endpoint]);
+        fixture.stop().await;
     }
 
-    #[test]
-    fn stale_owner_token_after_reinsert_does_not_match_new_entry() {
+    #[tokio::test]
+    async fn stale_owner_token_after_reinsert_does_not_match_new_entry() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let old_endpoint = key("ipc://old");
         let current_endpoint = key("ipc://current");
-        let old_client = Arc::new(IpcClient::new("ipc://old").unwrap());
+        let old_client = fixture.connect().await;
         pool.insert(old_endpoint.clone(), old_client);
         let token = pool.owner_token(&old_endpoint).unwrap();
         pool.remove(&old_endpoint);
 
-        let current_client = Arc::new(IpcClient::new("ipc://current").unwrap());
+        let current_client = fixture.connect().await;
         pool.insert(current_endpoint.clone(), current_client.clone());
         assert!(!pool.matches_owner_token(&current_endpoint, &token));
 
@@ -1567,109 +1410,112 @@ mod tests {
             pool.lookup(&current_endpoint),
             CachedClient::Ready { .. }
         ));
+        fixture.stop().await;
     }
 
-    #[test]
-    fn owner_token_does_not_match_same_slot_after_reconnect() {
+    #[tokio::test]
+    async fn owner_token_does_not_match_same_slot_after_reconnect() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://old");
-        let old_client = Arc::new(IpcClient::new("ipc://old").unwrap());
-        pool.insert(endpoint.clone(), old_client);
+        let old_client = fixture.connect().await;
+        pool.insert(endpoint.clone(), old_client.clone());
         let token = pool.owner_token(&endpoint).unwrap();
-        pool.set_connected_for_test(&endpoint, false);
+        old_client.deactivate();
 
-        let new_client = Arc::new(IpcClient::new("ipc://old").unwrap());
+        let new_client = fixture.connect().await;
         pool.reconnect(&endpoint, new_client.clone());
 
         let lease = pool.begin_request_for_test(&endpoint).unwrap();
         assert!(Arc::ptr_eq(&lease.client(), &new_client));
         assert!(matches!(pool.lookup(&endpoint), CachedClient::Ready { .. }));
         assert!(!pool.matches_owner_token(&endpoint, &token));
+        fixture.stop().await;
     }
 
-    #[test]
-    fn owner_token_does_not_match_reinsert_with_same_address() {
+    #[tokio::test]
+    async fn owner_token_does_not_match_reinsert_with_same_address() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://same");
-        let old_client = Arc::new(IpcClient::new("ipc://same").unwrap());
+        let old_client = fixture.connect().await;
         pool.insert(endpoint.clone(), old_client);
         let token = pool.owner_token(&endpoint).unwrap();
         pool.remove(&endpoint);
 
-        let new_client = Arc::new(IpcClient::new("ipc://same").unwrap());
+        let new_client = fixture.connect().await;
         pool.insert(endpoint.clone(), new_client);
         assert!(!pool.matches_owner_token(&endpoint, &token));
+        fixture.stop().await;
     }
 
-    #[test]
-    fn owner_token_does_not_match_after_lease_renewal() {
+    #[tokio::test]
+    async fn owner_token_does_not_match_after_lease_renewal() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://same-slot");
-        let old_client = Arc::new(IpcClient::new("ipc://same-slot").unwrap());
+        let old_client = fixture.connect().await;
         pool.insert(endpoint.clone(), old_client);
         let token = pool.owner_token(&endpoint).unwrap();
         assert!(pool.renew_owner_lease(&endpoint, &token));
         assert!(!pool.matches_owner_token(&endpoint, &token));
+        fixture.stop().await;
     }
 
-    #[test]
-    fn current_owner_lease_renewal_is_not_stale_token_based() {
+    #[tokio::test]
+    async fn current_owner_lease_renewal_is_not_stale_token_based() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://same-slot");
-        let old_client = Arc::new(IpcClient::new("ipc://same-slot").unwrap());
+        let old_client = fixture.connect().await;
         pool.insert(endpoint.clone(), old_client);
         let token = pool.owner_token(&endpoint).unwrap();
         assert!(pool.renew_current_owner_lease(&endpoint));
         assert!(pool.renew_current_owner_lease(&endpoint));
         assert!(!pool.matches_owner_token(&endpoint, &token));
+        fixture.stop().await;
     }
 
-    #[test]
-    fn disabled_owner_lease_deadline_does_not_block_evidence_based_replacement_validation() {
-        let pool = ConnectionPool::with_owner_lease_duration(None);
-        let endpoint = key("ipc://old");
-        let old_client = Arc::new(IpcClient::new("ipc://old").unwrap());
-        pool.insert(endpoint.clone(), old_client);
-        let token = pool.owner_token(&endpoint).unwrap();
-        assert!(token.slot.inner.lock().owner_lease_deadline.is_none());
-        assert!(pool.renew_current_owner_lease(&endpoint));
-        assert!(token.slot.inner.lock().owner_lease_deadline.is_none());
-        pool.evict(&endpoint);
-
-        let result = pool.validate_replaceable_owner_token(
-            &endpoint,
-            &pool.owner_token(&endpoint).unwrap(),
-            OwnerReplacementEvidence::ConfirmedDead,
-        );
-        assert!(result.is_ok());
-        assert_eq!(pool.get_address(&endpoint).as_deref(), Some("ipc://old"));
-    }
-
-    #[test]
-    fn validate_replaceable_owner_token_rejects_active_disconnected_slot() {
+    #[tokio::test]
+    async fn evicted_owner_can_be_replaced_with_current_token() {
+        let fixture = ConnectedFixture::start().await;
         let pool = ConnectionPool::new();
         let endpoint = key("ipc://old");
-        let old_client = Arc::new(IpcClient::new("ipc://old").unwrap());
+        let old_client = fixture.connect().await;
         pool.insert(endpoint.clone(), old_client);
+        pool.evict(&endpoint);
+
+        let result =
+            pool.validate_replaceable_owner_token(&endpoint, &pool.owner_token(&endpoint).unwrap());
+        assert!(result.is_ok());
+        assert_eq!(pool.get_address(&endpoint).as_deref(), Some("ipc://old"));
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn validate_replaceable_owner_token_rejects_active_disconnected_slot() {
+        let fixture = ConnectedFixture::start().await;
+        let pool = ConnectionPool::new();
+        let endpoint = key("ipc://old");
+        let old_client = fixture.connect().await;
+        pool.insert(endpoint.clone(), old_client.clone());
         let token = pool.owner_token(&endpoint).unwrap();
         let lease = pool.begin_request_for_test(&endpoint).unwrap();
-        pool.set_connected_for_test(&endpoint, false);
+        old_client.deactivate();
 
-        let result = pool.validate_replaceable_owner_token(
-            &endpoint,
-            &token,
-            OwnerReplacementEvidence::ConfirmedDead,
-        );
+        let result = pool.validate_replaceable_owner_token(&endpoint, &token);
         assert!(matches!(result, Err(OwnerReplaceError::NotReplaceable)));
         assert!(pool.matches_owner_token(&endpoint, &token));
         drop(lease);
+        fixture.stop().await;
     }
 
     #[tokio::test]
     async fn concurrent_acquire_after_eviction_shares_one_reconnect() {
+        let fixture = ConnectedFixture::start().await;
         let pool = Arc::new(ConnectionPool::new());
         let endpoint = key("ipc://shared");
-        let client = Arc::new(IpcClient::new("ipc://shared").unwrap());
+        let client = fixture.connect().await;
         pool.insert(endpoint.clone(), client);
         pool.evict(&endpoint);
 
@@ -1680,12 +1526,14 @@ mod tests {
             let pool = pool.clone();
             let endpoint = endpoint.clone();
             let connect_count = connect_count.clone();
+            let fixture = fixture.clone();
             tasks.push(tokio::spawn(async move {
-                pool.acquire_with(&endpoint, move |endpoint| {
+                pool.acquire_with(&endpoint, move |_| {
                     let connect_count = connect_count.clone();
+                    let fixture = fixture.clone();
                     async move {
                         connect_count.fetch_add(1, Ordering::SeqCst);
-                        let client = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+                        let client = fixture.connect().await;
                         Ok(client)
                     }
                 })
@@ -1706,21 +1554,25 @@ mod tests {
                 .iter()
                 .all(|lease| Arc::ptr_eq(&first, &lease.client()))
         );
+        fixture.stop().await;
     }
 
     #[tokio::test]
     async fn acquire_after_eviction_retries_one_transient_connector_error() {
+        let fixture = ConnectedFixture::start().await;
         let pool = Arc::new(ConnectionPool::new());
         let endpoint = key("ipc://flaky");
-        let client = Arc::new(IpcClient::new("ipc://flaky").unwrap());
+        let client = fixture.connect().await;
         pool.insert(endpoint.clone(), client);
         pool.evict(&endpoint);
         let attempts = Arc::new(AtomicUsize::new(0));
         let lease = pool
             .acquire_with(&endpoint, {
                 let attempts = attempts.clone();
-                move |endpoint| {
+                let fixture = fixture.clone();
+                move |_| {
                     let attempts = attempts.clone();
+                    let fixture = fixture.clone();
                     async move {
                         let attempt = attempts.fetch_add(1, Ordering::SeqCst);
                         if attempt == 0 {
@@ -1729,7 +1581,7 @@ mod tests {
                                 "peer reset during idle reconnect",
                             )));
                         }
-                        let client = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+                        let client = fixture.connect().await;
                         Ok(client)
                     }
                 }
@@ -1740,13 +1592,15 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(lease.endpoint(), endpoint);
         assert!(matches!(pool.lookup(&endpoint), CachedClient::Ready { .. }));
+        fixture.stop().await;
     }
 
     #[tokio::test]
     async fn remove_during_reconnect_makes_waiting_acquire_not_found() {
+        let fixture = ConnectedFixture::start().await;
         let pool = Arc::new(ConnectionPool::new());
         let endpoint = key("ipc://removed");
-        let client = Arc::new(IpcClient::new("ipc://removed").unwrap());
+        let client = fixture.connect().await;
         pool.insert(endpoint.clone(), client);
         pool.evict(&endpoint);
 
@@ -1760,17 +1614,19 @@ mod tests {
             let endpoint = endpoint.clone();
             let finish_rx = finish_rx.clone();
             let started_tx = started_tx.clone();
+            let fixture = fixture.clone();
             tokio::spawn(async move {
-                pool.acquire_with(&endpoint, move |endpoint| {
+                pool.acquire_with(&endpoint, move |_| {
                     let finish_rx = finish_rx.clone();
                     let started_tx = started_tx.clone();
+                    let fixture = fixture.clone();
                     async move {
                         if let Some(started_tx) = started_tx.lock().unwrap().take() {
                             let _ = started_tx.send(());
                         }
                         let rx = finish_rx.lock().await.take().unwrap();
                         rx.await.unwrap();
-                        let client = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+                        let client = fixture.connect().await;
                         Ok(client)
                     }
                 })
@@ -1785,14 +1641,16 @@ mod tests {
             acquire.await.unwrap(),
             Err(AcquireError::NotFound)
         ));
+        fixture.stop().await;
     }
 
     #[tokio::test]
     async fn insert_retires_replaced_slot_before_waiting_reconnect_completes() {
+        let fixture = ConnectedFixture::start().await;
         let pool = Arc::new(ConnectionPool::new());
         let old_endpoint = key("ipc://old");
         let new_endpoint = key("ipc://new");
-        let old_client = Arc::new(IpcClient::new("ipc://old").unwrap());
+        let old_client = fixture.connect().await;
         pool.insert(old_endpoint.clone(), old_client);
         pool.evict(&old_endpoint);
 
@@ -1806,17 +1664,19 @@ mod tests {
             let old_endpoint = old_endpoint.clone();
             let finish_rx = finish_rx.clone();
             let started_tx = started_tx.clone();
+            let fixture = fixture.clone();
             tokio::spawn(async move {
-                pool.acquire_with(&old_endpoint, move |endpoint| {
+                pool.acquire_with(&old_endpoint, move |_| {
                     let finish_rx = finish_rx.clone();
                     let started_tx = started_tx.clone();
+                    let fixture = fixture.clone();
                     async move {
                         if let Some(started_tx) = started_tx.lock().unwrap().take() {
                             let _ = started_tx.send(());
                         }
                         let rx = finish_rx.lock().await.take().unwrap();
                         rx.await.unwrap();
-                        let client = Arc::new(IpcClient::new(endpoint.address()).unwrap());
+                        let client = fixture.connect().await;
                         Ok(client)
                     }
                 })
@@ -1825,7 +1685,7 @@ mod tests {
         };
 
         started_rx.await.unwrap();
-        let replacement = Arc::new(IpcClient::new("ipc://new").unwrap());
+        let replacement = fixture.connect().await;
         pool.remove(&old_endpoint);
         pool.insert(new_endpoint.clone(), replacement.clone());
         finish_tx.send(()).unwrap();
@@ -1835,5 +1695,6 @@ mod tests {
         ));
         let current = pool.begin_request_for_test(&new_endpoint).unwrap();
         assert!(Arc::ptr_eq(&current.client(), &replacement));
+        fixture.stop().await;
     }
 }
