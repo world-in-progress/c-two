@@ -437,14 +437,13 @@ pub(crate) enum RegistrationSource<'a> {
     Direct,
     Intent {
         cancel: &'a CancellationToken,
-        expected: Option<&'a ExpectedRouteContract>,
     },
 }
 
 pub(crate) enum RegistrationResult {
     Prepared,
-    Registered(RouteEntry),
-    SameOwner(RouteEntry),
+    Registered,
+    SameOwner,
 }
 
 #[derive(Debug)]
@@ -569,21 +568,7 @@ pub(crate) async fn execute_registration(
     }
 
     let intent = match source {
-        RegistrationSource::Intent { cancel, expected } => {
-            if let Some(previous) = expected
-                && contract.expected(target.name()) != *previous
-            {
-                return Err(RouteAttestationError::ContractMismatch {
-                    reason: format!(
-                        "CRM contract changed for upstream '{}' (previous {previous:?}, got {:?})",
-                        target.name(),
-                        contract.expected(target.name())
-                    ),
-                }
-                .into());
-            }
-            Some(cancel.clone())
-        }
+        RegistrationSource::Intent { cancel } => Some(cancel.clone()),
         _ => None,
     };
 
@@ -626,8 +611,8 @@ pub(crate) async fn execute_registration(
         crate::relay::gossip::broadcast_route_announce(state, entry);
     }
     Ok(match result {
-        RegisterLocalResult::Registered { entry } => RegistrationResult::Registered(entry),
-        RegisterLocalResult::SameOwner { entry } => RegistrationResult::SameOwner(entry),
+        RegisterLocalResult::Registered { .. } => RegistrationResult::Registered,
+        RegisterLocalResult::SameOwner { .. } => RegistrationResult::SameOwner,
     })
 }
 
@@ -840,16 +825,7 @@ impl<'a> RouteAuthority<'a> {
                     server_instance_id,
                     address,
                 },
-            contract:
-                AttestedRouteContract {
-                    route_uid,
-                    crm_ns,
-                    crm_name,
-                    crm_ver,
-                    abi_hash,
-                    signature_hash,
-                    max_payload_size,
-                },
+            contract,
             replacement,
             intent,
         } = registration;
@@ -857,6 +833,27 @@ impl<'a> RouteAuthority<'a> {
         if intent.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(ControlError::IntentPaused);
         }
+        if intent.is_some()
+            && let Some(previous) = route_table.intent_expected_contract(&name)
+        {
+            let current = contract.expected(&name);
+            if current != previous {
+                return Err(ControlError::ContractMismatch {
+                    reason: format!(
+                        "CRM contract changed for upstream '{name}' (previous {previous:?}, got {current:?})"
+                    ),
+                });
+            }
+        }
+        let AttestedRouteContract {
+            route_uid,
+            crm_ns,
+            crm_name,
+            crm_ver,
+            abi_hash,
+            signature_hash,
+            max_payload_size,
+        } = contract;
         Self::check_peer_name(&route_table, &name)?;
 
         let mut old_endpoint_for_cleanup = None;
@@ -895,9 +892,10 @@ impl<'a> RouteAuthority<'a> {
                             return Err(ControlError::ContractMismatch { reason });
                         }
                         if existing.route_uid.as_deref() == Some(route_uid.as_str()) {
-                            if intent.is_none()
-                                && let Some(token) =
-                                    self.state.owner_token_for_endpoint(&existing_endpoint)
+                            if intent.is_some() {
+                                route_table.record_opened_intent_contract(&existing);
+                            } else if let Some(token) =
+                                self.state.owner_token_for_endpoint(&existing_endpoint)
                             {
                                 self.state
                                     .renew_owner_lease_for_endpoint(&existing_endpoint, &token);
@@ -946,6 +944,11 @@ impl<'a> RouteAuthority<'a> {
         let new_endpoint = UpstreamEndpointKey::from_route(&entry).expect("local route owner");
         self.state.insert_owner_slot(&entry);
         route_table.register_prevalidated_route(entry.clone());
+        if intent.is_some() {
+            route_table.record_opened_intent_contract(&entry);
+        } else {
+            route_table.wake_upstream_intent(&entry.name);
+        }
         drop(route_table);
         if let Some(old_endpoint) = old_endpoint_for_cleanup
             && old_endpoint != new_endpoint

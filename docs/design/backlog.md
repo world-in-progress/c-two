@@ -7,10 +7,9 @@
 同一块代码里的事合成一批做，免得先做的被后面的批次推翻。
 
 1. **`0.13.0-rc.9` 收官清尾与 `c4 relay --upstream` 重试自愈**（作为 `0.13.0` 正式版前的最终 RC，同步做多轮独立只读清扫确保不留 0.x 尾巴）：
-   - **服务端回调面：** 现役一元响应路径（`c2-server` `invoke_recycled` → `core/runtime/c2-core/src/host.rs` `ResponseSink` 经 `ResponsePool` 分配并生成 `ShmAlloc`，供 Python `BuildPlan` 直写 SHM 响应）仍在生产使用，必须保留；需先裁决是否保留低层 `ResponsePool` 外部回调扩展点，仅清理未被使用的旧 `invoke` / 流回调 `ResponsePool` 参数（流编码由服务端自己取池），并一并收口 Rust 内部 `CrmError::UserError(Vec<u8>)` 表示。
-   - **relay 与 `c4 --upstream`：** `c4 relay --upstream` 改为启动后持续重试、路由开放后接手、上游重启后重新接手（待定重试节奏/上限、启动失败退出策略与和 relay anchor 自登记的优先级）；合并 `c2-ipc/src/pool.rs` 与 `c2-mesh/src/relay/conn_pool.rs` 重复的闲置驱逐与并发建连合并机制；评估把 `relay/conn_pool.rs` 中受 `#[cfg(test)]` 控制的 `test_assume_connected` 测试态覆盖改用真实连接、移出生产文件；收口 F2、F3、F4、F6、F7（注销 202/204/404 区分）、F8、F10。
-   - **Core、Python 与 FFI 尾项：** `c2-mem` 无生产调用方的 `pub unsafe MemPool::free_at` 删掉或限定测试可见；核实 `c2-mem-ffi` `Endpoint::deactivate`（`core/foundation/c2-mem-ffi/src/client.rs`）用 `try_lock` 跳过被占连接与并发 `prepare`（连接建成后会复查 `closed`）之间是否存在真实竞态；清理 E1、E2、E4、E13、C5、C6、G5、G9、R06 遗留项与按区待议项。
-   - **本地端点、契约/CLI 与测试尾项：** tmpfiles（D-tmp）在 Linux 上复现后实施目录 flock 及 D1/D2/D5/D6/D10/R17 边界复查，核查 `c2-local` Drop 后台退役观察点与 `final_lease_stat_io_preserves_stale_bind_reap_and_sweep` 时序；H1、H4、H6、H8、H9 与 R29（codegen 同次缓存与 typed projection）；Rust SDK 测试夹具 `/tmp` 下 `c2-sdk-*` 私有端点根改为测试结束核对并删除；清理路由身份块 7 测试的三处遗留项：删除 Rust 持久客户端夹具日志里过滤 `route_uid` 的处理、改为由测试自身主动记录 Python 清理回执、以及补齐 Python 与 Node 在旧持有者仍失联时的 relay-local 获取用例。
+   - **服务端回调面：** 现役一元响应路径（`c2-server` `invoke_recycled` → `core/runtime/c2-core/src/host.rs` `ResponseSink` 经 `ResponsePool` 分配并生成 `ShmAlloc`，供 Python `BuildPlan` 直写 SHM 响应）保留；删除未被使用的旧 Vec 回调适配器、流回调 `ResponsePool` 参数、原始 `ResponsePool::write()` 与测试钩子 `response_pool_arc()`，并把 Rust 内部 `CrmError::UserError(Vec<u8>)` 改为直接携带 `C2Error`。
+   - **Core、Python、Java 与 FFI 尾项：** 删除 `c2-mem` 无生产调用方的 `pub unsafe MemPool::free_at`；退役 `G2`（`crm.client` 鸭子对象与 `HeldResult(release_cb=...)`）；清理 E1、E2、E13、C5、G5、G9、Java 低层表面收口（`ServiceDefinition` 公开构造、`Registration.publisher` 与默认路径外移 `directSlabCounts()`）及 `test_sdk_boundary.py` 源码文本断言。
+   - **本地端点、契约/CLI 与测试尾项：** tmpfiles（D-tmp）在 Linux 上复现后实施目录 flock 及 D1/D2/D5/D6/D10/R17 边界复查，核查 `c2-local` Drop 后台退役观察点与 `final_lease_stat_io_preserves_stale_bind_reap_and_sweep` 时序；H1、H4、H6、H8 与 R29（codegen 同次缓存与 typed projection，保留 H9）；Rust SDK 测试夹具 `/tmp` 下 `c2-sdk-*` 私有端点根改为测试结束核对并删除；清理路由身份块 7 测试的三处遗留项：删除 Rust 持久客户端夹具日志里过滤 `route_uid` 的处理、改为由测试自身主动记录 Python 清理回执、以及补齐 Python 与 Node 在旧持有者仍失联时的 relay-local 获取用例。
 2. **`0.13.0` 正式版发布：** `0.13.0-rc.9` 在下游计算工作负载与应用验证稳定后，切 `0.13.0` 正式版全渠道发布。
 3. **`0.14.0+` Web / TypeScript SDK 重点建设**（面向浏览器前后端计算资源互操作与 WebGPU 显存资源拉取需求）：
    - 将内嵌在生成文件里的 transport 拆成独立 `sdk/typescript` 运行时包，生成器只输出契约胶水；
@@ -45,10 +44,6 @@
 
 ## 待维护者决定
 
-- relay 轮询的间隔（复审建议秒级，不做成配置）。
-- `/_admin/unregister` 注销 202/204/404 的区分（F7；端点本身已按决定 D 保留）。
-- `crm.client = <对象>` 与 `HeldResult(release_cb=…)` 算不算扩展点（G2）。
-- `c4 relay --upstream` 重试自愈的具体策略：重试节奏与上限、启动时首次登记失败是否退出、以及与资源进程经 relay anchor 自行登记同一路由时谁优先。
 - 经 relay 的流的提前量：HTTP 不传 CREDIT，消费方停止读取后资源还能多推进 HTTP 与 TCP 缓冲装得下的条目；要不要给 HTTP 加一条按条目的需求通道，待定。
 - Host 关闭返回时是否等待没有调用、没有借出的空闲已接受连接彻底关完（当前文档只把监听、调用与借出算作关闭完成）。
 

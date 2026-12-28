@@ -51,6 +51,7 @@ pub(crate) fn spawn(state: Arc<RelayState>, key: UpstreamOwnerKey) -> UpstreamCo
 }
 
 async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token: Arc<()>) {
+    let mut notified_unreachable = false;
     loop {
         if state.clear_upstream_control_if_idle_and_matches(&key, &token) {
             return;
@@ -77,7 +78,10 @@ async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token:
         match client.connect().await {
             Ok(()) => {}
             Err(err) => {
-                state.with_route_table(|table| table.wake_upstream_intents_for_owner(&key));
+                if !notified_unreachable {
+                    notified_unreachable = true;
+                    state.with_route_table(|table| table.wake_upstream_intents_for_owner(&key));
+                }
                 eprintln!(
                     "[relay] Upstream control watch connect failed: server_id={} server_instance_id={} address={} error={err}",
                     key.server_id(),
@@ -116,13 +120,28 @@ async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token:
             }
 
             for route in state.local_routes_for_owner(&key) {
-                if route_is_semantically_gone(&client, &route).await {
-                    remove_route(&state, &route, "route_catalog_update").await;
+                match observe_route_state(&client, &route).await {
+                    RouteObservation::PresentReady => {
+                        notified_unreachable = false;
+                        state.with_route_table_mut(|table| {
+                            table.record_opened_intent_contract(&route);
+                        });
+                    }
+                    RouteObservation::PresentPending => {
+                        notified_unreachable = false;
+                    }
+                    RouteObservation::TransportError => {}
+                    RouteObservation::SemanticallyGone => {
+                        remove_route(&state, &route, "route_catalog_update").await;
+                    }
                 }
             }
 
             if !client.is_connected() {
-                state.with_route_table(|table| table.wake_upstream_intents_for_owner(&key));
+                if !notified_unreachable {
+                    notified_unreachable = true;
+                    state.with_route_table(|table| table.wake_upstream_intents_for_owner(&key));
+                }
                 eprintln!(
                     "[relay] Upstream control watch disconnected: server_id={} server_instance_id={} address={}",
                     key.server_id(),
@@ -139,7 +158,14 @@ async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token:
     }
 }
 
-async fn route_is_semantically_gone(client: &IpcClient, route: &RouteEntry) -> bool {
+enum RouteObservation {
+    PresentReady,
+    PresentPending,
+    TransportError,
+    SemanticallyGone,
+}
+
+async fn observe_route_state(client: &IpcClient, route: &RouteEntry) -> RouteObservation {
     let expected = expected_contract_for_route(route);
     // Ordinary IPC connections do not subscribe to route updates, so cached
     // validation can retain a removed route indefinitely. Query the owner for
@@ -149,15 +175,31 @@ async fn route_is_semantically_gone(client: &IpcClient, route: &RouteEntry) -> b
     // Other closed states and contract errors remain semantic withdrawal;
     // transport errors still do not authorize withdrawal.
     match client.attest_route_for_registration(&expected).await {
-        Ok(binding) => route.route_uid.as_deref().is_some_and(|advertised_uid| {
-            !advertised_uid.is_empty() && advertised_uid != binding.route_uid.as_str()
-        }),
+        Ok(binding) => {
+            if route.route_uid.as_deref().is_some_and(|advertised_uid| {
+                !advertised_uid.is_empty() && advertised_uid != binding.route_uid.as_str()
+            }) {
+                RouteObservation::SemanticallyGone
+            } else if binding.state == c2_wire::route_catalog_control::RouteStateWire::Ready {
+                RouteObservation::PresentReady
+            } else {
+                RouteObservation::PresentPending
+            }
+        }
         Err(c2_ipc::IpcError::RouteNotFound(_))
         | Err(c2_ipc::IpcError::RouteRemoved { .. })
         | Err(c2_ipc::IpcError::RouteClosed { .. })
-        | Err(c2_ipc::IpcError::ContractMismatch(_)) => true,
-        Err(_) => false,
+        | Err(c2_ipc::IpcError::ContractMismatch(_)) => RouteObservation::SemanticallyGone,
+        Err(_) => RouteObservation::TransportError,
     }
+}
+
+#[cfg(test)]
+async fn route_is_semantically_gone(client: &IpcClient, route: &RouteEntry) -> bool {
+    matches!(
+        observe_route_state(client, route).await,
+        RouteObservation::SemanticallyGone
+    )
 }
 
 async fn remove_owner_routes(state: &Arc<RelayState>, key: &UpstreamOwnerKey, reason: &str) {

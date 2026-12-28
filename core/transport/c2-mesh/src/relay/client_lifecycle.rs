@@ -54,6 +54,10 @@ impl ManagedClient {
 impl Drop for ManagedClient {
     fn drop(&mut self) {
         if let Some(client) = self.client.take() {
+            // Short-lived probe/attestation/watch clients never enter data-plane
+            // sharing (`into_shared`). Abort any hung read-only control probe so
+            // a silent peer cannot pin the connection open through shutdown.
+            client.abort_control_only();
             self.domain.publish(self.slot, Arc::new(client), true);
         }
     }

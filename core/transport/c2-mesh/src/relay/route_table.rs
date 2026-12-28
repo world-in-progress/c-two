@@ -66,6 +66,8 @@ impl TombstoneGcReason {
 #[derive(Clone)]
 pub(super) struct UpstreamIntent {
     server_id: String,
+    address: String,
+    expected: Option<ExpectedRouteContract>,
     pub(super) cancel: tokio_util::sync::CancellationToken,
     pub(super) changed: std::sync::Arc<tokio::sync::Notify>,
 }
@@ -156,13 +158,7 @@ impl RouteTable {
             self.note_conflict_changes([entry.name.clone()]);
         }
         self.tombstones.remove(&key);
-        let local_name = (entry.locality == Locality::Local).then(|| entry.name.clone());
-        let old = self.routes.insert(key, entry);
-        if let Some(name) = local_name
-            && old.is_some()
-        {
-            self.wake_upstream_intent(&name);
-        }
+        self.routes.insert(key, entry);
     }
 
     /// Register or update a route (upsert semantics).
@@ -201,6 +197,9 @@ impl RouteTable {
         let removed = self.routes.get(&key).cloned();
         if !self.apply_tombstone(tombstone) {
             return None;
+        }
+        if removed.is_some() {
+            self.wake_upstream_intent(name);
         }
         removed
     }
@@ -263,6 +262,8 @@ impl RouteTable {
             .map(|target| {
                 let intent = UpstreamIntent {
                     server_id: target.server_id().into(),
+                    address: target.address().into(),
+                    expected: None,
                     cancel: tokio_util::sync::CancellationToken::new(),
                     changed: std::sync::Arc::new(tokio::sync::Notify::new()),
                 };
@@ -271,6 +272,23 @@ impl RouteTable {
                 intent
             })
             .collect())
+    }
+
+    pub(super) fn intent_expected_contract(&self, name: &str) -> Option<ExpectedRouteContract> {
+        self.upstream_intents
+            .get(name)
+            .and_then(|intent| intent.expected.clone())
+    }
+
+    pub(super) fn record_opened_intent_contract(&mut self, entry: &RouteEntry) {
+        if let Some(intent) = self.upstream_intents.get_mut(&entry.name)
+            && entry.server_id.as_deref() == Some(intent.server_id.as_str())
+            && entry.ipc_address.as_deref() == Some(intent.address.as_str())
+        {
+            intent
+                .expected
+                .get_or_insert_with(|| crate::relay::state::expected_contract_for_route(entry));
+        }
     }
 
     #[cfg(test)]
@@ -288,7 +306,7 @@ impl RouteTable {
         }
     }
 
-    fn wake_upstream_intent(&self, name: &str) {
+    pub(super) fn wake_upstream_intent(&self, name: &str) {
         if let Some(intent) = self.upstream_intents.get(name) {
             intent.changed.notify_one();
         }

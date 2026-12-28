@@ -977,7 +977,8 @@ impl RelayState {
         &self,
         key: &UpstreamEndpointKey,
     ) -> Option<Arc<IpcClient>> {
-        if self.route_table.read().has_local_route_for_endpoint(key) {
+        let table = self.route_table.read();
+        if table.has_local_route_for_endpoint(key) {
             None
         } else {
             self.conn_pool.remove(key)

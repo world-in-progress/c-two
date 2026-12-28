@@ -304,7 +304,10 @@ fn validate_route_uid(value: &str) -> Result<(), String> {
             c2_contract::MAX_WIRE_TEXT_BYTES
         ));
     }
-    if value.bytes().any(|b| b <= 0x20 || b == b'/' || b == b'\\') {
+    if value
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+    {
         return Err("route_uid contains an invalid character".to_string());
     }
     Ok(())

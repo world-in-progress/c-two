@@ -400,10 +400,10 @@ impl RelayControlClient {
         for attempt in 0..attempts {
             match self.post_json_once(path, payload, success_codes).await {
                 Ok(()) => return Ok(()),
-                Err(err) if control_post_retryable(&err) => {
+                Err((err, true)) => {
                     last_server_error = Some(err);
                 }
-                Err(err) => return Err(err),
+                Err((err, false)) => return Err(err),
             }
 
             if attempt + 1 < attempts {
@@ -419,7 +419,7 @@ impl RelayControlClient {
         path: &str,
         payload: &T,
         success_codes: &[u16],
-    ) -> Result<(), HttpError>
+    ) -> Result<(), (HttpError, bool)>
     where
         T: Serialize + ?Sized,
     {
@@ -434,37 +434,52 @@ impl RelayControlClient {
             }
             None => request,
         };
-        let resp = request.send().await.map_err(HttpError::Request)?;
+        let resp = request.send().await.map_err(|error| {
+            let retryable = !error.is_builder();
+            (HttpError::Request(error), retryable)
+        })?;
         let status = resp.status().as_u16();
         if success_codes.contains(&status) {
             return Ok(());
         }
+        let is_5xx = (500..=599).contains(&status);
         match resp.bytes().await {
-            Err(error) if status >= 500 => Err(HttpError::Request(error)),
-            body => Err(strict_control_error(status, body)),
+            Err(error) if is_5xx => {
+                let retryable = !error.is_builder();
+                Err((HttpError::Request(error), retryable))
+            }
+            Ok(bytes) if is_5xx => match String::from_utf8(bytes.to_vec()) {
+                Ok(text) => {
+                    let retryable = control_5xx_body_retryable(&text);
+                    Err((HttpError::ServerError(status, text), retryable))
+                }
+                // A non-UTF-8 5xx body (e.g. binary proxy error page) is not a
+                // canonical terminal C2E1 refusal; retry while preserving the
+                // structured malformed-body diagnostic if retries exhaust.
+                Err(error) => Err((
+                    malformed_control_error(status, "error_body_invalid_utf8", &error),
+                    true,
+                )),
+            },
+            body => Err((strict_control_error(status, body), false)),
         }
     }
 }
 
-fn control_post_retryable(error: &HttpError) -> bool {
-    match error {
-        HttpError::Request(error) => !error.is_builder(),
-        HttpError::Transport(_) => true,
-        HttpError::ServerError(500..=599, body) => C2Error::from_json_bytes(body.as_bytes())
-            .ok()
-            .is_none_or(|error| {
-                matches!(
-                    error.code,
-                    ErrorCode::Unknown
-                        | ErrorCode::ResourceUnavailable
-                        | ErrorCode::RegistryUnavailable
-                        | ErrorCode::RouteWatchUnavailable
-                        | ErrorCode::CallCapacityExceeded
-                        | ErrorCode::CallDeadlineExceeded
-                )
-            }),
-        _ => false,
-    }
+fn control_5xx_body_retryable(body: &str) -> bool {
+    C2Error::from_json_bytes(body.as_bytes())
+        .ok()
+        .is_none_or(|error| {
+            matches!(
+                error.code,
+                ErrorCode::Unknown
+                    | ErrorCode::ResourceUnavailable
+                    | ErrorCode::RegistryUnavailable
+                    | ErrorCode::RouteWatchUnavailable
+                    | ErrorCode::CallCapacityExceeded
+                    | ErrorCode::CallDeadlineExceeded
+            )
+        })
 }
 
 fn strict_control_error(status: u16, body: reqwest::Result<bytes::Bytes>) -> HttpError {
@@ -810,6 +825,71 @@ mod tests {
             server.abort();
             assert_eq!(requests.load(Ordering::Relaxed), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn registration_post_retries_non_utf8_transient_5xx_responses() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((stream, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                stream
+                    .read_exact(&mut vec![0; content_length])
+                    .await
+                    .unwrap();
+                if first {
+                    first = false;
+                    let raw = b"HTTP/1.1 503 Bad Proxy\r\nContent-Length: 3\r\nConnection: close\r\n\r\n\xff\xfe\xfd";
+                    stream.get_mut().write_all(raw).await.unwrap();
+                } else {
+                    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.get_mut().write_all(raw).await.unwrap();
+                }
+                stream.get_mut().shutdown().await.unwrap();
+            }
+        });
+        let client = RelayControlClient::new_with_config(
+            &format!("http://{addr}"),
+            &Default::default(),
+            RelayControlClientConfig {
+                timeout: Duration::from_secs(2),
+                retry_attempts: 3,
+                retry_delay: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        client
+            .post_json_with_retry("/_register", &serde_json::json!({}), &[200])
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

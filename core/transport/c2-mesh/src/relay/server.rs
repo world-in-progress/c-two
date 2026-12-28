@@ -27,7 +27,7 @@ use crate::relay::peer::{PeerEnvelope, PeerMessage};
 use crate::relay::peer_client::PeerHttpClient;
 use crate::relay::route_table::UpstreamIntent;
 use crate::relay::router;
-use crate::relay::state::{RelayState, UnregisterResult, expected_contract_for_route};
+use crate::relay::state::{RelayState, UnregisterResult};
 use crate::relay::tls::EdgeTls;
 use crate::relay::transport::{EdgeLimits, HttpListener, ListenerSurface};
 use crate::relay::{RelayBridgeSpec, RelayConfig};
@@ -1000,7 +1000,7 @@ fn direct_registration_error(
     }
 }
 
-const UPSTREAM_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+const UPSTREAM_INITIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 const UPSTREAM_RETRY_MIN: Duration = Duration::from_secs(1);
 const UPSTREAM_RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -1040,9 +1040,13 @@ async fn supervise_upstream(
 ) {
     let cancel = &intent.cancel;
     let mut attempted = Some(attempted);
-    let mut expected = None;
     let mut backoff = UPSTREAM_RETRY_MIN;
     loop {
+        let attempt_timeout = if attempted.is_some() {
+            UPSTREAM_INITIAL_ATTEMPT_TIMEOUT
+        } else {
+            state.config().control_timeout
+        };
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -1051,17 +1055,12 @@ async fn supervise_upstream(
                 }
                 return;
             }
-            result = tokio::time::timeout(UPSTREAM_ATTEMPT_TIMEOUT,
-                execute_registration(&state, &target, RegistrationSource::Intent {
-                    cancel, expected: expected.as_ref(),
-                }),
+            result = tokio::time::timeout(attempt_timeout,
+                execute_registration(&state, &target, RegistrationSource::Intent { cancel }),
             ) => result,
         };
         let delay = match result {
-            Ok(Ok(
-                RegistrationResult::Registered(entry) | RegistrationResult::SameOwner(entry),
-            )) => {
-                expected.get_or_insert_with(|| expected_contract_for_route(&entry));
+            Ok(Ok(RegistrationResult::Registered | RegistrationResult::SameOwner)) => {
                 backoff = UPSTREAM_RETRY_MIN;
                 None
             }
@@ -1084,18 +1083,26 @@ async fn supervise_upstream(
         if let Some(attempted) = attempted.take() {
             let _ = attempted.send(());
         }
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            _ = async {
-                if let Some(delay) = delay {
-                    tokio::time::sleep(delay).await;
-                } else {
-                    // The existing upstream watcher drives an already satisfied
-                    // intent. Idle routes do not need a second IPC observer.
-                    intent.changed.notified().await;
+        match delay {
+            Some(delay) => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = intent.changed.notified() => {
+                        backoff = UPSTREAM_RETRY_MIN;
+                    }
+                    _ = tokio::time::sleep(delay) => {}
                 }
-            } => {}
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = intent.changed.notified() => {
+                        backoff = UPSTREAM_RETRY_MIN;
+                    }
+                }
+            }
         }
     }
 }

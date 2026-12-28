@@ -1474,8 +1474,8 @@ async fn handle_register(
             )
                 .into_response()
         }
-        Ok(RegistrationResult::Registered(_) | RegistrationResult::SameOwner(_)) => {
-            let status = if matches!(result, Ok(RegistrationResult::Registered(_))) {
+        Ok(RegistrationResult::Registered | RegistrationResult::SameOwner) => {
+            let status = if matches!(result, Ok(RegistrationResult::Registered)) {
                 StatusCode::CREATED
             } else {
                 StatusCode::OK
@@ -1519,8 +1519,22 @@ fn registration_error_response(
             return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
         }
         RegistrationError::Connect(
-            error @ (c2_ipc::IpcError::ProtocolVersionMismatch { .. }
-            | c2_ipc::IpcError::Protocol(_)
+            error @ c2_ipc::IpcError::ProtocolVersionMismatch { local, peer },
+        ) => {
+            return c2_error_response(
+                StatusCode::BAD_GATEWAY,
+                c2_error::ErrorCode::ProtocolViolation,
+                format!("Failed to connect upstream '{name}' at {address}: {error}"),
+                [
+                    ("route", name.to_string()),
+                    ("transport", "ipc".to_string()),
+                    ("local_protocol_version", local.to_string()),
+                    ("peer_protocol_version", peer.to_string()),
+                ],
+            );
+        }
+        RegistrationError::Connect(
+            error @ (c2_ipc::IpcError::Protocol(_)
             | c2_ipc::IpcError::Decode(_)
             | c2_ipc::IpcError::Config(_)),
         ) => {
@@ -1528,7 +1542,10 @@ fn registration_error_response(
                 StatusCode::BAD_GATEWAY,
                 c2_error::ErrorCode::ProtocolViolation,
                 format!("Failed to connect upstream '{name}' at {address}: {error}"),
-                [("route", name.to_string())],
+                [
+                    ("route", name.to_string()),
+                    ("transport", "ipc".to_string()),
+                ],
             );
         }
         RegistrationError::Connect(error @ c2_ipc::IpcError::IdentityMismatch { .. }) => {
@@ -3820,6 +3837,25 @@ mod tests {
         let parsed = c2_error::C2Error::from_json_bytes(&body).unwrap();
         assert_eq!(parsed.code, c2_error::ErrorCode::ProtocolViolation);
         assert!(parsed.message.contains("protocol version mismatch"));
+        assert_eq!(parsed.details.get("transport").map(String::as_str), Some("ipc"));
+        assert_eq!(
+            parsed
+                .details
+                .get("local_protocol_version")
+                .map(String::as_str),
+            Some(c2_wire::handshake::HANDSHAKE_VERSION.to_string().as_str())
+        );
+        assert_eq!(
+            parsed
+                .details
+                .get("peer_protocol_version")
+                .map(String::as_str),
+            Some(
+                (c2_wire::handshake::HANDSHAKE_VERSION - 1)
+                    .to_string()
+                    .as_str()
+            )
+        );
         assert_eq!(accepted, 1, "version mismatch must terminate registration");
     }
 

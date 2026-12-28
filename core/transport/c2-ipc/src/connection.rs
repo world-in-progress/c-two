@@ -400,6 +400,40 @@ impl ClientConnection {
         }
         self.deactivated.send_replace(true);
     }
+    /// Stop admission and abort local I/O when no business calls are pending.
+    ///
+    /// Used by isolated read-only control/attestation clients so a peer that
+    /// accepts a `RouteList` or `RouteLookup` and never replies cannot pin the
+    /// connection open forever. Business calls and SHM loans are never abandoned.
+    pub fn abort_control_only(&self) -> bool {
+        self.end
+            .record(ConnectionEndReason::LocalClose, "client_abort_control_only");
+        self.stop_admission();
+        let controls = {
+            let mut pending = self.pending.lock();
+            if pending
+                .active
+                .values()
+                .any(|entry| !matches!(entry.kind, crate::client::PendingKind::Control))
+            {
+                return false;
+            }
+            std::mem::take(&mut pending.active)
+        };
+        *self.disconnect.lock() = Disconnect::Finished;
+        for (_, entry) in controls {
+            entry.complete(Err(IpcError::Closed));
+        }
+        self.fail_control_requests();
+        let closed = self.core.try_close();
+        if closed {
+            self.abort.abort();
+        }
+        self.wake.notify_waiters();
+        self.wake.notify_one();
+        closed
+    }
+
     /// Stop admission and drain sent calls and loans before physical close.
     pub fn deactivate(&self) {
         {

@@ -322,6 +322,12 @@ pub fn decode_handshake(buf: &[u8], response: bool) -> Result<Handshake, DecodeE
         c2_config::validate_server_id(value)
             .map_err(|reason| DecodeError::InvalidText { field, reason })?;
     }
+    if !server_instance_id.is_ascii() {
+        return Err(DecodeError::InvalidText {
+            field: "server_instance_id",
+            reason: "invalid server_instance_id: must be ASCII".to_string(),
+        });
+    }
 
     // Routes (server→client ACK)
     let mut routes = Vec::new();
