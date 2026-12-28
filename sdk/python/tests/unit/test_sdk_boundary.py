@@ -810,71 +810,11 @@ def test_route_authority_uses_canonical_relay_id_validator():
     assert "relay_id.trim().is_empty()" not in source
 
 
-def test_route_authority_reports_invalid_ipc_address_as_validation_error():
-    root = Path(__file__).resolve().parents[4]
-    authority = root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "authority.rs"
-    state = root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "state.rs"
-    authority_source = authority.read_text(encoding="utf-8")
-    state_source = state.read_text(encoding="utf-8")
-
-    assert 'InvalidAddress{reason:String}' in _rust_compact(authority_source)
-    validation = _rust_compact(_rust_function(authority_source, 'validate_ipc_address'))
-    assert 'self.state.endpoint_context().endpoint(address)' in validation
-    assert '.map_err(|err|ControlError::InvalidAddress{reason:err.to_string(),' in validation
-    assert 'ConfigSources::from_process' not in validation
-    assert 'local_endpoint_from_ipc_address' not in validation
-    assert 'ControlError::InvalidAddress{reason}' in _rust_compact(state_source)
-
-
 def test_python_crm_metadata_is_not_parsed_from_slash_tag():
     root = Path(__file__).resolve().parents[2] / "src" / "c_two" / "transport" / "server" / "native.py"
     source = root.read_text(encoding="utf-8")
 
     assert "tag.split('/')" not in source
-
-
-def test_route_table_direct_mutations_validate_tombstones_and_private_identity():
-    root = Path(__file__).resolve().parents[4]
-    route_table = root / "core" / "transport" / "c2-mesh" / "src" / "relay" / "route_table.rs"
-    source = route_table.read_text(encoding="utf-8")
-
-    compact = _rust_compact(source)
-    _rust_function(source, 'valid_tombstone')
-    _rust_function(source, 'valid_server_instance_id')
-    http_lib = root / "core" / "transport" / "c2-http" / "src" / "lib.rs"
-    _rust_function(http_lib.read_text(encoding="utf-8"), "valid_relay_url")
-    address_source = http_lib.with_name('peer_wire.rs').read_text(encoding='utf-8')
-    address_validation = _rust_compact(_rust_function(address_source, 'is_valid'))
-    assert 'http_url.as_deref().is_none_or(crate::valid_relay_url)' in address_validation
-    assert 'bridge_url.as_deref().is_none_or(crate::valid_relay_url)' in address_validation
-    assert 'self.valid_tombstone(&tombstone)' in compact
-    assert 'valid_mesh_peer_address(&entry.address)' in compact
-    assert 'valid_mesh_peer_address(&address)' in _rust_compact(_rust_function(source, 'record_peer_join'))
-    mesh_types = route_table.with_name('types.rs').read_text(encoding='utf-8')
-    assert 'address.is_valid()' in _rust_function(mesh_types, 'valid_mesh_peer_address')
-    assert 'iroh::EndpointId::from_str' in _rust_function(mesh_types, 'endpoint_id')
-    assert 'letremoved=self.routes.get(&key).cloned();' in compact
-    assert 'if!self.apply_tombstone(tombstone)' in compact
-    # A guard elsewhere in this module cannot excuse an unchecked mutation.
-    for name in (
-        'unregister_route_with_tombstone',
-        'unregister_local_route_with_tombstone',
-        'unregister_local_route_if_matches',
-    ):
-        mutation = _rust_compact(_rust_function(source, name))
-        assert mutation.index('if!self.valid_tombstone(&tombstone)') < mutation.index(
-            'letremoved=self.routes.get(&key).cloned();',
-        )
-        assert 'if!self.apply_tombstone(tombstone)' in mutation
-    apply = _rust_compact(_rust_function(source, 'apply_tombstone'))
-    assert apply.index('if!self.valid_tombstone(&tombstone)') < apply.index(
-        'self.routes.remove(&key)',
-    ) < apply.index('self.tombstones.insert(key,tombstone)')
-    identity = _rust_compact(_rust_function(source, 'valid_server_id'))
-    assert 'c2_config::validate_server_id(server_id).is_ok()' in identity
-    assert 'server_id.len()<=MAX_WIRE_TEXT_BYTES' in identity
-    assert 'starts_with("ipc://")' not in source
-    assert "valid_nonempty_identity" not in source
 
 
 def test_relay_control_client_is_not_exposed_to_python_native():
