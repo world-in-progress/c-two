@@ -87,10 +87,22 @@ class TestHeldResultBasic:
 
         events = []
         reported = []
+        orig_hook = sys.unraisablehook
 
         def report(error):
-            if error.object is HeldResult.__del__:
+            from_del = error.object is HeldResult.__del__ or (
+                error.object is None
+                and isinstance(error.err_msg, str)
+                and 'HeldResult.__del__' in error.err_msg
+            )
+            if (
+                from_del
+                and 'HeldResult was garbage-collected without release()'
+                in str(error.exc_value)
+            ):
                 reported.append(error.exc_type)
+            else:
+                orig_hook(error)
 
         monkeypatch.setattr(sys, 'unraisablehook', report)
         cycle = []
