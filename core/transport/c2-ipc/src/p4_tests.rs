@@ -2210,9 +2210,133 @@ async fn route_lookup_flight_shares_one_wire_result_and_restarts_after_cancellat
         .unwrap();
         assert_eq!(acquired.unwrap().max_payload_size(), 1024);
 
+        // Inconsistent cross-process route lookup replies must fail with
+        // Protocol instead of mutating another route or retrying NotFound.
+        let serve_mismatched = async {
+            let (wrong_name_req, _) = read_frame(&mut peer).await;
+            peer.write_all(&frame_for(
+                wrong_name_req.request_id,
+                RouteLookupResponse::NotFound {
+                    route_name: "other-route".into(),
+                },
+            ))
+            .await
+            .unwrap();
+            let (wrong_state_req, _) = read_frame(&mut peer).await;
+            let RouteLookupResponse::Ready { mut current } = ready() else {
+                unreachable!();
+            };
+            current.state = RouteStateWire::Closed;
+            peer.write_all(&frame_for(
+                wrong_state_req.request_id,
+                RouteLookupResponse::Ready { current },
+            ))
+            .await
+            .unwrap();
+        };
+        let ((wrong_name_res, wrong_state_res), ()) = timeout(WAIT, async {
+            tokio::join!(
+                async {
+                    let first = client.acquire_route(&expected).await;
+                    let second = client.acquire_route(&expected).await;
+                    (first, second)
+                },
+                serve_mismatched
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(wrong_name_res, Err(IpcError::Protocol(_))));
+        assert!(matches!(wrong_state_res, Err(IpcError::Protocol(_))));
+        assert!(client.has_route(&expected.route_name));
+
         drop(peer);
         crate::tests::close_listener(listener).await;
     }
+}
+
+#[tokio::test]
+async fn coalesced_route_lookup_does_not_share_leaders_local_deadline_error() {
+    use c2_wire::route_catalog_control::{
+        RouteMethodWire, RouteRecordWire, RouteStateReasonWire, RouteStateWire,
+        encode_route_lookup_response,
+    };
+
+    let endpoint = Endpoint::new();
+    let mut listener = LocalListener::bind(&endpoint.endpoint).unwrap();
+    let mut client = endpoint.client_without_memory();
+    let (connected, mut peer) = tokio::join!(client.connect(), accept(&mut listener));
+    connected.unwrap();
+
+    let expected = contract();
+    let frame_for = |request_id: u64, response: RouteLookupResponse| {
+        frame::encode_frame(
+            request_id,
+            flags::FLAG_CTRL | flags::FLAG_RESPONSE,
+            &encode_route_lookup_response(&response).unwrap(),
+        )
+    };
+    let ready = || RouteLookupResponse::Ready {
+        current: RouteRecordWire {
+            route_name: expected.route_name.clone(),
+            route_uid: "route-uid-deadline".into(),
+            owner_server_id: "p4-server".into(),
+            owner_server_instance_id: "p4-instance".into(),
+            contract: IpcClient::expected_contract_wire(&expected),
+            methods: vec![RouteMethodWire {
+                name: "echo".into(),
+                index: 0,
+            }],
+            max_payload_size: 2048,
+            state: RouteStateWire::Ready,
+            state_reason: RouteStateReasonWire::RegisterCommitted,
+        },
+    };
+
+    let leader_deadline = ConnectDeadline::start(
+        c2_config::ConnectOptions::new().with_timeout(Duration::from_millis(80)),
+    )
+    .unwrap();
+    let mut leader = Box::pin(client.acquire_route_with_deadline(&expected, leader_deadline));
+    let mut waiter = Box::pin(client.acquire_route(&expected));
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    let (first, _) = read_frame(&mut peer).await;
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+
+    // Hold the route directory read lock past the leader's deadline so the
+    // leader receives the reply but fails on route_directory_wait.
+    let dir_guard = client.route_directory.read();
+    peer.write_all(&frame_for(first.request_id, ready()))
+        .await
+        .unwrap();
+    let leader_err = timeout(WAIT, leader).await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            &leader_err,
+            IpcError::LocalCallRejected(error)
+                if error.code == ErrorCode::CallDeadlineExceeded
+                    && error.details.get("stage").map(String::as_str)
+                        == Some("route_directory_wait")
+        ),
+        "leader should observe its own route_directory_wait deadline: {leader_err:?}"
+    );
+    drop(dir_guard);
+
+    // Waiter must re-elect and succeed rather than inheriting leader's timeout.
+    let serve_successor = async {
+        let (second, _) = read_frame(&mut peer).await;
+        assert_eq!(second.request_id, first.request_id + 1);
+        peer.write_all(&frame_for(second.request_id, ready()))
+            .await
+            .unwrap();
+    };
+    let (waiter_binding, ()) = timeout(WAIT, async { tokio::join!(waiter, serve_successor) })
+        .await
+        .unwrap();
+    assert_eq!(waiter_binding.unwrap().max_payload_size(), 2048);
+
+    drop(peer);
+    crate::tests::close_listener(listener).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

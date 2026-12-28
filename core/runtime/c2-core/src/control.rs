@@ -139,6 +139,7 @@ mod tests {
             runtime.shutdown_direct_ipc("ipc://unused", timeout),
             Err(LifecycleError::Configuration(_))
         ));
+        assert!(!runtime.local_endpoint_frozen());
         runtime
             .set_local_endpoint(LocalEndpointOptions::default())
             .unwrap();

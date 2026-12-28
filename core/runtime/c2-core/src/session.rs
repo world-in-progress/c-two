@@ -820,18 +820,17 @@ impl Runtime {
                 let mut progress =
                     shutdown_lock(&transaction.outcome, deadline, "core_shutdown_outcome_wait")?;
                 if progress.outcome.is_none() {
+                    let seal_host = execution._host.clone();
                     execution.seed = seal.map(|seal| seal.commit());
                     progress.retirement = Some(execution);
                     state.client_domain.close_operations();
                     state.server_role.close_operations();
-                    if let Some(host) = &progress
-                        .retirement
-                        .as_ref()
-                        .and_then(|exec| exec._host.clone())
-                    {
+                    state.retirement = Some(transaction.clone());
+                    drop(progress);
+                    drop(state);
+                    if let Some(host) = seal_host {
                         host.seal_all_topics_for_shutdown();
                     }
-                    state.retirement = Some(transaction.clone());
                     return Ok(RuntimeShutdownReceipt {
                         transaction: transaction.clone(),
                     });
@@ -848,6 +847,7 @@ impl Runtime {
             // The new worker first takes RuntimeState. It cannot execute until this
             // section has published both the scope and its permanent admission fence.
             self.spawn_shutdown_driver(transaction.clone(), work, historical)?;
+            let seal_host = execution._host.clone();
             execution.seed = seal.map(|seal| seal.commit());
             transaction.outcome.lock().retirement = Some(execution);
             if existing.is_none() {
@@ -858,16 +858,11 @@ impl Runtime {
             // Permanent retirement closes both role domains' call admission.
             state.client_domain.close_operations();
             state.server_role.close_operations();
-            if let Some(host) = &transaction
-                .outcome
-                .lock()
-                .retirement
-                .as_ref()
-                .and_then(|exec| exec._host.clone())
-            {
+            state.retirement = Some(transaction.clone());
+            drop(state);
+            if let Some(host) = seal_host {
                 host.seal_all_topics_for_shutdown();
             }
-            state.retirement = Some(transaction.clone());
             return Ok(RuntimeShutdownReceipt { transaction });
         }
     }
@@ -1822,13 +1817,17 @@ impl Runtime {
     /// overrides truthfully.
     pub fn server_ipc_config(&self) -> Result<c2_config::ServerIpcConfig, LifecycleError> {
         ensure_owner_process()?;
+        if let Some(frozen) = self.state.lock().server_role.resolved() {
+            return Ok(frozen.ipc);
+        }
+        let catalog = self.load_role_catalog();
         let state = self.state.lock();
         if let Some(frozen) = state.server_role.resolved() {
             return Ok(frozen.ipc);
         }
         let overrides = state.server_role.overrides().clone();
         drop(state);
-        let catalog = self.load_role_catalog()?;
+        let catalog = catalog?;
         c2_config::ConfigResolver::resolve_server(&overrides, &catalog)
             .map(|resolved| resolved.ipc)
             .map_err(|error| LifecycleError::Configuration(error.to_string()))
@@ -3214,6 +3213,28 @@ impl Runtime {
         Ok(projection)
     }
 
+    fn get_or_init_shared_executor(
+        slot: &'static OnceLock<tokio::runtime::Runtime>,
+        init_lock: &'static Mutex<()>,
+        build: impl FnOnce() -> Result<tokio::runtime::Runtime, String>,
+    ) -> Result<&'static tokio::runtime::Runtime, LifecycleError> {
+        if let Some(runtime) = slot.get() {
+            return Ok(runtime);
+        }
+        let _guard = init_lock.lock();
+        if let Some(runtime) = slot.get() {
+            return Ok(runtime);
+        }
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
+            .unwrap_or_else(|_| Err("executor initialization panicked".into()))
+            .map_err(|error| {
+                LifecycleError::Server(crate::ServerFailure::new(format!(
+                    "failed to create runtime: {error}"
+                )))
+            })?;
+        Ok(slot.get_or_init(|| built))
+    }
+
     pub(crate) fn server_runtime() -> Result<&'static tokio::runtime::Runtime, LifecycleError> {
         ensure_owner_process()?;
         #[cfg(test)]
@@ -3222,25 +3243,16 @@ impl Runtime {
                 "failed to create runtime: injected test failure".to_string(),
             )));
         }
-        static EXECUTOR: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
-        EXECUTOR
-            .get_or_init(|| {
-                std::panic::catch_unwind(|| {
-                    tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(2)
-                        .thread_name("c2-server-ctrl")
-                        .enable_all()
-                        .build()
-                        .map_err(|error| error.to_string())
-                })
-                .unwrap_or_else(|_| Err("executor initialization panicked".into()))
-            })
-            .as_ref()
-            .map_err(|error| {
-                LifecycleError::Server(crate::ServerFailure::new(format!(
-                    "failed to create runtime: {error}"
-                )))
-            })
+        static EXECUTOR: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        static INIT_LOCK: Mutex<()> = Mutex::new(());
+        Self::get_or_init_shared_executor(&EXECUTOR, &INIT_LOCK, || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("c2-server-ctrl")
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+        })
     }
 
     fn relay_cleanup(
@@ -4118,6 +4130,34 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(worker_name.as_deref(), Some("c2-server-ctrl"));
+    }
+
+    #[test]
+    fn shared_executor_retries_after_initial_build_failure() {
+        static TEST_EXECUTOR: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        static TEST_INIT_LOCK: Mutex<()> = Mutex::new(());
+        let first = Runtime::get_or_init_shared_executor(&TEST_EXECUTOR, &TEST_INIT_LOCK, || {
+            Err("transient thread exhaustion".into())
+        });
+        assert!(first.is_err());
+        let panicked =
+            Runtime::get_or_init_shared_executor(&TEST_EXECUTOR, &TEST_INIT_LOCK, || {
+                panic!("transient panic")
+            });
+        assert!(panicked.is_err());
+        let recovered =
+            Runtime::get_or_init_shared_executor(&TEST_EXECUTOR, &TEST_INIT_LOCK, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())
+            })
+            .expect("retry after transient failure should initialize executor");
+        let cached = Runtime::get_or_init_shared_executor(&TEST_EXECUTOR, &TEST_INIT_LOCK, || {
+            Err("must not re-run after success".into())
+        })
+        .expect("cached executor must be reused");
+        assert!(std::ptr::eq(recovered, cached));
     }
 
     fn register_dummy(server: &Arc<c2_server::Server>, name: &str) {

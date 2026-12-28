@@ -1677,6 +1677,29 @@ impl Runtime {
                 attempt,
                 displaced_hook,
             } => {
+                struct StartCompletionGuard<'a> {
+                    runtime: &'a Runtime,
+                    attempt: &'a crate::session::HostStartup,
+                    completed: bool,
+                }
+                impl Drop for StartCompletionGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.completed {
+                            self.runtime.complete_host_start(
+                                self.attempt,
+                                Err(LifecycleError::Server(crate::ServerFailure::new(
+                                    "host startup aborted unexpectedly".to_string(),
+                                ))),
+                                None,
+                            );
+                        }
+                    }
+                }
+                let mut guard = StartCompletionGuard {
+                    runtime: self,
+                    attempt: &attempt,
+                    completed: false,
+                };
                 let mut receipt = None;
                 let result = self.start_admitted_host(
                     start,
@@ -1685,6 +1708,7 @@ impl Runtime {
                     &mut receipt,
                 );
                 self.complete_host_start(&attempt, result.clone(), receipt.clone());
+                guard.completed = true;
                 // A user-defined destructor can observe the Runtime's startup.
                 drop(displaced_hook);
                 (result, receipt)

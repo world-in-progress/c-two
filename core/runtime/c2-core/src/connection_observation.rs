@@ -3,9 +3,9 @@
 //! SDK sync entry points validate and project their parameters, release
 //! their interpreter lock, and delegate the wait here; they never build a
 //! Tokio runtime or receive a generic block-on escape hatch. Each wait
-//! drives the existing async observation surface on the same short-lived
-//! current-thread runtime as the Host/session sync seams, so observers
-//! still retain no runtime, transport, or lease by waiting.
+//! drives the existing async observation surface on the shared server
+//! control executor, so observers still retain no runtime, transport, or
+//! lease by waiting.
 
 use std::time::Duration;
 

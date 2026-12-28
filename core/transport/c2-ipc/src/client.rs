@@ -3340,13 +3340,22 @@ impl IpcClient {
                     receiver: rx,
                 };
                 let result = self.lookup_route_contract_wire(expected).await;
-                tx.send_replace(Some(
-                    result
-                        .as_ref()
-                        .cloned()
-                        .map_err(stream::clone_observation_error),
-                ));
+                // Remove the flight before waking waiters so any lookup
+                // arriving after observation starts a fresh authoritative query.
                 drop(flight);
+                let caller_deadline_only = matches!(
+                    &result,
+                    Err(IpcError::LocalCallRejected(error))
+                        if error.code == ErrorCode::CallDeadlineExceeded
+                );
+                if !caller_deadline_only {
+                    tx.send_replace(Some(
+                        result
+                            .as_ref()
+                            .cloned()
+                            .map_err(stream::clone_observation_error),
+                    ));
+                }
                 return result;
             }
             if let Ok(result) = rx.wait_for(Option::is_some).await {
@@ -3374,16 +3383,28 @@ impl IpcClient {
             return Err(Self::route_nack_error(&payload));
         }
         let response = decode_route_lookup_response(&payload).map_err(IpcError::Protocol)?;
+        let response_route_name = match &response {
+            RouteLookupResponse::Ready { current }
+            | RouteLookupResponse::ContractMismatch { current } => current.route_name.as_str(),
+            RouteLookupResponse::NotFound { route_name }
+            | RouteLookupResponse::Removed { route_name }
+            | RouteLookupResponse::Closed { route_name, .. } => route_name.as_str(),
+        };
+        if response_route_name != expected.route_name {
+            return Err(IpcError::Protocol(format!(
+                "route lookup response route mismatch: expected {}, got {response_route_name}",
+                expected.route_name
+            )));
+        }
         match response {
             RouteLookupResponse::Ready { current } => {
-                let mut directory = connect_directory_write(&self.route_directory)?;
-                if current.route_name != expected.route_name {
-                    return Err(IpcError::RouteNotFound(expected.route_name.clone()));
-                }
                 if current.state != RouteStateWire::Ready {
-                    directory.remove_route(&current.route_name);
-                    return Err(IpcError::RouteNotFound(current.route_name));
+                    return Err(IpcError::Protocol(format!(
+                        "route lookup Ready response carried non-ready state {:?} for {}",
+                        current.state, current.route_name
+                    )));
                 }
+                let mut directory = connect_directory_write(&self.route_directory)?;
                 let table = MethodTable::from_record(&current);
                 let result =
                     Self::validate_method_table_contract(&current.route_name, &table, expected);

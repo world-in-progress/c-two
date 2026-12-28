@@ -886,9 +886,7 @@ impl RouteTopics {
     }
 
     pub fn close(&self, cause: TopicCloseCause) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        self.closed.store(true, Ordering::Release);
         for channel in self.channels.values() {
             channel.close(cause);
         }
@@ -1255,4 +1253,65 @@ fn subscription_slot_error(topic_name: &str, error: RetentionError) -> C2Error {
         ("used".into(), error.used_operations.to_string()),
         ("max".into(), error.max_operations.to_string()),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn concurrent_route_topics_close_waits_until_every_channel_is_closed() {
+        let budget = DomainBudget::from_limits(&c2_config::DomainLimits::default());
+        let expected = ExpectedRouteContract {
+            route_name: "grid".into(),
+            crm_ns: "test.topic".into(),
+            crm_name: "Grid".into(),
+            crm_ver: "0.1.0".into(),
+            abi_hash: "a".repeat(64),
+            signature_hash: "b".repeat(64),
+        };
+        let configs = BTreeMap::from([(
+            "ticks".to_string(),
+            TopicConfig { capacity: 4 },
+        )]);
+        let topics = RouteTopics::new(expected, &configs, budget, None, 1024);
+        let publisher = topics.publisher("ticks").unwrap();
+        let channel = topics.channels.get("ticks").unwrap().clone();
+
+        // Hold channel.state so the first close() marks RouteTopics.closed
+        // before completing channel.close(). A second concurrent close() must
+        // not return early while the channel can still accept publishes.
+        let channel_guard = channel.state.lock();
+        let (first_done_tx, first_done_rx) = mpsc::channel();
+        let (second_done_tx, second_done_rx) = mpsc::channel();
+        let first_topics = topics.clone();
+        let first = std::thread::spawn(move || {
+            first_topics.close(TopicCloseCause::HostShutdown);
+            first_done_tx.send(()).unwrap();
+        });
+        while !topics.is_closed() {
+            std::thread::yield_now();
+        }
+        let second_topics = topics.clone();
+        let second = std::thread::spawn(move || {
+            second_topics.close(TopicCloseCause::HostShutdown);
+            second_done_tx.send(()).unwrap();
+        });
+        assert!(
+            second_done_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "second close() returned while channel was still open"
+        );
+        drop(channel_guard);
+        first_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        second_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+
+        let err = publisher.publish_bytes(b"late").unwrap_err();
+        assert_eq!(err.code, ErrorCode::ResourceClosed);
+    }
 }
