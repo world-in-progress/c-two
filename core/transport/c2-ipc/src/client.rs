@@ -3668,6 +3668,22 @@ impl IpcClient {
         self.chunk_registry.lock().take();
     }
 
+    /// Abort local I/O on a read-only control client when no business calls or
+    /// SHM loans exist. Returns `false` and preserves normal drain if any
+    /// business call or loan is active.
+    pub fn abort_control_only(&self) -> bool {
+        if is_forked_child() {
+            return false;
+        }
+        let closed = match self.driver.read().as_ref() {
+            Some(conn) => conn.abort_control_only(),
+            None => true,
+        };
+        self.pool.lock().take();
+        self.chunk_registry.lock().take();
+        closed
+    }
+
     /// Exact request-pool owner for bounded lock-contention tests. This is
     /// absent from default builds and never substitutes for release authority.
     #[cfg(any(test, feature = "test-support"))]

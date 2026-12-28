@@ -194,16 +194,17 @@ mod tests {
 
     #[test]
     fn default_bridge_log_filter_keeps_c2_diagnostics_and_suppresses_noisy_targets() {
-        let filter = default_bridge_log_filter().to_string();
-        let mut directives: Vec<_> = filter.split(',').collect();
-        directives.sort_unstable();
-        assert_eq!(
-            directives,
-            [
-                "info",
-                "iroh_relay::protos::streams=off",
-                "iroh_relay::server::http_server=off",
-            ]
-        );
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(default_bridge_log_filter())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            use tracing::Level;
+
+            assert!(tracing::enabled!(target: "c2_mesh::bridge", Level::INFO));
+            assert!(tracing::enabled!(target: "c2_mesh::bridge", Level::WARN));
+            assert!(!tracing::enabled!(target: "c2_mesh::bridge", Level::DEBUG));
+            assert!(!tracing::enabled!(target: "iroh_relay::server::http_server", Level::ERROR));
+            assert!(!tracing::enabled!(target: "iroh_relay::protos::streams", Level::ERROR));
+        });
     }
 }

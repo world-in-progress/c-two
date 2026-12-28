@@ -23,12 +23,12 @@ use c2_mem::DomainBudget;
 use parking_lot::RwLock;
 use parking_lot::RwLockWriteGuard;
 
-use crate::relay::authority::{
-    ControlError, LocalRegistration, RegisterLocalResult, RouteAuthority, UnregisterLocalResult,
-};
+use crate::relay::authority::{ControlError, RouteAuthority, UnregisterLocalResult};
+#[cfg(test)]
+use crate::relay::authority::{LocalRegistration, RegisterLocalResult};
 use crate::relay::conn_pool::{
-    AcquireError as PoolAcquireError, CachedClient, ConnectionPool, OwnerReplaceError,
-    OwnerReplacementEvidence, OwnerToken, UpstreamLease,
+    AcquireError as PoolAcquireError, CachedClient, ConnectionPool, OwnerReplaceError, OwnerToken,
+    UpstreamLease,
 };
 use crate::relay::iroh_transport::{AuthenticatedIrohPeer, RevokedPeerConnections};
 use crate::relay::peer::PeerSender;
@@ -79,7 +79,6 @@ impl Drop for RouteTableWrite<'_> {
 struct UpstreamControls {
     closed: bool,
     tasks: HashMap<UpstreamOwnerKey, UpstreamControlTask>,
-    upstream_watch_unavailable: HashMap<UpstreamOwnerKey, String>,
 }
 
 #[cfg(test)]
@@ -142,6 +141,7 @@ pub struct RelayState {
     pub(crate) clients: Arc<crate::relay::client_lifecycle::ClientLifecycle>,
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 pub enum RegisterCommitResult {
     Registered { entry: RouteEntry },
@@ -161,14 +161,13 @@ pub enum UnregisterResult {
     AlreadyRemoved,
     NotFound,
     OwnerMismatch,
+    Invalid {
+        reason: String,
+    },
 }
 
 pub enum UpstreamAcquireError {
     NotFound,
-    WatchUnavailable {
-        route: RouteEntry,
-        reason: String,
-    },
     Unreachable {
         route: RouteEntry,
         address: String,
@@ -188,7 +187,9 @@ impl From<UpstreamAcquireError> for UpstreamSnapshotError {
     }
 }
 
-fn expected_contract_for_route(route: &RouteEntry) -> c2_contract::ExpectedRouteContract {
+pub(super) fn expected_contract_for_route(
+    route: &RouteEntry,
+) -> c2_contract::ExpectedRouteContract {
     c2_contract::ExpectedRouteContract {
         route_name: route.name.clone(),
         crm_ns: route.crm_ns.clone(),
@@ -240,7 +241,6 @@ impl RelayState {
             disseminator,
             endpoint_context,
             DomainBudget::from_limits(&DomainLimits::default()),
-            c2_config::IDLE_CONNECTION_TIMEOUT,
         )
     }
 
@@ -250,19 +250,11 @@ impl RelayState {
         disseminator: Arc<dyn crate::relay::disseminator::Disseminator>,
         endpoint_context: LocalEndpointContext,
         budget: DomainBudget,
-        owner_idle_timeout: Duration,
     ) -> Self {
         let peer_client =
             Arc::new(PeerHttpClient::new(&config, None, None).expect("test peer HTTP client"));
-        Self::new_with_peer_client(
-            config,
-            disseminator,
-            peer_client,
-            endpoint_context,
-            budget,
-            owner_idle_timeout,
-        )
-        .expect("test relay instance ID")
+        Self::new_with_peer_client(config, disseminator, peer_client, endpoint_context, budget)
+            .expect("test relay instance ID")
     }
 
     pub(super) fn new_with_peer_client(
@@ -271,7 +263,6 @@ impl RelayState {
         peer_client: Arc<PeerHttpClient>,
         endpoint_context: LocalEndpointContext,
         budget: DomainBudget,
-        owner_idle_timeout: Duration,
     ) -> Result<Self, getrandom::Error> {
         let mut instance = [0; 16];
         getrandom::fill(&mut instance)?;
@@ -280,7 +271,7 @@ impl RelayState {
         Ok(Self {
             route_table: RwLock::new(RouteTable::new(config.relay_id.clone())),
             join_sync: Default::default(),
-            conn_pool: ConnectionPool::with_owner_lease_duration(Some(owner_idle_timeout)),
+            conn_pool: ConnectionPool::new(),
             upstream_controls: RwLock::new(UpstreamControls::default()),
             #[cfg(test)]
             registration_watch_seam: parking_lot::Mutex::new(None),
@@ -361,11 +352,16 @@ impl RelayState {
 
     // -- Transactional: route + connection together --
 
+    #[cfg(test)]
     pub(crate) fn commit_register_upstream(
         &self,
         registration: LocalRegistration,
     ) -> RegisterCommitResult {
-        match RouteAuthority::new(self).register_local(registration) {
+        let authority = RouteAuthority::new(self);
+        match authority
+            .validate_test_registration(&registration)
+            .and_then(|()| authority.register_local(registration))
+        {
             Ok(RegisterLocalResult::Registered { entry }) => {
                 RegisterCommitResult::Registered { entry }
             }
@@ -388,11 +384,11 @@ impl RelayState {
             | Err(ControlError::ContractMismatch { reason }) => {
                 RegisterCommitResult::Invalid { reason }
             }
-            Err(ControlError::OwnerMismatch) | Err(ControlError::NotFound) => {
-                RegisterCommitResult::Duplicate {
-                    existing_address: "<unknown>".to_string(),
-                }
-            }
+            Err(
+                ControlError::OwnerMismatch | ControlError::NotFound | ControlError::IntentPaused,
+            ) => RegisterCommitResult::Duplicate {
+                existing_address: "<unknown>".to_string(),
+            },
         }
     }
 
@@ -413,16 +409,10 @@ impl RelayState {
             }
             Ok(UnregisterLocalResult::AlreadyUnregistered) => UnregisterResult::AlreadyRemoved,
             Err(ControlError::NotFound) => UnregisterResult::NotFound,
-            Err(ControlError::OwnerMismatch)
-            | Err(ControlError::AddressMismatch { .. })
-            | Err(ControlError::InvalidName { .. })
-            | Err(ControlError::InvalidServerId { .. })
-            | Err(ControlError::InvalidServerInstanceId { .. })
-            | Err(ControlError::InvalidAddress { .. })
-            | Err(ControlError::ContractMismatch { .. }) => UnregisterResult::OwnerMismatch,
-            Err(ControlError::DuplicateRoute { .. } | ControlError::PeerRouteHeld { .. }) => {
-                UnregisterResult::OwnerMismatch
-            }
+            Err(
+                ControlError::InvalidName { reason } | ControlError::InvalidServerId { reason },
+            ) => UnregisterResult::Invalid { reason },
+            Err(_) => UnregisterResult::OwnerMismatch,
         }
     }
 
@@ -639,40 +629,6 @@ impl RelayState {
 
         let lease_address = lease.address();
         let expected_contract = expected_contract_for_route(expected);
-        if let Some(reason) = self.upstream_control_watch_unavailable_for_route(expected) {
-            match lease.client().lookup_route(&expected_contract).await {
-                Ok(()) => {}
-                Err(error) if should_treat_as_semantic_route_failure(&error) => {
-                    if !is_route_local_acquire_failure(&error)
-                        && let Some(old_client) = lease.evict_current_client()
-                    {
-                        self.close_failed_acquire_client(&old_client).await;
-                    }
-                    drop(lease);
-                    return Err(self.classify_upstream_acquire_failure(
-                        expected,
-                        UpstreamAcquireError::Unreachable {
-                            route: expected.clone(),
-                            address: lease_address,
-                            error,
-                        },
-                    ));
-                }
-                Err(error) => {
-                    if let Some(old_client) = lease.evict_current_client() {
-                        self.close_failed_acquire_client(&old_client).await;
-                    }
-                    drop(lease);
-                    return Err(self.classify_upstream_acquire_failure(
-                        expected,
-                        UpstreamAcquireError::WatchUnavailable {
-                            route: expected.clone(),
-                            reason: format!("{reason}; route lookup unavailable: {error}"),
-                        },
-                    ));
-                }
-            }
-        }
         #[cfg(test)]
         Self::pause_for_test(&self.acquire_lookup_seam).await;
         let binding = match lease.client().acquire_route(&expected_contract).await {
@@ -839,10 +795,8 @@ impl RelayState {
         &self,
         key: &UpstreamEndpointKey,
         token: &OwnerToken,
-        evidence: OwnerReplacementEvidence,
     ) -> Result<(), OwnerReplaceError> {
-        self.conn_pool
-            .validate_replaceable_owner_token(key, token, evidence)
+        self.conn_pool.validate_replaceable_owner_token(key, token)
     }
 
     pub(crate) fn connection_lookup(&self, name: &str) -> CachedClient {
@@ -949,63 +903,6 @@ impl RelayState {
         *self.acquire_lookup_seam.lock() = Some((entered, resume));
     }
 
-    pub(crate) fn set_upstream_watch_status(
-        &self,
-        key: &UpstreamOwnerKey,
-        token: &Arc<()>,
-        reason: Option<String>,
-    ) {
-        let mut controls = self.upstream_controls.write();
-        if controls
-            .tasks
-            .get(key)
-            .is_some_and(|task| task.token_matches(token))
-        {
-            match reason {
-                Some(reason) => {
-                    controls
-                        .upstream_watch_unavailable
-                        .insert(key.clone(), reason);
-                }
-                None => {
-                    controls.upstream_watch_unavailable.remove(key);
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mark_upstream_control_watch_unavailable(
-        &self,
-        key: &UpstreamOwnerKey,
-        reason: impl Into<String>,
-    ) {
-        self.upstream_controls
-            .write()
-            .upstream_watch_unavailable
-            .insert(key.clone(), reason.into());
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_upstream_control_watch_unavailable(&self, key: &UpstreamOwnerKey) {
-        self.upstream_controls
-            .write()
-            .upstream_watch_unavailable
-            .remove(key);
-    }
-
-    pub(crate) fn upstream_control_watch_unavailable_for_route(
-        &self,
-        route: &RouteEntry,
-    ) -> Option<String> {
-        let key = upstream_control::owner_key_for_route(route)?;
-        self.upstream_controls
-            .read()
-            .upstream_watch_unavailable
-            .get(&key)
-            .cloned()
-    }
-
     pub(crate) fn local_routes_for_owner(&self, key: &UpstreamOwnerKey) -> Vec<RouteEntry> {
         self.route_table
             .read()
@@ -1027,7 +924,6 @@ impl RelayState {
             .is_some_and(|task| task.token_matches(token))
         {
             controls.tasks.remove(key);
-            controls.upstream_watch_unavailable.remove(key);
         }
     }
 
@@ -1047,7 +943,6 @@ impl RelayState {
             .is_some_and(|task| task.token_matches(token))
         {
             controls.tasks.remove(key);
-            controls.upstream_watch_unavailable.remove(key);
         }
         true
     }
@@ -1062,7 +957,6 @@ impl RelayState {
                 return;
             }
             let mut controls = self.upstream_controls.write();
-            controls.upstream_watch_unavailable.remove(&key);
             controls.tasks.remove(&key)
         };
         if let Some(task) = task {
@@ -1083,7 +977,8 @@ impl RelayState {
         &self,
         key: &UpstreamEndpointKey,
     ) -> Option<Arc<IpcClient>> {
-        if self.route_table.read().has_local_route_for_endpoint(key) {
+        let table = self.route_table.read();
+        if table.has_local_route_for_endpoint(key) {
             None
         } else {
             self.conn_pool.remove(key)
@@ -1123,7 +1018,6 @@ impl RelayState {
         {
             self.clients.adopt_for_test(&client);
             self.conn_pool.reconnect(&key, client);
-            self.conn_pool.set_connected_for_test(&key, true);
         }
     }
 
@@ -1776,7 +1670,7 @@ mod tests {
         replacement_during_acquire(false, 2).await;
     }
 
-    async fn shared_acquire_transition(transition: AcquireTransition, watch_unavailable: bool) {
+    async fn shared_acquire_transition(transition: AcquireTransition) {
         use futures::FutureExt;
         let mut fixture = AcquireFixture::new().await;
         let mut blocked_b = None;
@@ -1866,13 +1760,6 @@ mod tests {
                 allocations, 0,
                 "Core releases the SHM request before invoking A"
             );
-            if watch_unavailable {
-                let key = super::super::upstream_control::owner_key_for_route(&fixture.entries[1])
-                    .unwrap();
-                fixture
-                    .state
-                    .mark_upstream_control_watch_unavailable(&key, "controlled watcher absence");
-            }
             let rejected = acquire_step(
                 fixture
                     .state
@@ -2017,27 +1904,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_inflight_call_survives_closed_acquire() {
-        shared_acquire_transition(AcquireTransition::Closed, false).await;
+        shared_acquire_transition(AcquireTransition::Closed).await;
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_inflight_call_survives_removed_acquire() {
-        shared_acquire_transition(AcquireTransition::Removed, false).await;
+        shared_acquire_transition(AcquireTransition::Removed).await;
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_inflight_call_survives_stale_acquire() {
-        shared_acquire_transition(AcquireTransition::Reregistered, false).await;
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shared_inflight_call_survives_watch_unavailable_closed_acquire() {
-        shared_acquire_transition(AcquireTransition::Closed, true).await;
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shared_inflight_call_survives_watch_unavailable_removed_acquire() {
-        shared_acquire_transition(AcquireTransition::Removed, true).await;
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shared_inflight_call_survives_watch_unavailable_stale_acquire() {
-        shared_acquire_transition(AcquireTransition::Reregistered, true).await;
+        shared_acquire_transition(AcquireTransition::Reregistered).await;
     }
 
     #[test]
@@ -2411,109 +2286,6 @@ mod tests {
         assert!(state.conn_pool.list_connections().is_empty());
     }
 
-    #[tokio::test]
-    async fn upstream_watch_status_preserves_owner_and_fences_task_generations() {
-        let state = Arc::new(RelayState::new(test_config(), null_disseminator()));
-        let entry = register_local(
-            &state,
-            "grid",
-            "server-grid",
-            "ipc://grid",
-            Arc::new(IpcClient::new("ipc://grid").unwrap()),
-        );
-        let key = upstream_control::owner_key_for_route(&entry).unwrap();
-        state.mark_upstream_control_watch_unavailable(&key, "watch stream closed");
-
-        let reason = state
-            .upstream_control_watch_unavailable_for_route(&entry)
-            .expect("watch-unavailable reason recorded");
-        assert!(reason.contains("watch stream closed"));
-        assert!(state.local_route("grid").is_some());
-        assert_eq!(state.with_route_table(|rt| rt.list_tombstones().len()), 0);
-
-        state.clear_upstream_control_watch_unavailable(&key);
-
-        assert!(
-            state
-                .upstream_control_watch_unavailable_for_route(&entry)
-                .is_none()
-        );
-        assert!(state.local_route("grid").is_some());
-
-        let old_token = Arc::new(());
-        let token = Arc::new(());
-        // Only the task/token bookkeeping is under test here; real control
-        // connections are covered by upstream_control tests; owner drain by
-        // client_lifecycle tests.
-        state.upstream_controls.write().tasks.insert(
-            key.clone(),
-            UpstreamControlTask::new(old_token.clone(), tokio::spawn(async {})),
-        );
-        state.set_upstream_watch_status(&key, &old_token, Some("old reason".into()));
-        let old_task = state.upstream_controls.write().tasks.insert(
-            key.clone(),
-            UpstreamControlTask::new(token.clone(), tokio::spawn(async {})),
-        );
-        old_task.unwrap().abort_and_wait().await;
-        state.set_upstream_watch_status(&key, &token, Some("new reason".into()));
-
-        state.set_upstream_watch_status(&key, &old_token, Some("late old error".into()));
-        state.set_upstream_watch_status(&key, &old_token, None);
-        state.clear_upstream_control_if_matches(&key, &old_token);
-        assert_eq!(state.controls_snapshot_for_test(), (false, 1));
-        assert_eq!(
-            state
-                .upstream_control_watch_unavailable_for_route(&entry)
-                .as_deref(),
-            Some("new reason")
-        );
-        state.set_upstream_watch_status(&key, &token, None);
-        assert!(
-            state
-                .upstream_control_watch_unavailable_for_route(&entry)
-                .is_none()
-        );
-        state.set_upstream_watch_status(&key, &token, Some("new error".into()));
-        state.clear_upstream_control_if_matches(&key, &token);
-        assert_eq!(state.controls_snapshot_for_test(), (false, 0));
-        state.set_upstream_watch_status(&key, &old_token, Some("after removal".into()));
-        assert!(
-            state
-                .upstream_control_watch_unavailable_for_route(&entry)
-                .is_none()
-        );
-        let token = Arc::new(());
-        state.upstream_controls.write().tasks.insert(
-            key.clone(),
-            UpstreamControlTask::new(token.clone(), tokio::spawn(async {})),
-        );
-        state.set_upstream_watch_status(&key, &token, Some("retained reason".into()));
-        state.stop_upstream_control_if_owner_idle_for_route(&entry);
-        assert_eq!(state.controls_snapshot_for_test(), (false, 1));
-        state.stop_upstream_controls().await;
-        assert_eq!(state.controls_snapshot_for_test(), (true, 0));
-        state.start_upstream_control(&entry);
-        state.set_upstream_watch_status(&key, &token, None);
-        state.set_upstream_watch_status(&key, &token, Some("after stop".into()));
-        state.clear_upstream_control_if_matches(&key, &token);
-        assert_eq!(
-            state
-                .upstream_control_watch_unavailable_for_route(&entry)
-                .as_deref(),
-            Some("retained reason")
-        );
-        assert!(matches!(
-            state.unregister_upstream("grid", "server-grid"),
-            UnregisterResult::Removed { .. }
-        ));
-        assert!(
-            state
-                .upstream_control_watch_unavailable_for_route(&entry)
-                .is_none()
-        );
-        assert_eq!(state.controls_snapshot_for_test(), (true, 0));
-    }
-
     #[test]
     fn unregister_upstream() {
         let state = RelayState::new(test_config(), null_disseminator());
@@ -2741,10 +2513,18 @@ mod tests {
     async fn candidate_preparation_does_not_grant_registration_right_after_race() {
         let state = RelayState::new(test_config(), null_disseminator());
         let replacement = RouteAuthority::new(&state)
-            .prepare_candidate_registration("grid", "server-candidate", "ipc://candidate")
+            .prepare_register(
+                "grid",
+                "server-candidate",
+                "instance-candidate",
+                "ipc://candidate",
+            )
             .await
             .unwrap();
-        assert!(replacement.is_none());
+        assert!(matches!(
+            replacement,
+            RegisterPreparation::Available { replacement: None }
+        ));
 
         let racer_result = test_commit_registration!(
             &state,

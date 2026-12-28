@@ -34,12 +34,14 @@ macro_rules! test_commit_registration {
                 route_uid: $route_uid,
             },
             replacement: $replacement,
+            intent: None,
         })
     }};
 }
 
 #[cfg(test)]
 mod admission_tests;
+pub use authority::{UpstreamTarget, UpstreamTargets};
 pub(crate) mod authority;
 pub(crate) mod background;
 pub(crate) mod client_lifecycle;

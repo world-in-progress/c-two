@@ -20,19 +20,22 @@ use axum::{
 };
 use futures::StreamExt;
 
+#[cfg(test)]
+use crate::relay::authority::RegisterPreparation;
 use crate::relay::authority::{
-    ClaimedRouteContract, ControlError, LocalRegistration, LocalRouteOwner, RegisterPreparation,
-    RegistrationWithdrawal, RouteAttestationError, RouteAuthority,
-    attest_ipc_pending_route_contract, attest_ipc_route_contract, read_ipc_route_contract,
+    ClaimedRouteContract, ControlError, RegistrationError, RegistrationResult, RegistrationSource,
+    RegistrationWithdrawal, RouteAttestationError, RouteAuthority, UpstreamTarget,
+    execute_registration,
 };
 use crate::relay::conn_pool::UpstreamLease;
-use crate::relay::gossip::{broadcast_route_announce, broadcast_route_withdraw};
+use crate::relay::gossip::broadcast_route_withdraw;
 use crate::relay::iroh_transport::MeshLane;
 use crate::relay::peer_forward;
 use crate::relay::peer_handlers;
 use crate::relay::route_table::valid_route_name;
-use crate::relay::server::connect_register_attestation_client;
-use crate::relay::state::{RegisterCommitResult, RelayState, UpstreamAcquireError};
+#[cfg(test)]
+use crate::relay::state::RegisterCommitResult;
+use crate::relay::state::{RelayState, UpstreamAcquireError};
 use crate::relay::types::{
     Locality, PeerStatus, RouteEntry, RouteResolutionError, UpstreamEndpointKey,
 };
@@ -101,10 +104,6 @@ struct ReadyRequestClient {
 
 enum RequestClient {
     Ready(Box<ReadyRequestClient>),
-    WatchUnavailable {
-        route: Box<RouteEntry>,
-        reason: String,
-    },
     NotFound,
     RouteError(c2_ipc::IpcError),
     Unreachable,
@@ -257,31 +256,6 @@ pub(super) fn phased_resource_unavailable_response(
         [
             ("route", route_name.to_string()),
             ("dispatch_phase", dispatch_phase.to_string()),
-        ],
-    )
-}
-
-fn route_watch_unavailable_response(route_name: &str, reason: impl Into<String>) -> Response {
-    c2_error_response(
-        StatusCode::SERVICE_UNAVAILABLE,
-        c2_error::ErrorCode::RouteWatchUnavailable,
-        format!("route watch unavailable for {route_name}"),
-        [("route", route_name.to_string()), ("reason", reason.into())],
-    )
-}
-
-fn phased_route_watch_unavailable_response(
-    route_name: &str,
-    reason: impl Into<String>,
-) -> Response {
-    c2_error_response(
-        StatusCode::SERVICE_UNAVAILABLE,
-        c2_error::ErrorCode::RouteWatchUnavailable,
-        format!("route watch unavailable for {route_name}"),
-        [
-            ("route", route_name.to_string()),
-            ("reason", reason.into()),
-            ("dispatch_phase", "pre_dispatch".to_string()),
         ],
     )
 }
@@ -621,7 +595,10 @@ fn register_contract_claim_from_body(
                 abi_hash: abi_hash.to_string(),
                 signature_hash: signature_hash.to_string(),
             };
-            if let Err(err) = c2_contract::validate_expected_route_contract(&claimed) {
+            if let Err(err) = c2_contract::validate_crm_tag(crm_ns, crm_name, crm_ver)
+                .and_then(|()| c2_contract::validate_contract_hash("abi_hash", abi_hash))
+                .and_then(|()| c2_contract::validate_contract_hash("signature_hash", signature_hash))
+            {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
@@ -1040,9 +1017,6 @@ async fn topic_handler(
                     route,
                 } = *ready;
                 (lease, binding, route)
-            }
-            RequestClient::WatchUnavailable { route, reason } => {
-                return phased_route_watch_unavailable_response(&route.name, reason);
             }
             RequestClient::NotFound => {
                 return resource_not_found_response(&route_name);
@@ -1464,431 +1438,172 @@ async fn handle_register(
             .into_response();
     }
 
-    if let Err(ControlError::InvalidServerInstanceId { reason }) =
-        RouteAuthority::new(&state).validate_server_instance_id(&server_instance_id)
-    {
-        eprintln!(
-            "[relay] Register rejected: name={name} server_id={server_id} address={address} reason={reason}"
-        );
-        return (StatusCode::BAD_REQUEST, reason).into_response();
-    }
-
-    let replacement_candidate = match RouteAuthority::new(&state)
-        .prepare_register(&name, &server_id, &server_instance_id, &address)
-        .await
-    {
-        Ok(RegisterPreparation::Available { replacement }) => replacement,
-        Ok(RegisterPreparation::SameOwner) => None,
-        Ok(RegisterPreparation::DuplicateAlive { existing_address })
-        | Err(ControlError::AddressMismatch { existing_address })
-        | Err(ControlError::DuplicateRoute { existing_address }) => {
-            eprintln!(
-                "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=duplicate existing_address={existing_address}"
-            );
-            return duplicate_route_response(&state, &name, Some(&existing_address), None);
-        }
-        Err(ControlError::InvalidName { reason })
-        | Err(ControlError::InvalidServerId { reason })
-        | Err(ControlError::InvalidServerInstanceId { reason })
-        | Err(ControlError::InvalidAddress { reason })
-        | Err(ControlError::ContractMismatch { reason }) => {
-            eprintln!(
-                "[relay] Register rejected: name={name} server_id={server_id} address={address} reason={reason}"
-            );
-            return (StatusCode::BAD_REQUEST, reason).into_response();
-        }
-        Err(ControlError::PeerRouteHeld { registrations }) => {
-            return duplicate_route_response(&state, &name, None, Some(registrations));
-        }
-        Err(ControlError::OwnerMismatch) | Err(ControlError::NotFound) => {
-            eprintln!(
-                "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=owner_not_replaceable"
-            );
-            return (StatusCode::CONFLICT, "Route owner is not replaceable").into_response();
-        }
-    };
-
-    // Connect IPC client and attest the registered route contract.
-    let (client, contract) = {
-        let mut c = match connect_register_attestation_client(
-            &address,
-            state.endpoint_context(),
-            &state.clients,
-        )
-        .await
+    let target =
+        match UpstreamTarget::validate(state.endpoint_context(), name.clone(), server_id, &address)
         {
-            Ok(client) => client,
-            Err(e) => {
-                eprintln!(
-                    "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=connect_failed error={e}"
-                );
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({"error": format!("Failed to connect upstream '{name}' at {address}: {e}")})),
-                )
-                    .into_response();
-            }
+            Ok(target) => target,
+            Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
         };
-        let identity_matches = c.server_id() == Some(server_id.as_str())
-            && c.server_instance_id() == Some(server_instance_id.as_str());
-        if !identity_matches {
-            close_client(c);
+    let claimed = claimed_contract
+        .as_ref()
+        .map(|expected| ClaimedRouteContract {
+            expected,
+            max_payload_size,
+        });
+    let prepare_token = registration_token.as_deref().filter(|_| prepare_only);
+    let result = execute_registration(
+        &state,
+        &target,
+        RegistrationSource::Anchor {
+            server_instance_id: &server_instance_id,
+            claimed,
+            max_payload_size,
+            prepare_token,
+        },
+    )
+    .await;
+    match result {
+        Ok(RegistrationResult::Prepared) => {
             eprintln!(
-                "[relay] Register rejected: name={name} server_id={server_id} server_instance_id={server_instance_id} address={address} reason=identity_mismatch"
+                "[relay] Register prepared: name={name} server_id={} address={address}",
+                target.server_id()
             );
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": format!("IPC server identity mismatch for upstream '{name}' at {address}"),
-                })),
+            (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({"status": "prepared", "name": name })),
             )
-                .into_response();
+                .into_response()
         }
-        let contract = match claimed_contract.as_ref() {
-            Some(claimed_contract) => match attest_ipc_route_contract(
-                &c,
-                ClaimedRouteContract {
-                    expected: claimed_contract,
-                    max_payload_size,
-                },
-            )
-            .await
-            {
-                Ok(contract) => contract,
-                Err(RouteAttestationError::ContractMismatch { reason }) => {
-                    close_client(c);
-                    eprintln!(
-                        "[relay] Register rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                    );
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "error": reason })),
-                    )
-                        .into_response();
-                }
-                Err(RouteAttestationError::NotFound) => {
-                    if !prepare_only {
-                        close_client(c);
-                        eprintln!(
-                            "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=pending_route_not_committed"
-                        );
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({
-                                "error": "PendingRouteNotCommitted",
-                                "message": format!("IPC upstream at {address} does not export committed route '{name}'"),
-                            })),
-                        )
-                            .into_response();
-                    }
-                    let Some(registration_token) = registration_token.as_deref() else {
-                        close_client(c);
-                        eprintln!(
-                            "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=missing_registration_token"
-                        );
-                        return (
-                                StatusCode::BAD_REQUEST,
-                                Json(serde_json::json!({
-                                    "error": "PendingRouteAttestationRequired",
-                                    "message": format!("IPC upstream at {address} does not export committed route '{name}' and no registration_token was provided"),
-                                })),
-                        )
-                            .into_response();
-                    };
-                    match attest_ipc_pending_route_contract(
-                        &mut c,
-                        registration_token,
-                        ClaimedRouteContract {
-                            expected: claimed_contract,
-                            max_payload_size,
-                        },
-                    )
-                    .await
-                    {
-                        Ok(contract) => contract,
-                        Err(RouteAttestationError::ContractMismatch { reason }) => {
-                            close_client(c);
-                            eprintln!(
-                                "[relay] Register rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                            );
-                            return (
-                                StatusCode::BAD_REQUEST,
-                                Json(serde_json::json!({ "error": reason })),
-                            )
-                                .into_response();
-                        }
-                        Err(RouteAttestationError::NotFound) => {
-                            close_client(c);
-                            eprintln!(
-                                "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=pending_route_not_attested"
-                            );
-                            return (
-                                    StatusCode::BAD_REQUEST,
-                                    Json(serde_json::json!({
-                                        "error": format!("IPC upstream at {address} does not attest pending route '{name}'"),
-                                    })),
-                                )
-                                    .into_response();
-                        }
-                        Err(RouteAttestationError::UpstreamUnavailable { reason }) => {
-                            close_client(c);
-                            eprintln!(
-                                "[relay] Register rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                            );
-                            return (
-                                StatusCode::BAD_GATEWAY,
-                                Json(serde_json::json!({ "error": reason })),
-                            )
-                                .into_response();
-                        }
-                    }
-                }
-                Err(RouteAttestationError::UpstreamUnavailable { reason }) => {
-                    close_client(c);
-                    eprintln!(
-                        "[relay] Register rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                    );
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(serde_json::json!({ "error": reason })),
-                    )
-                        .into_response();
-                }
-            },
-            None => match c.rebuild_route_catalog().await {
-                Ok(()) => match read_ipc_route_contract(&c, &name).await {
-                    Ok(contract) => contract,
-                    Err(RouteAttestationError::NotFound) => {
-                        close_client(c);
-                        eprintln!(
-                            "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=route_not_exported"
-                        );
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({
-                                "error": format!("IPC upstream at {address} does not export route '{name}'"),
-                            })),
-                        )
-                            .into_response();
-                    }
-                    Err(RouteAttestationError::ContractMismatch { reason }) => {
-                        close_client(c);
-                        eprintln!(
-                            "[relay] Register rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                        );
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::json!({ "error": reason })),
-                        )
-                            .into_response();
-                    }
-                    Err(RouteAttestationError::UpstreamUnavailable { reason }) => {
-                        close_client(c);
-                        eprintln!(
-                            "[relay] Register rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                        );
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            Json(serde_json::json!({ "error": reason })),
-                        )
-                            .into_response();
-                    }
-                },
-                Err(c2_ipc::IpcError::RouteNotFound(_)) => {
-                    close_client(c);
-                    eprintln!(
-                        "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=route_not_exported"
-                    );
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": format!("IPC upstream at {address} does not export route '{name}'"),
-                        })),
-                    )
-                        .into_response();
-                }
-                Err(c2_ipc::IpcError::ContractMismatch(reason))
-                | Err(c2_ipc::IpcError::Protocol(reason)) => {
-                    close_client(c);
-                    eprintln!(
-                        "[relay] Register rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                    );
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({ "error": reason })),
-                    )
-                        .into_response();
-                }
-                Err(err) => {
-                    close_client(c);
-                    eprintln!(
-                        "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=route_attestation_failed error={err}"
-                    );
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(serde_json::json!({
-                            "error": format!("Failed to attest upstream '{name}' at {address}: {err}"),
-                        })),
-                    )
-                        .into_response();
-                }
-            },
-        };
-        if contract.max_payload_size != max_payload_size {
-            close_client(c);
+        Ok(RegistrationResult::Registered | RegistrationResult::SameOwner) => {
+            let status = if matches!(result, Ok(RegistrationResult::Registered)) {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (status, Json(serde_json::json!({"registered": name}))).into_response()
+        }
+        Err(error) => {
             eprintln!(
-                "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=max_payload_size_mismatch claimed={max_payload_size} got={}",
-                contract.max_payload_size
+                "[relay] Register rejected: name={name} server_id={} address={address} reason={error:?}",
+                target.server_id()
             );
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!(
-                        "IPC upstream route '{name}' max_payload_size mismatch: claimed {max_payload_size}, got {}",
-                        contract.max_payload_size
-                    ),
-                })),
-            )
-                .into_response();
+            registration_error_response(&state, &target, claimed.is_some(), error)
         }
-        (c.into_shared(), contract)
-    };
-
-    if prepare_only {
-        close_arc_client(&state, client);
-        eprintln!(
-            "[relay] Register prepared: name={name} server_id={server_id} server_instance_id={server_instance_id} address={address} crm={}/{}/{}",
-            contract.crm_ns, contract.crm_name, contract.crm_ver,
-        );
-        return (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({
-                "status": "prepared",
-                "name": name,
-            })),
-        )
-            .into_response();
     }
+}
 
-    let replacement = match RouteAuthority::new(&state)
-        .confirm_replacement_for_commit(replacement_candidate)
-        .await
-    {
-        Ok(replacement) => replacement,
-        Err(ControlError::DuplicateRoute { existing_address })
-        | Err(ControlError::AddressMismatch { existing_address }) => {
-            close_arc_client(&state, client);
-            eprintln!(
-                "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=duplicate existing_address={existing_address}"
-            );
-            return duplicate_route_response(&state, &name, Some(&existing_address), None);
+fn registration_error_response(
+    state: &RelayState,
+    target: &UpstreamTarget,
+    has_claim: bool,
+    error: RegistrationError,
+) -> Response {
+    let name = target.name();
+    let address = target.address();
+    let (status, message) = match error {
+        RegistrationError::Control(
+            ControlError::DuplicateRoute { existing_address }
+            | ControlError::AddressMismatch { existing_address },
+        ) => {
+            return duplicate_route_response(state, name, Some(&existing_address), None);
         }
-        Err(ControlError::PeerRouteHeld { registrations }) => {
-            close_arc_client(&state, client);
-            return duplicate_route_response(&state, &name, None, Some(registrations));
+        RegistrationError::Control(ControlError::PeerRouteHeld { registrations }) => {
+            return duplicate_route_response(state, name, None, Some(registrations));
         }
-        Err(ControlError::OwnerMismatch) | Err(ControlError::NotFound) => {
-            close_arc_client(&state, client);
-            eprintln!(
-                "[relay] Register rejected: name={name} server_id={server_id} address={address} reason=owner_not_replaceable"
-            );
+        RegistrationError::Control(
+            ControlError::OwnerMismatch | ControlError::NotFound | ControlError::IntentPaused,
+        ) => {
             return (StatusCode::CONFLICT, "Route owner is not replaceable").into_response();
         }
-        Err(ControlError::InvalidName { reason })
-        | Err(ControlError::InvalidServerId { reason })
-        | Err(ControlError::InvalidServerInstanceId { reason })
-        | Err(ControlError::InvalidAddress { reason })
-        | Err(ControlError::ContractMismatch { reason }) => {
-            close_arc_client(&state, client);
-            eprintln!(
-                "[relay] Register rejected: name={name} server_id={server_id} address={address} reason={reason}"
+        RegistrationError::Control(error) => {
+            return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
+        }
+        RegistrationError::Connect(
+            error @ c2_ipc::IpcError::ProtocolVersionMismatch { local, peer },
+        ) => {
+            return c2_error_response(
+                StatusCode::BAD_GATEWAY,
+                c2_error::ErrorCode::ProtocolViolation,
+                format!("Failed to connect upstream '{name}' at {address}: {error}"),
+                [
+                    ("route", name.to_string()),
+                    ("transport", "ipc".to_string()),
+                    ("local_protocol_version", local.to_string()),
+                    ("peer_protocol_version", peer.to_string()),
+                ],
             );
-            return (StatusCode::BAD_REQUEST, reason).into_response();
+        }
+        RegistrationError::Connect(
+            error @ (c2_ipc::IpcError::Protocol(_)
+            | c2_ipc::IpcError::Decode(_)
+            | c2_ipc::IpcError::Config(_)),
+        ) => {
+            return c2_error_response(
+                StatusCode::BAD_GATEWAY,
+                c2_error::ErrorCode::ProtocolViolation,
+                format!("Failed to connect upstream '{name}' at {address}: {error}"),
+                [
+                    ("route", name.to_string()),
+                    ("transport", "ipc".to_string()),
+                ],
+            );
+        }
+        RegistrationError::Connect(error @ c2_ipc::IpcError::IdentityMismatch { .. }) => {
+            return c2_error_response(
+                StatusCode::BAD_GATEWAY,
+                c2_error::ErrorCode::IdentityMismatch,
+                format!("Failed to connect upstream '{name}' at {address}: {error}"),
+                [("route", name.to_string())],
+            );
+        }
+        RegistrationError::Connect(error) => (
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to connect upstream '{name}' at {address}: {error}"),
+        ),
+        RegistrationError::IdentityMismatch => {
+            return c2_error_response(
+                StatusCode::BAD_GATEWAY,
+                c2_error::ErrorCode::IdentityMismatch,
+                format!("IPC server identity mismatch for upstream '{name}' at {address}"),
+                [("route", name.to_string())],
+            );
+        }
+        RegistrationError::Attestation(RouteAttestationError::NotFound) if has_claim => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+                "error": "PendingRouteNotCommitted",
+                "message": format!("IPC upstream at {address} does not export committed route '{name}'"),
+            }))).into_response();
+        }
+        RegistrationError::Attestation(RouteAttestationError::NotFound) => (
+            StatusCode::BAD_REQUEST,
+            format!("IPC upstream at {address} does not export route '{name}'"),
+        ),
+        RegistrationError::Attestation(RouteAttestationError::PendingNotAttested) => (
+            StatusCode::BAD_REQUEST,
+            format!("IPC upstream at {address} does not attest pending route '{name}'"),
+        ),
+        RegistrationError::Attestation(RouteAttestationError::ContractMismatch { reason }) => {
+            (StatusCode::BAD_REQUEST, reason)
+        }
+        RegistrationError::Attestation(RouteAttestationError::ProtocolVersionMismatch {
+            reason,
+        }) => {
+            return c2_error_response(
+                StatusCode::BAD_GATEWAY,
+                c2_error::ErrorCode::ProtocolViolation,
+                reason,
+                [("route", name.to_string())],
+            );
+        }
+        RegistrationError::Attestation(RouteAttestationError::UpstreamUnavailable { reason }) => {
+            (StatusCode::BAD_GATEWAY, reason)
         }
     };
-
-    let entry = match state.commit_register_upstream(LocalRegistration {
-        owner: LocalRouteOwner {
-            name: name.clone(),
-            server_id,
-            server_instance_id,
-            address,
-        },
-        contract,
-        replacement,
-    }) {
-        RegisterCommitResult::Registered { entry } => {
-            close_arc_client(&state, client);
-            eprintln!(
-                "[relay] Register committed: name={} server_id={} server_instance_id={} address={} crm={}/{}/{}",
-                entry.name,
-                entry.server_id.as_deref().unwrap_or(""),
-                entry.server_instance_id.as_deref().unwrap_or(""),
-                entry.ipc_address.as_deref().unwrap_or(""),
-                entry.crm_ns,
-                entry.crm_name,
-                entry.crm_ver
-            );
-            #[cfg(test)]
-            state.before_registration_watch_for_test().await;
-            state.start_upstream_control(&entry);
-            entry
-        }
-        RegisterCommitResult::SameOwner { entry } => {
-            close_arc_client(&state, client);
-            eprintln!(
-                "[relay] Register same-owner: name={} server_id={} server_instance_id={} address={} crm={}/{}/{}",
-                entry.name,
-                entry.server_id.as_deref().unwrap_or(""),
-                entry.server_instance_id.as_deref().unwrap_or(""),
-                entry.ipc_address.as_deref().unwrap_or(""),
-                entry.crm_ns,
-                entry.crm_name,
-                entry.crm_ver
-            );
-            #[cfg(test)]
-            state.before_registration_watch_for_test().await;
-            state.start_upstream_control(&entry);
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({"registered": entry.name})),
-            )
-                .into_response();
-        }
-        RegisterCommitResult::Duplicate { existing_address }
-        | RegisterCommitResult::ConflictingOwner { existing_address } => {
-            close_arc_client(&state, client);
-            eprintln!(
-                "[relay] Register rejected: name={name} reason=duplicate existing_address={existing_address}"
-            );
-            return duplicate_route_response(&state, &name, Some(&existing_address), None);
-        }
-        RegisterCommitResult::PeerRouteHeld { registrations } => {
-            close_arc_client(&state, client);
-            return duplicate_route_response(&state, &name, None, Some(registrations));
-        }
-        RegisterCommitResult::Invalid { reason } => {
-            close_arc_client(&state, client);
-            eprintln!("[relay] Register rejected: name={name} reason={reason}");
-            return (StatusCode::BAD_REQUEST, reason).into_response();
-        }
-    };
-
-    broadcast_route_announce(&state, &entry);
-
-    (
-        StatusCode::CREATED,
-        Json(serde_json::json!({"registered": name})),
-    )
-        .into_response()
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
 }
 
 fn close_arc_client(state: &RelayState, arc_client: Arc<IpcClient>) {
     state.clients.close(&arc_client);
-}
-
-fn close_client(client: crate::relay::client_lifecycle::ManagedClient) {
-    drop(client);
 }
 
 /// Compare-remove an exact captured registration; no name-only Runtime teardown is accepted.
@@ -1913,13 +1628,7 @@ async fn handle_unregister(
             )
                 .into_response()
         }
-        Ok(RegistrationWithdrawal::AlreadyRemoved) => StatusCode::NO_CONTENT.into_response(),
-        Ok(RegistrationWithdrawal::Superseded) => (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({"status": "superseded"})),
-        )
-            .into_response(),
-        Ok(RegistrationWithdrawal::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Ok(RegistrationWithdrawal::NoChange) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => (
             StatusCode::BAD_REQUEST,
             format!("invalid registration withdrawal: {error:?}"),
@@ -1987,13 +1696,6 @@ async fn handle_admin_unregister(
     };
     eprintln!("[relay] Unregister request: name={name} server_id={server_id}");
 
-    if let Err(ControlError::InvalidServerId { reason }) =
-        RouteAuthority::new(&state).validate_server_id(&server_id)
-    {
-        eprintln!("[relay] Unregister rejected: name={name} server_id={server_id} reason={reason}");
-        return (StatusCode::BAD_REQUEST, reason).into_response();
-    }
-
     match state.unregister_upstream(&name, &server_id) {
         crate::relay::state::UnregisterResult::Removed {
             entry,
@@ -2038,6 +1740,9 @@ async fn handle_admin_unregister(
                 })),
             )
                 .into_response()
+        }
+        crate::relay::state::UnregisterResult::Invalid { reason } => {
+            (StatusCode::BAD_REQUEST, reason).into_response()
         }
         crate::relay::state::UnregisterResult::NotFound => {
             eprintln!(
@@ -2677,9 +2382,6 @@ async fn handle_probe_in_context(
             drop(lease);
             StatusCode::OK.into_response()
         }
-        RequestClient::WatchUnavailable { route, reason } => {
-            route_watch_unavailable_response(&route.name, reason)
-        }
         RequestClient::NotFound => probe_resource_not_found_response(&route_name),
         RequestClient::RouteError(error) => ipc_route_error_response(&route_name, &error, false),
         RequestClient::Unreachable => resource_unavailable_response(
@@ -2858,9 +2560,6 @@ async fn query_call_handler(
                     .into_response(),
                 Err(error) => ipc_route_error_response(&query.route, &error, true),
             },
-            RequestClient::WatchUnavailable { route, reason } => {
-                phased_route_watch_unavailable_response(&route.name, reason)
-            }
             RequestClient::NotFound => resource_not_found_response(&query.route),
             RequestClient::RouteError(error) => {
                 ipc_route_error_response(&query.route, &error, true)
@@ -3304,10 +3003,6 @@ async fn forward_call(
                 } = *ready;
                 (lease, binding, route)
             }
-            RequestClient::WatchUnavailable { route, reason } => {
-                drop((chunks, upload, download));
-                return phased_route_watch_unavailable_response(&route.name, reason);
-            }
             RequestClient::NotFound => {
                 drop((chunks, upload, download));
                 return resource_not_found_response(&route_name);
@@ -3720,12 +3415,6 @@ async fn acquire_request_client_for_route(
             route,
         })),
         Err(UpstreamAcquireError::NotFound) => RequestClient::NotFound,
-        Err(UpstreamAcquireError::WatchUnavailable { route, reason }) => {
-            RequestClient::WatchUnavailable {
-                route: Box::new(route),
-                reason,
-            }
-        }
         Err(UpstreamAcquireError::Unreachable {
             route,
             address,
@@ -4048,9 +3737,9 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::relay::test_support::{
-        NoopDisseminator, register_echo_route, reserve_echo_route, shutdown_live_server,
-        start_live_server, start_live_server_with_identity_and_contracts,
-        start_live_server_with_routes, test_state_for_client,
+        register_echo_route, reserve_echo_route, shutdown_live_server, start_live_server,
+        start_live_server_with_identity_and_contracts, start_live_server_with_routes,
+        test_state_for_client,
     };
     use crate::relay::types::{Locality, RouteEntry, RouteInfo};
 
@@ -4145,10 +3834,27 @@ mod tests {
         clients.shutdown().await;
         observer.await.unwrap();
         assert_eq!(status, StatusCode::BAD_GATEWAY);
-        assert!(
-            std::str::from_utf8(&body)
-                .unwrap()
-                .contains("protocol version mismatch")
+        let parsed = c2_error::C2Error::from_json_bytes(&body).unwrap();
+        assert_eq!(parsed.code, c2_error::ErrorCode::ProtocolViolation);
+        assert!(parsed.message.contains("protocol version mismatch"));
+        assert_eq!(parsed.details.get("transport").map(String::as_str), Some("ipc"));
+        assert_eq!(
+            parsed
+                .details
+                .get("local_protocol_version")
+                .map(String::as_str),
+            Some(c2_wire::handshake::HANDSHAKE_VERSION.to_string().as_str())
+        );
+        assert_eq!(
+            parsed
+                .details
+                .get("peer_protocol_version")
+                .map(String::as_str),
+            Some(
+                (c2_wire::handshake::HANDSHAKE_VERSION - 1)
+                    .to_string()
+                    .as_str()
+            )
         );
         assert_eq!(accepted, 1, "version mismatch must terminate registration");
     }
@@ -4909,22 +4615,6 @@ mod tests {
             state.local_route("grid").unwrap().route_uid.as_deref(),
             Some("grid-uid")
         );
-        // Both missing and mismatched namespace checks precede route owner
-        // preparation, which can itself open a captured owner's IPC endpoint.
-        let source = source_between(
-            include_str!("router.rs"),
-            "async fn handle_register",
-            "fn close_arc_client",
-        )
-        .unwrap();
-        assert!(
-            source.find("local_namespace_from_headers").unwrap()
-                < source.find(".prepare_register(").unwrap()
-        );
-        assert!(
-            source.find("local_namespace_from_headers").unwrap()
-                < source.find("connect_register_attestation_client(").unwrap()
-        );
     }
 
     #[tokio::test]
@@ -5216,85 +4906,6 @@ mod tests {
         shutdown_live_server(&servers[1]).await;
         for task in relay_tasks {
             task.abort();
-        }
-    }
-
-    fn source_between<'a>(source: &'a str, start: &str, end: &str) -> Option<&'a str> {
-        let start_idx = source.find(start)?;
-        let after_start = &source[start_idx..];
-        let end_idx = after_start.find(end)?;
-        Some(&after_start[..end_idx])
-    }
-
-    #[test]
-    fn http_register_final_confirmation_stays_after_candidate_attestation() {
-        let source = include_str!("router.rs");
-        let body = source_between(source, "async fn handle_register", "fn close_arc_client")
-            .expect("handle_register body should be found");
-        let prepare = body
-            .find(".prepare_register(")
-            .expect("HTTP registration must prepare replacement eligibility");
-        let attest = body
-            .find("attest_ipc_route_contract(")
-            .expect("HTTP registration must attest claimed route contracts");
-        let read = body
-            .find("read_ipc_route_contract(")
-            .expect("HTTP registration must read unclaimed route contracts");
-        let confirm = body
-            .find(".confirm_replacement_for_commit(")
-            .expect("HTTP registration must perform final replacement confirmation");
-        let commit = body
-            .find(".commit_register_upstream(")
-            .expect("HTTP registration must commit through RelayState");
-
-        assert!(
-            prepare < attest && prepare < read,
-            "preliminary eligibility must run before candidate route attestation"
-        );
-        assert!(
-            attest < confirm && read < confirm,
-            "final replacement proof must be created after candidate route attestation"
-        );
-        assert!(
-            confirm < commit,
-            "relay commit must consume only post-attestation final proof"
-        );
-    }
-
-    #[test]
-    fn http_control_plane_logs_register_and_unregister_events() {
-        let source = include_str!("router.rs");
-        let register_body =
-            source_between(source, "async fn handle_register", "fn close_arc_client")
-                .expect("handle_register body should be found");
-        let unregister_body = source_between(
-            source,
-            "async fn handle_admin_unregister",
-            "async fn handle_list_routes",
-        )
-        .expect("handle_unregister body should be found");
-
-        for expected in [
-            "[relay] Register request:",
-            "[relay] Register committed:",
-            "[relay] Register same-owner:",
-            "[relay] Register rejected:",
-        ] {
-            assert!(
-                register_body.contains(expected),
-                "HTTP register path must log diagnostic event: {expected}"
-            );
-        }
-        for expected in [
-            "[relay] Unregister request:",
-            "[relay] Unregister removed:",
-            "[relay] Unregister already removed:",
-            "[relay] Unregister rejected:",
-        ] {
-            assert!(
-                unregister_body.contains(expected),
-                "HTTP unregister path must log diagnostic event: {expected}"
-            );
         }
     }
 
@@ -7180,10 +6791,8 @@ mod tests {
         let pool = crate::relay::conn_pool::ConnectionPool::new();
         let endpoint =
             UpstreamEndpointKey::new("ipc://cursor", "server-grid", "server-grid-instance");
-        pool.insert(
-            endpoint.clone(),
-            Arc::new(IpcClient::new(endpoint.address()).unwrap()),
-        );
+        let fixture = crate::relay::test_support::ConnectedFixture::start().await;
+        pool.insert(endpoint.clone(), fixture.connect().await);
         let lease = pool
             .acquire_with(&endpoint, |_| async {
                 unreachable!("cached endpoint expected")
@@ -7219,6 +6828,7 @@ mod tests {
         assert_eq!(observed, b"abcdefg");
         assert_eq!(budget.snapshot().memory.used_bytes, 0);
         assert_eq!(budget.snapshot().operations.used_operations, 0);
+        fixture.stop().await;
     }
 
     #[tokio::test]
@@ -8045,11 +7655,20 @@ mod tests {
         shutdown_live_server(&old_server).await;
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        let replacement = RouteAuthority::new(&state)
-            .prepare_candidate_registration("grid", "server-new", &candidate_address)
+        let RegisterPreparation::Available {
+            replacement: Some(replacement),
+        } = RouteAuthority::new(&state)
+            .prepare_register(
+                "grid",
+                "server-new",
+                "server-new-instance",
+                &candidate_address,
+            )
             .await
-            .expect("preliminary command-loop replacement should be allowed")
-            .expect("expected replacement candidate");
+            .expect("preliminary replacement should be allowed")
+        else {
+            panic!("expected replacement candidate");
+        };
 
         let recovered_old = start_live_server(&old_address, "server-old").await;
         let confirmed = RouteAuthority::new(&state)
@@ -9564,148 +9183,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_watch_unavailability_refuses_calls_before_dispatch() {
-        #[cfg(unix)]
-        let root = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        let context = c2_config::LocalEndpointContext::with_unix_root(root.path()).unwrap();
-        #[cfg(windows)]
-        let context = c2_config::LocalEndpointContext::default_for_platform().unwrap();
-        let state = Arc::new(RelayState::new_with_context(
-            Arc::new(crate::relay::RelayConfig::default()),
-            Arc::new(NoopDisseminator),
-            context.clone(),
-        ));
-        let address = format!(
-            "ipc://relay_watch_unavailable_cached_probe_{}_{}",
-            std::process::id(),
-            unique_suffix()
-        );
-        let endpoint = context.endpoint(&address).unwrap();
-        let server = Arc::new(
-            Server::new_with_identity_and_endpoint(
-                endpoint.clone(),
-                ServerIpcConfig::default(),
-                ServerIdentity {
-                    server_id: "server-grid".into(),
-                    server_instance_id: "server-grid-instance".into(),
-                },
-            )
-            .unwrap(),
-        );
-        register_echo_route(&server, "grid").await;
-        let running = server.clone();
-        tokio::spawn(async move { running.run().await.unwrap() });
-        server
-            .wait_until_responsive(Duration::from_secs(2))
-            .await
-            .unwrap();
-
-        let mut attested = c2_ipc::IpcClient::with_endpoint(endpoint.clone()).unwrap();
-        attested
-            .connect()
-            .await
-            .expect("attestation client connects");
-        let contract = attested
-            .route_contract("grid")
-            .expect("server exports grid");
-        let table = attested
-            .attest_route_for_registration(&contract)
-            .await
-            .unwrap();
-        attested.close().await;
-
-        match test_commit_registration!(
-            &state,
-            "grid".into(),
-            "server-grid".into(),
-            "server-grid-instance".into(),
-            address.clone(),
-            "test.echo".into(),
-            "Echo".into(),
-            "0.1.0".into(),
-            TEST_ABI_HASH.into(),
-            TEST_SIGNATURE_HASH.into(),
-            table.max_payload_size,
-            table.route_uid.clone(),
-            None,
-        ) {
-            RegisterCommitResult::Registered { .. } => {}
-            RegisterCommitResult::SameOwner { .. } => panic!("unexpected same-owner result"),
-            RegisterCommitResult::Duplicate { existing_address }
-            | RegisterCommitResult::ConflictingOwner { existing_address } => {
-                panic!("unexpected duplicate route at {existing_address}")
-            }
-            RegisterCommitResult::PeerRouteHeld { registrations } => {
-                panic!("unexpected peer-held name: {registrations}")
-            }
-            RegisterCommitResult::Invalid { reason } => {
-                panic!("unexpected invalid route in test: {reason}")
-            }
-        }
-
-        let mut stale_data_client = state
-            .clients
-            .manage(|| c2_ipc::IpcClient::with_endpoint(endpoint))
-            .expect("stale data client admission");
-        stale_data_client
-            .connect()
-            .await
-            .expect("stale data-plane client connects");
-        stale_data_client.close().await;
-        let stale_data_client = stale_data_client.into_shared();
-        state.reconnect("grid", stale_data_client.clone());
-
-        let route = state.local_route("grid").expect("relay route registered");
-        let key = crate::relay::upstream_control::owner_key_for_route(&route)
-            .expect("local route has owner key");
-        state.mark_upstream_control_watch_unavailable(&key, "watch stream closed");
-
-        let (status, body) = get_probe_response(state.clone(), "grid").await;
-
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        let probe: c2_error::C2ErrorEnvelope = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            probe.code,
-            c2_error::ErrorCode::RouteWatchUnavailable as u16
-        );
-        assert!(!probe.details.contains_key("dispatch_phase"));
-
-        for accept in ["application/octet-stream", c2_http::stream_wire::MEDIA_TYPE] {
-            // The preceding refusal evicted the closed carrier.
-            state.reconnect("grid", stale_data_client.clone());
-            let response = build_local_router(state.clone())
-                .oneshot(
-                    add_expected_echo_headers(
-                        Request::builder()
-                            .method("POST")
-                            .uri("/_c2/calls/call?route=grid&method=ping")
-                            .header(header::ACCEPT, accept)
-                            .header(header::CONTENT_TYPE, "application/octet-stream"),
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            let refusal: c2_error::C2ErrorEnvelope = serde_json::from_slice(&body).unwrap();
-            assert_eq!(
-                refusal.code,
-                c2_error::ErrorCode::RouteWatchUnavailable as u16
-            );
-            assert_eq!(refusal.details["dispatch_phase"], "pre_dispatch");
-        }
-        assert!(
-            state.local_route("grid").is_some(),
-            "watch unavailability alone must not withdraw the route"
-        );
-
-        shutdown_live_server(&server).await;
-    }
-
-    #[tokio::test]
     async fn concurrent_register_different_addresses_keeps_single_owner() {
         let state = test_state();
         let first_address = format!(
@@ -9883,29 +9360,36 @@ mod tests {
     #[tokio::test]
     async fn captured_registration_withdrawal_cannot_remove_new_uid_in_same_server_instance() {
         let state = test_state();
-        let address = format!(
-            "ipc://scope-withdraw-{}-{}",
-            std::process::id(),
-            unique_suffix()
-        );
-        let server = start_live_server(&address, "server-scope").await;
-        assert_eq!(
-            post_register(state.clone(), "grid", "server-scope", &address).await,
-            StatusCode::CREATED
-        );
-        let old = captured_scope(&state.route_table_write().local_route("grid").unwrap());
-        assert!(server.unregister_route("grid").await);
-        crate::relay::test_support::register_echo_route(&server, "grid").await;
-        assert!(matches!(
-            post_register(state.clone(), "grid", "server-scope", &address).await,
-            StatusCode::CREATED | StatusCode::OK
-        ));
-        let new = captured_scope(&state.route_table_write().local_route("grid").unwrap());
+        // Exercise compare-remove against two generations without consulting
+        // IPC. Route publication and attestation have separate lifecycle tests.
+        let publish = |uid: &str| {
+            assert!(matches!(
+                test_commit_registration!(
+                    &state,
+                    "grid".into(),
+                    "server-scope".into(),
+                    "instance-scope".into(),
+                    "ipc://scope-withdraw".into(),
+                    TEST_CRM_NS.into(),
+                    TEST_CRM_NAME.into(),
+                    TEST_CRM_VER.into(),
+                    TEST_ABI_HASH.into(),
+                    TEST_SIGNATURE_HASH.into(),
+                    1024,
+                    uid.into(),
+                    None,
+                ),
+                RegisterCommitResult::Registered { .. }
+            ));
+            captured_scope(&state.local_route("grid").unwrap())
+        };
+        let old = publish("old-uid");
+        let new = publish("new-uid");
         assert_eq!(old.server_instance_id, new.server_instance_id);
         assert_ne!(old.route_uid, new.route_uid);
         assert_eq!(
             post_registration_withdrawal(state.clone(), &old).await,
-            StatusCode::ACCEPTED
+            StatusCode::NO_CONTENT
         );
         assert_eq!(
             state
@@ -9917,10 +9401,15 @@ mod tests {
         );
         let mut wrong_instance = new.clone();
         wrong_instance.server_instance_id.push_str("-old");
-        assert_eq!(
-            post_registration_withdrawal(state.clone(), &wrong_instance).await,
-            StatusCode::ACCEPTED
-        );
+        let mut wrong_owner = new.clone();
+        wrong_owner.server_id.push_str("-old");
+        for stale_scope in [wrong_instance, wrong_owner] {
+            assert_eq!(
+                post_registration_withdrawal(state.clone(), &stale_scope).await,
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(captured_scope(&state.local_route("grid").unwrap()), new);
+        }
         assert_eq!(
             post_registration_withdrawal(state.clone(), &new).await,
             StatusCode::OK
@@ -9931,9 +9420,8 @@ mod tests {
         );
         assert_eq!(
             post_registration_withdrawal(state.clone(), &old).await,
-            StatusCode::NOT_FOUND
+            StatusCode::NO_CONTENT
         );
-        shutdown_live_server(&server).await;
     }
 
     #[tokio::test]

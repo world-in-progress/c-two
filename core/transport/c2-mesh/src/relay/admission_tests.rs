@@ -53,7 +53,6 @@ fn state(context: LocalEndpointContext, budget: DomainBudget) -> Arc<RelayState>
         Arc::new(NoopDisseminator),
         context,
         budget,
-        c2_config::IDLE_CONNECTION_TIMEOUT,
     ))
 }
 

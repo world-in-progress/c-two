@@ -566,7 +566,6 @@ impl RelayAwareHttpClient {
                 prefer_local_ipc,
                 self.anchor_allows_local_ipc && namespace_allows_local_ipc,
                 &routes,
-                &self.expected,
             ) {
                 *super::connect_deadline::lock(&self.current, deadline, "relay_select")? = None;
                 return Ok(RelayResolvedTarget::Ipc { candidate });
@@ -927,16 +926,12 @@ fn resolve_retryable(err: &HttpError) -> bool {
 fn select_local_ipc_candidate(
     prefer_local_ipc: bool,
     anchor_allows_local_ipc: bool,
-    routes: &[RelayRouteInfo],
-    expected: &ExpectedRouteContract,
+    matching_routes: &[RelayRouteInfo],
 ) -> Option<RelayLocalIpcCandidate> {
     if !prefer_local_ipc || !anchor_allows_local_ipc {
         return None;
     }
-    routes.iter().find_map(|route| {
-        if !route_matches_expected_contract(route, expected) {
-            return None;
-        }
+    matching_routes.iter().find_map(|route| {
         Some(RelayLocalIpcCandidate {
             address: route.ipc_address.clone()?,
             server_id: route.server_id.clone()?,
@@ -1355,18 +1350,11 @@ mod tests {
         }];
 
         assert_eq!(
-            select_local_ipc_candidate(true, true, &routes, &expected_contract())
-                .map(|candidate| candidate.address),
+            select_local_ipc_candidate(true, true, &routes).map(|candidate| candidate.address),
             Some("ipc://local-grid".to_string())
         );
-        assert_eq!(
-            select_local_ipc_candidate(true, false, &routes, &expected_contract()),
-            None
-        );
-        assert_eq!(
-            select_local_ipc_candidate(false, true, &routes, &expected_contract()),
-            None
-        );
+        assert_eq!(select_local_ipc_candidate(true, false, &routes), None);
+        assert_eq!(select_local_ipc_candidate(false, true, &routes), None);
 
         assert!(relay_anchor_allows_local_ipc("http://127.0.0.1:8080"));
         assert!(relay_anchor_allows_local_ipc("http://[::1]:8080"));
@@ -1393,20 +1381,15 @@ mod tests {
         };
 
         assert_eq!(
-            select_local_ipc_candidate(true, true, &[missing_instance], &expected_contract()),
+            select_local_ipc_candidate(true, true, &[missing_instance]),
             None,
         );
         assert_eq!(
-            select_local_ipc_candidate(true, true, &[missing_server_id], &expected_contract()),
+            select_local_ipc_candidate(true, true, &[missing_server_id]),
             None,
         );
         assert_eq!(
-            select_local_ipc_candidate(
-                true,
-                true,
-                std::slice::from_ref(&complete),
-                &expected_contract(),
-            ),
+            select_local_ipc_candidate(true, true, &[complete]),
             Some(RelayLocalIpcCandidate {
                 address: "ipc://grid-server".to_string(),
                 server_id: "grid-server".to_string(),
@@ -1415,51 +1398,63 @@ mod tests {
         );
     }
 
-    #[test]
-    fn relay_resolved_ipc_target_carries_expected_identity() {
-        let route = RelayRouteInfo {
+    #[tokio::test]
+    async fn relay_discovery_filters_contract_before_selecting_local_ipc() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        let context = LocalEndpointContext::default_for_platform().unwrap();
+        let namespace = context.namespace_id().to_owned();
+        let matched_local = RelayRouteInfo {
             ipc_address: Some("ipc://grid-server".to_string()),
             server_id: Some("grid-server".to_string()),
             server_instance_id: Some("inst-a".to_string()),
-            ..route_info("grid".to_string(), "http://127.0.0.1:8080".to_string())
+            ..route_info("grid".to_string(), relay_url.clone())
         };
-
-        let candidate = select_local_ipc_candidate(true, true, &[route], &expected_contract())
-            .expect("candidate");
-        assert_eq!(candidate.address, "ipc://grid-server");
-        assert_eq!(candidate.server_id, "grid-server");
-        assert_eq!(candidate.server_instance_id, "inst-a");
-    }
-
-    #[test]
-    fn crm_contract_filter_runs_before_local_ipc_selection() {
-        let mismatched_local = RelayRouteInfo {
-            ipc_address: Some("ipc://wrong-grid".to_string()),
-            server_id: Some("wrong-grid".to_string()),
-            server_instance_id: Some("inst-wrong".to_string()),
-            crm_ns: "other.grid".to_string(),
-            ..route_info("grid".to_string(), "http://127.0.0.1:8080".to_string())
-        };
-        let mismatched_crm_name = RelayRouteInfo {
+        let mismatched_name = RelayRouteInfo {
             ipc_address: Some("ipc://wrong-model".to_string()),
             server_id: Some("wrong-model".to_string()),
             server_instance_id: Some("inst-wrong-model".to_string()),
             crm_name: "OtherGrid".to_string(),
-            ..route_info("grid".to_string(), "http://127.0.0.1:8082".to_string())
+            ..matched_local.clone()
         };
-        let matched_http = route_info("grid".to_string(), "http://127.0.0.1:8081".to_string());
+        let mismatched_namespace = RelayRouteInfo {
+            ipc_address: Some("ipc://wrong-grid".to_string()),
+            server_id: Some("wrong-grid".to_string()),
+            server_instance_id: Some("inst-wrong-grid".to_string()),
+            crm_ns: "other.grid".to_string(),
+            ..matched_local.clone()
+        };
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(stream.read(&mut [0; 2048]).await.unwrap() > 0);
+            let body =
+                serde_json::to_string(&[mismatched_namespace, mismatched_name, matched_local])
+                    .unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nx-c2-local-namespace: {namespace}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
 
-        let filtered = filter_routes_by_expected_contract(
-            vec![mismatched_local, mismatched_crm_name, matched_http.clone()],
-            &expected_contract(),
-        );
-
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].relay_url, matched_http.relay_url);
-        assert_eq!(
-            select_local_ipc_candidate(true, true, &filtered, &expected_contract()),
-            None
-        );
+        let client = RelayAwareHttpClient::new(
+            &relay_url,
+            expected_contract(),
+            &Default::default(),
+            RelayAwareClientConfig::default(),
+        )
+        .unwrap()
+        .with_local_endpoint_context(&context);
+        let target = client.select_target_async(true).await.unwrap();
+        server.await.unwrap();
+        let RelayResolvedTarget::Ipc { candidate } = target else {
+            panic!("expected a local IPC target, got {target:?}");
+        };
+        assert_eq!(candidate.address, "ipc://grid-server");
+        assert_eq!(candidate.server_id, "grid-server");
+        assert_eq!(candidate.server_instance_id, "inst-a");
     }
 
     #[test]

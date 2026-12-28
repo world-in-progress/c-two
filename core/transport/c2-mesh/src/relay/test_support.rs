@@ -248,3 +248,62 @@ impl Drop for EndpointTestRoot {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+#[derive(Clone)]
+pub(crate) struct ConnectedFixture {
+    endpoint: c2_config::LocalEndpoint,
+    server: Arc<Server>,
+    #[cfg(unix)]
+    _root: Arc<EndpointTestRoot>,
+}
+
+impl ConnectedFixture {
+    pub(crate) async fn start() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let address = format!(
+            "ipc://relay_pool_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        #[cfg(unix)]
+        let root = Arc::new(EndpointTestRoot::new());
+        #[cfg(unix)]
+        let context = root.context();
+        #[cfg(windows)]
+        let context = c2_config::LocalEndpointContext::default_for_platform().unwrap();
+        let endpoint = context.endpoint(&address).unwrap();
+        let server = Arc::new(
+            Server::new_with_identity_and_endpoint(
+                endpoint.clone(),
+                ServerIpcConfig::default(),
+                c2_server::ServerIdentity {
+                    server_id: "server-grid".into(),
+                    server_instance_id: "server-grid-instance".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let running = server.clone();
+        tokio::spawn(async move { running.run().await.unwrap() });
+        server
+            .wait_until_ready(std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        Self {
+            endpoint,
+            server,
+            #[cfg(unix)]
+            _root: root,
+        }
+    }
+
+    pub(crate) async fn connect(&self) -> Arc<c2_ipc::IpcClient> {
+        let mut client = c2_ipc::IpcClient::with_endpoint(self.endpoint.clone()).unwrap();
+        client.connect().await.unwrap();
+        Arc::new(client)
+    }
+
+    pub(crate) async fn stop(self) {
+        shutdown_live_server(&self.server).await;
+    }
+}

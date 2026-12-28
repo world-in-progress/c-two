@@ -99,7 +99,6 @@ fn state(memory: u64, file_spill: u64) -> Arc<RelayState> {
         Arc::new(NoopDisseminator),
         LocalEndpointContext::default_for_platform().unwrap(),
         budget(memory, file_spill),
-        c2_config::IDLE_CONNECTION_TIMEOUT,
     ))
 }
 

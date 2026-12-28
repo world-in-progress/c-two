@@ -10,6 +10,7 @@ use c2_config::{
     ResolvedRelayClientConfig,
 };
 use c2_contract::ExpectedRouteContract;
+use c2_error::{C2Error, ErrorCode};
 
 /// Optional discovery hint; it grants no permission to open an endpoint.
 pub const LOCAL_ENDPOINT_NAMESPACE_HEADER: &str = "x-c2-local-namespace";
@@ -229,7 +230,7 @@ impl RelayControlClient {
         runtime()?.handle().block_on(self.post_json_with_retry(
             "/_unregister",
             scope,
-            &[200, 202, 204, 404],
+            &[200, 204],
         ))?;
         Ok(())
     }
@@ -240,7 +241,7 @@ impl RelayControlClient {
         runtime()?.handle().block_on(self.post_json_with_retry(
             "/_admin/unregister",
             &request,
-            &[200, 204],
+            &[200],
         ))?;
         Ok(())
     }
@@ -368,7 +369,7 @@ impl RelayControlClient {
                 .json::<Vec<RelayRouteInfo>>()
                 .await
                 .map_err(|e| HttpError::Transport(e.to_string()))?,
-            code => return Err(read_strict_control_error(code, resp).await),
+            code => return Err(strict_control_error(code, resp.bytes().await)),
         };
         Ok(RelayResolvedRoutes {
             routes,
@@ -399,16 +400,10 @@ impl RelayControlClient {
         for attempt in 0..attempts {
             match self.post_json_once(path, payload, success_codes).await {
                 Ok(()) => return Ok(()),
-                Err(HttpError::ServerError(code, body)) if code >= 500 => {
-                    last_server_error = Some(HttpError::ServerError(code, body));
+                Err((err, true)) => {
+                    last_server_error = Some(err);
                 }
-                Err(HttpError::Transport(message)) => {
-                    last_server_error = Some(HttpError::Transport(message));
-                }
-                Err(HttpError::Request(error)) => {
-                    last_server_error = Some(HttpError::Request(error));
-                }
-                Err(err) => return Err(err),
+                Err((err, false)) => return Err(err),
             }
 
             if attempt + 1 < attempts {
@@ -424,7 +419,7 @@ impl RelayControlClient {
         path: &str,
         payload: &T,
         success_codes: &[u16],
-    ) -> Result<(), HttpError>
+    ) -> Result<(), (HttpError, bool)>
     where
         T: Serialize + ?Sized,
     {
@@ -439,17 +434,56 @@ impl RelayControlClient {
             }
             None => request,
         };
-        let resp = request.send().await.map_err(HttpError::Request)?;
+        let resp = request.send().await.map_err(|error| {
+            let retryable = !error.is_builder();
+            (HttpError::Request(error), retryable)
+        })?;
         let status = resp.status().as_u16();
         if success_codes.contains(&status) {
             return Ok(());
         }
-        Err(read_strict_control_error(status, resp).await)
+        let is_5xx = (500..=599).contains(&status);
+        match resp.bytes().await {
+            Err(error) if is_5xx => {
+                let retryable = !error.is_builder();
+                Err((HttpError::Request(error), retryable))
+            }
+            Ok(bytes) if is_5xx => match String::from_utf8(bytes.to_vec()) {
+                Ok(text) => {
+                    let retryable = control_5xx_body_retryable(&text);
+                    Err((HttpError::ServerError(status, text), retryable))
+                }
+                // A non-UTF-8 5xx body (e.g. binary proxy error page) is not a
+                // canonical terminal C2E1 refusal; retry while preserving the
+                // structured malformed-body diagnostic if retries exhaust.
+                Err(error) => Err((
+                    malformed_control_error(status, "error_body_invalid_utf8", &error),
+                    true,
+                )),
+            },
+            body => Err((strict_control_error(status, body), false)),
+        }
     }
 }
 
-async fn read_strict_control_error(status: u16, resp: reqwest::Response) -> HttpError {
-    let bytes = match resp.bytes().await {
+fn control_5xx_body_retryable(body: &str) -> bool {
+    C2Error::from_json_bytes(body.as_bytes())
+        .ok()
+        .is_none_or(|error| {
+            matches!(
+                error.code,
+                ErrorCode::Unknown
+                    | ErrorCode::ResourceUnavailable
+                    | ErrorCode::RegistryUnavailable
+                    | ErrorCode::RouteWatchUnavailable
+                    | ErrorCode::CallCapacityExceeded
+                    | ErrorCode::CallDeadlineExceeded
+            )
+        })
+}
+
+fn strict_control_error(status: u16, body: reqwest::Result<bytes::Bytes>) -> HttpError {
+    let bytes = match body {
         Ok(bytes) => bytes,
         Err(error) => return malformed_control_error(status, "error_body_read_failed", &error),
     };
@@ -664,6 +698,250 @@ mod tests {
                 matches!(error, HttpError::Request(error) if error.is_timeout()),
                 "{path}"
             );
+        }
+    }
+
+    async fn mock_control_posts(
+        path: &'static str,
+        responses: Vec<(u16, String)>,
+    ) -> (
+        RelayControlClient,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let mut responses = responses.into_iter();
+            while let Ok((stream, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim_end(), format!("POST {path} HTTP/1.1"));
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                stream
+                    .read_exact(&mut vec![0; content_length])
+                    .await
+                    .unwrap();
+                let (status, body) = responses.next().unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+                stream.get_mut().shutdown().await.unwrap();
+            }
+        });
+        let client = RelayControlClient::new_with_config(
+            &format!("http://{addr}"),
+            &Default::default(),
+            RelayControlClientConfig {
+                timeout: Duration::from_secs(2),
+                retry_attempts: 3,
+                retry_delay: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        (client, server, requests)
+    }
+
+    #[tokio::test]
+    async fn registration_post_does_not_retry_terminal_502_envelopes() {
+        use c2_error::{C2Error, ErrorCode};
+        use std::sync::atomic::Ordering;
+
+        // IPC protocol version mismatch is projected as ProtocolViolation on HTTP.
+        let version_mismatch = C2Error::new(ErrorCode::ProtocolViolation, "IPC version mismatch")
+            .with_details(std::collections::BTreeMap::from([
+                ("transport".into(), "ipc".into()),
+                ("local_protocol_version".into(), "18".into()),
+                ("peer_protocol_version".into(), "17".into()),
+            ]));
+        for error in [
+            version_mismatch,
+            C2Error::new(ErrorCode::ContractMismatch, "CRM contract mismatch"),
+            C2Error::new(ErrorCode::IdentityMismatch, "server identity mismatch"),
+        ] {
+            let body = serde_json::to_string(&error.envelope()).unwrap();
+            let (client, server, requests) =
+                mock_control_posts("/_register", vec![(502, body); 3]).await;
+            let err = client
+                .post_json_with_retry("/_register", &serde_json::json!({}), &[200])
+                .await
+                .unwrap_err();
+            server.abort();
+            assert_eq!(requests.load(Ordering::Relaxed), 1, "{error:?}");
+            let HttpError::ServerError(502, body) = err else {
+                panic!("expected the relay's 502 refusal, got {err:?}");
+            };
+            assert_eq!(C2Error::from_json_bytes(body.as_bytes()).unwrap(), error);
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_post_retries_transient_5xx_responses() {
+        use c2_error::{C2Error, ErrorCode};
+        use std::sync::atomic::Ordering;
+
+        let unavailable = C2Error::new(ErrorCode::ResourceUnavailable, "upstream unavailable");
+        let mut malformed = C2Error::new(ErrorCode::ContractMismatch, "mismatch").envelope();
+        malformed.name = "ProtocolViolation".into();
+        for (status, body) in [
+            (503, "service unavailable".into()),
+            (502, serde_json::to_string(&unavailable.envelope()).unwrap()),
+            (502, serde_json::to_string(&malformed).unwrap()),
+        ] {
+            let (client, server, requests) =
+                mock_control_posts("/_register", vec![(status, body), (200, String::new())]).await;
+            client
+                .post_json_with_retry("/_register", &serde_json::json!({}), &[200])
+                .await
+                .unwrap();
+            server.abort();
+            assert_eq!(requests.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_post_retries_non_utf8_transient_5xx_responses() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((stream, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                stream
+                    .read_exact(&mut vec![0; content_length])
+                    .await
+                    .unwrap();
+                if first {
+                    first = false;
+                    let raw = b"HTTP/1.1 503 Bad Proxy\r\nContent-Length: 3\r\nConnection: close\r\n\r\n\xff\xfe\xfd";
+                    stream.get_mut().write_all(raw).await.unwrap();
+                } else {
+                    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.get_mut().write_all(raw).await.unwrap();
+                }
+                stream.get_mut().shutdown().await.unwrap();
+            }
+        });
+        let client = RelayControlClient::new_with_config(
+            &format!("http://{addr}"),
+            &Default::default(),
+            RelayControlClientConfig {
+                timeout: Duration::from_secs(2),
+                retry_attempts: 3,
+                retry_delay: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        client
+            .post_json_with_retry("/_register", &serde_json::json!({}), &[200])
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn unregister_endpoints_accept_only_their_success_statuses() {
+        use std::sync::atomic::Ordering;
+
+        let scope = RelayRegistrationScope {
+            name: "grid".into(),
+            server_id: "grid-server".into(),
+            server_instance_id: "grid-instance".into(),
+            route_uid: "grid-registration".into(),
+        };
+        for (path, cases) in [
+            (
+                "/_unregister",
+                [(200, true), (204, true), (202, false), (404, false)],
+            ),
+            (
+                "/_admin/unregister",
+                [(200, true), (204, false), (403, false), (404, false)],
+            ),
+        ] {
+            let (client, server, requests) = mock_control_posts(
+                path,
+                cases
+                    .iter()
+                    .map(|&(status, _)| (status, String::new()))
+                    .collect(),
+            )
+            .await;
+            let scope = scope.clone();
+            tokio::task::spawn_blocking(move || {
+                for (status, success) in cases {
+                    let result = if path == "/_unregister" {
+                        client.unregister_registration(&scope)
+                    } else {
+                        client.admin_unregister(&scope.name, &scope.server_id)
+                    };
+                    if success {
+                        result.unwrap();
+                    } else {
+                        assert!(
+                            matches!(result, Err(HttpError::ServerError(actual, _)) if actual == status),
+                            "{path} {status}: {result:?}",
+                        );
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            server.abort();
+            assert_eq!(requests.load(Ordering::Relaxed), cases.len());
         }
     }
 

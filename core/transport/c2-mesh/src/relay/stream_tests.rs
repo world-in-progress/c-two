@@ -660,7 +660,6 @@ impl Fixture {
             }),
             // The old fixture disabled the owner lease (idle_timeout_secs: 0);
             // a saturating duration leaves the lease deadline unset the same way.
-            Duration::MAX,
         ));
         let mut attestor = IpcClient::with_endpoint(endpoint).unwrap();
         bounded(attestor.connect()).await.unwrap();

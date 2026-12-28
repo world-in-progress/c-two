@@ -876,7 +876,6 @@ async fn capacity_rejection_case(kind: CapacityRequest) {
                 file_spill_budget_bytes: 0,
                 max_outstanding_calls: operations,
             }),
-            c2_config::IDLE_CONNECTION_TIMEOUT,
         ));
         let entry = RouteEntry {
             name: "grid".into(),
@@ -1348,7 +1347,6 @@ impl Fixture {
                 max_outstanding_calls: operations,
             }),
             // Drive expiry explicitly in tests that evict an idle connection.
-            Duration::MAX,
         ));
         let id = unique_id();
         let address = format!("ipc://{id}");

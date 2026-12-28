@@ -69,7 +69,7 @@ Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`
 
 ## Relay 与 bridge
 
-独立 relay 启动时解析一个 `relay` 域。内存、文件溢出和调用槽覆盖业务转发及其上游 IPC 存储，跨物理连接和重连共用。`c4 relay --dry-run` 校验并显示有效的 `M`、`F`、`N`、`request_body_idle_timeout_secs` 和 `control_timeout_secs`，无需启动监听。配置了公网边缘面时也显示边缘限制。`--upstream`（`-u`）仅通过 CLI 指定路由及上游身份。见 [c4 relay](../../conduit/README.md#relay)。
+独立 relay 启动时解析一个 `relay` 域。内存、文件溢出和调用槽覆盖业务转发及其上游 IPC 存储，跨物理连接和重连共用。`c4 relay --dry-run` 校验并显示有效的 `M`、`F`、`N`、`request_body_idle_timeout_secs`、`control_timeout_secs` 与 `--upstream` 目标，无需启动监听。配置了公网边缘面时也显示边缘限制。`--upstream`（`-u`）仅通过 CLI 指定路由及上游身份，启动监听前完成静态校验，就绪前先做一次立即接手尝试，对瞬时失败在后台按 1–30 秒带抖动指数退避持续重试，直至接手、被 `POST /_admin/unregister` 暂停，或因协议、身份或契约错误终止。见 [c4 relay](../../conduit/README.md#relay)。
 
 `--control-timeout-secs` 或 `C2_RELAY_CONTROL_TIMEOUT_SECS` 设置 relay 等待转发探测、调用结局查询和主题确认的时限，默认 30 秒。配置值须为有限正数，舍入后至少为 1 纳秒，并且在单调时钟可表示的范围内。来源 relay 的结局查询在获取上游 IPC 和查询时共用一段预算，主题确认使用一段预算等待上游准入或同步头序号。各 relay 的控制时限与客户端截止时间独立。若客户端显式期限更长，relay 的控制时限到期时，客户端可能先收到 HTTP `502`。
 
@@ -77,7 +77,7 @@ Python `cc.set_client` 与 `cc.set_server` 接受表中的三个容量字段。`
 
 `--edge-bind` 入口支持传输层 TLS、契约校验、容量限制与流控，不内置调用者身份认证。面向公网部署时，使用具备调用者鉴权的反向代理，限制对边缘入口的直接访问，并按需配置 Host 的 `admission_hook`。反向代理通过 `x-c2-meta-*` 头向该钩子传递可信身份元数据时，必须先剥离或覆写调用方自带的 `x-c2-meta-*` 头。回环控制入口（`--bind`）信任整个本机网络命名空间。在共享多用户主机上，使用操作系统网络命名空间、容器或独立主机隔离控制入口。见 [ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)。
 
-`c4 bridge` 通过 HTTPS 提供节点会合与密文转发，默认在 UDP 7842 提供 QUIC 地址发现。它在私有状态目录中保存自动生成的证书 `bridge-cert.pem`、私钥 `bridge-key.pem` 和 `bridge-token`。启动时输出跳板 URL、证书指纹和私有 `bridge-token` 的路径，或提示正在使用显式配置的 token。Dry-run 仅显示凭据的设置状态，且不创建文件或监听套接字。见 [c4 bridge](../../conduit/README.md#bridge)。
+`c4 bridge` 通过 HTTPS 提供节点会合与密文转发，默认在 UDP 7842 提供 QUIC 地址发现。它在私有状态目录中保存自动生成的证书 `bridge-cert.pem`、私钥 `bridge-key.pem` 和 `bridge-token`。启动时输出跳板 URL、证书指纹和私有 `bridge-token` 的路径，或提示正在使用显式配置的 token。在默认 `info` 日志级别下，跳板通过 `c2_mesh::bridge` 输出允许接入、5 秒聚合拒绝与断开审计日志（含 `endpoint_id`、`connection_id` 与 `duration_ms`，绝不记录 token、完整 URI 或请求头）。Dry-run 仅显示凭据的设置状态，且不创建文件或监听套接字。见 [c4 bridge](../../conduit/README.md#bridge)。
 
 `bridge_token` 是私密的跳板准入凭据。轮换时，停止跳板并删除自动生成的 token 文件，或更新显式 token 配置。重启跳板后，更新并重启使用它的 relay。`cluster_secret` 保留在 relay 上供相互认证。用密码学随机数生成器生成至少 32 个可打印且无空白的 ASCII 字符，取值须与跳板 token 不同。要撤销失陷 relay 的访问，轮换 `cluster_secret`，用新密钥重启仍参与组网的 relay，且不要将密钥交给失陷节点。`force-leave` 清理不可达成员状态并断开与该成员的连接。持有当前密钥的节点仍可重新加入。
 

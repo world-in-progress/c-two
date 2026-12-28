@@ -490,6 +490,7 @@ fn registration_commit_rechecks_peer_announcement_after_preflight() {
             max_payload_size: 1024,
         },
         replacement: None,
+        intent: None,
     });
     peer.join().unwrap();
     assert!(matches!(result, Err(ControlError::PeerRouteHeld { .. })));

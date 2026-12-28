@@ -5,18 +5,19 @@
 
 use std::sync::Arc;
 
+use c2_config::{LocalEndpoint, LocalEndpointContext};
 use c2_contract::{ExpectedRouteContract, MAX_WIRE_TEXT_BYTES};
 use c2_ipc::IpcClient;
+use tokio_util::sync::CancellationToken;
 
-use crate::relay::conn_pool::{
-    CachedClient, OwnerReplaceError, OwnerReplacementEvidence, OwnerToken,
-};
+use crate::relay::conn_pool::{CachedClient, OwnerToken};
 use crate::relay::peer::{PeerSender, ValidatedDigestDiffEntry};
 use crate::relay::route_table::{
     ForceLeaveError, valid_route_name, validate_server_instance_id_value,
 };
 use crate::relay::state::RelayState;
-use crate::relay::types::{Locality, RouteEntry, UpstreamEndpointKey};
+use crate::relay::state::expected_contract_for_route;
+use crate::relay::types::{Locality, RouteEntry, UpstreamEndpointKey, local_route_matches};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlError {
@@ -30,6 +31,7 @@ pub(crate) enum ControlError {
     PeerRouteHeld { registrations: String },
     OwnerMismatch,
     NotFound,
+    IntentPaused,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +39,8 @@ pub(crate) enum RouteAttestationError {
     ContractMismatch { reason: String },
     UpstreamUnavailable { reason: String },
     NotFound,
+    PendingNotAttested,
+    ProtocolVersionMismatch { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +54,20 @@ pub(crate) struct AttestedRouteContract {
     pub max_payload_size: u64,
 }
 
+impl AttestedRouteContract {
+    fn expected(&self, name: &str) -> ExpectedRouteContract {
+        ExpectedRouteContract {
+            route_name: name.into(),
+            crm_ns: self.crm_ns.clone(),
+            crm_name: self.crm_name.clone(),
+            crm_ver: self.crm_ver.clone(),
+            abi_hash: self.abi_hash.clone(),
+            signature_hash: self.signature_hash.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct ClaimedRouteContract<'a> {
     pub expected: &'a ExpectedRouteContract,
     pub max_payload_size: u64,
@@ -66,6 +84,126 @@ pub(crate) struct LocalRegistration {
     pub owner: LocalRouteOwner,
     pub contract: AttestedRouteContract,
     pub replacement: Option<OwnerReplacement>,
+    pub intent: Option<CancellationToken>,
+}
+
+/// A local upstream target validated against the relay's endpoint context.
+#[derive(Clone)]
+pub struct UpstreamTarget {
+    pub(super) name: String,
+    pub(super) server_id: String,
+    endpoint: LocalEndpoint,
+}
+
+impl UpstreamTarget {
+    pub fn new(
+        context: &LocalEndpointContext,
+        name: String,
+        server_id: String,
+        address: &str,
+    ) -> Result<Self, String> {
+        Self::validate(context, name, server_id, address).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn validate(
+        context: &LocalEndpointContext,
+        name: String,
+        server_id: String,
+        address: &str,
+    ) -> Result<Self, ControlError> {
+        validate_route_name(&name)?;
+        validate_server_id(&server_id)?;
+        let endpoint = context
+            .endpoint(address)
+            .map_err(|err| ControlError::InvalidAddress {
+                reason: err.to_string(),
+            })?;
+        Ok(Self {
+            name,
+            server_id,
+            endpoint,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn server_id(&self) -> &str {
+        &self.server_id
+    }
+    pub fn address(&self) -> &str {
+        self.endpoint.address()
+    }
+    pub(super) fn context(&self) -> &LocalEndpointContext {
+        self.endpoint.context()
+    }
+}
+
+/// The statically validated upstream arguments for one relay.
+pub struct UpstreamTargets(pub(super) Vec<UpstreamTarget>);
+
+impl UpstreamTargets {
+    pub fn new(
+        context: &LocalEndpointContext,
+        specs: Vec<(String, String, String)>,
+    ) -> Result<Self, String> {
+        let targets = specs
+            .into_iter()
+            .map(|(name, server_id, address)| {
+                UpstreamTarget::new(context, name.clone(), server_id, &address)
+                    .map_err(|error| format!("Invalid --upstream {name:?}: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut names = std::collections::HashSet::new();
+        for target in &targets {
+            if !names.insert(target.name()) {
+                return Err(format!(
+                    "Duplicate --upstream route name {:?}",
+                    target.name()
+                ));
+            }
+        }
+        Ok(Self(targets))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &UpstreamTarget> {
+        self.0.iter()
+    }
+}
+
+fn validate_route_name(name: &str) -> Result<(), ControlError> {
+    if !valid_route_name(name) {
+        return Err(ControlError::InvalidName {
+            reason: format!(
+                "name must be non-empty, control-character-free, and no more than {MAX_WIRE_TEXT_BYTES} bytes"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_server_id(server_id: &str) -> Result<(), ControlError> {
+    c2_config::validate_server_id(server_id)
+        .map_err(|reason| ControlError::InvalidServerId { reason })?;
+    if server_id.len() > MAX_WIRE_TEXT_BYTES {
+        return Err(ControlError::InvalidServerId {
+            reason: format!("server_id cannot exceed {MAX_WIRE_TEXT_BYTES} bytes"),
+        });
+    }
+    Ok(())
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName { reason }
+            | Self::InvalidServerId { reason }
+            | Self::InvalidServerInstanceId { reason }
+            | Self::InvalidAddress { reason }
+            | Self::ContractMismatch { reason } => f.write_str(reason),
+            other => write!(f, "{other:?}"),
+        }
+    }
 }
 
 fn existing_contract_mismatch_reason(
@@ -108,6 +246,14 @@ fn attestation_error_from_ipc(route_name: &str, err: c2_ipc::IpcError) -> RouteA
         c2_ipc::IpcError::ContractMismatch(reason) | c2_ipc::IpcError::Protocol(reason) => {
             RouteAttestationError::ContractMismatch { reason }
         }
+        err @ c2_ipc::IpcError::ProtocolVersionMismatch { .. } => {
+            RouteAttestationError::ProtocolVersionMismatch {
+                reason: err.to_string(),
+            }
+        }
+        c2_ipc::IpcError::Decode(err) => RouteAttestationError::ContractMismatch {
+            reason: err.to_string(),
+        },
         err => RouteAttestationError::UpstreamUnavailable {
             reason: format!("IPC upstream route '{route_name}' acquisition failed: {err}"),
         },
@@ -126,15 +272,13 @@ pub(crate) async fn read_ipc_route_contract(
             reason: format!("IPC upstream route '{route_name}' did not advertise a CRM contract"),
         });
     }
-    if c2_contract::validate_expected_route_contract(&contract).is_err() {
-        return Err(RouteAttestationError::ContractMismatch {
-            reason: format!("IPC upstream route '{route_name}' advertised an invalid CRM contract"),
-        });
-    }
     let binding = client
         .attest_route_for_registration(&contract)
         .await
         .map_err(|err| attestation_error_from_ipc(route_name, err))?;
+    if binding.state != c2_wire::route_catalog_control::RouteStateWire::Ready {
+        return Err(RouteAttestationError::NotFound);
+    }
     Ok(AttestedRouteContract {
         route_uid: binding.route_uid,
         crm_ns: contract.crm_ns,
@@ -151,26 +295,12 @@ pub(crate) async fn attest_ipc_route_contract(
     claimed: ClaimedRouteContract<'_>,
 ) -> Result<AttestedRouteContract, RouteAttestationError> {
     let route_name = claimed.expected.route_name.as_str();
-    if c2_contract::validate_expected_route_contract(claimed.expected).is_err() {
-        return Err(RouteAttestationError::ContractMismatch {
-            reason: format!(
-                "IPC upstream route '{route_name}' registration did not claim a complete CRM contract"
-            ),
-        });
-    }
     let binding = client
         .attest_route_for_registration(claimed.expected)
         .await
         .map_err(|err| attestation_error_from_ipc(route_name, err))?;
     let max_payload_size = binding.max_payload_size;
-    if claimed.max_payload_size != max_payload_size {
-        return Err(RouteAttestationError::ContractMismatch {
-            reason: format!(
-                "IPC upstream route '{route_name}' max_payload_size mismatch: claimed {}, got {max_payload_size}",
-                claimed.max_payload_size
-            ),
-        });
-    }
+    check_max_payload_size(route_name, claimed.max_payload_size, max_payload_size)?;
     Ok(AttestedRouteContract {
         route_uid: binding.route_uid,
         crm_ns: claimed.expected.crm_ns.clone(),
@@ -193,19 +323,14 @@ pub(crate) async fn attest_ipc_pending_route_contract(
         .await
     {
         Ok(attested) => attested,
-        Err(c2_ipc::IpcError::RouteNotFound(_)) => return Err(RouteAttestationError::NotFound),
+        Err(c2_ipc::IpcError::RouteNotFound(_)) => {
+            return Err(RouteAttestationError::PendingNotAttested);
+        }
         Err(err) => {
             return Err(attestation_error_from_ipc(route_name, err));
         }
     };
     let max_payload_size = contract.max_payload_size;
-    if c2_contract::validate_expected_route_contract(claimed.expected).is_err() {
-        return Err(RouteAttestationError::ContractMismatch {
-            reason: format!(
-                "IPC upstream route '{route_name}' registration did not claim a complete CRM contract"
-            ),
-        });
-    }
     let expected = ExpectedRouteContract {
         route_name: contract.route_name.clone(),
         crm_ns: contract.crm_ns.clone(),
@@ -231,14 +356,7 @@ pub(crate) async fn attest_ipc_pending_route_contract(
             ),
         });
     }
-    if claimed.max_payload_size != max_payload_size {
-        return Err(RouteAttestationError::ContractMismatch {
-            reason: format!(
-                "IPC upstream pending route '{route_name}' max_payload_size mismatch: claimed {}, got {max_payload_size}",
-                claimed.max_payload_size
-            ),
-        });
-    }
+    check_max_payload_size(route_name, claimed.max_payload_size, max_payload_size)?;
     Ok(AttestedRouteContract {
         route_uid: contract.route_uid,
         crm_ns: contract.crm_ns,
@@ -269,58 +387,20 @@ pub(crate) enum RegisterPreparation {
 }
 
 #[derive(Clone)]
-pub(crate) struct OwnerReplacement {
-    route_name: String,
-    server_id: String,
-    server_instance_id: String,
-    ipc_address: String,
-    existing_address: String,
-    crm_ns: String,
-    crm_name: String,
-    crm_ver: String,
-    abi_hash: String,
-    signature_hash: String,
-    max_payload_size: u64,
-    route_uid: String,
-    token: OwnerToken,
-    evidence: OwnerReplacementEvidence,
-}
+pub(crate) struct OwnerReplacement(OwnerReplacementCandidate);
 
 #[derive(Clone)]
 pub(crate) struct OwnerReplacementCandidate {
-    route_name: String,
-    server_id: String,
-    server_instance_id: String,
-    ipc_address: String,
-    existing_address: String,
-    crm_ns: String,
-    crm_name: String,
-    crm_ver: String,
-    abi_hash: String,
-    signature_hash: String,
-    max_payload_size: u64,
-    route_uid: String,
+    entry: RouteEntry,
     token: OwnerToken,
 }
 
 impl OwnerReplacementCandidate {
-    fn with_evidence(self, evidence: OwnerReplacementEvidence) -> OwnerReplacement {
-        OwnerReplacement {
-            route_name: self.route_name,
-            server_id: self.server_id,
-            server_instance_id: self.server_instance_id,
-            ipc_address: self.ipc_address,
-            existing_address: self.existing_address,
-            crm_ns: self.crm_ns,
-            crm_name: self.crm_name,
-            crm_ver: self.crm_ver,
-            abi_hash: self.abi_hash,
-            signature_hash: self.signature_hash,
-            max_payload_size: self.max_payload_size,
-            route_uid: self.route_uid,
-            token: self.token,
-            evidence,
-        }
+    fn address(&self) -> &str {
+        self.entry
+            .ipc_address
+            .as_deref()
+            .expect("local registration address")
     }
 }
 
@@ -344,9 +424,196 @@ pub(crate) enum RegistrationWithdrawal {
         removed_at: f64,
         client: Option<Arc<IpcClient>>,
     },
-    AlreadyRemoved,
-    Superseded,
-    NotFound,
+    NoChange,
+}
+
+pub(crate) enum RegistrationSource<'a> {
+    Anchor {
+        server_instance_id: &'a str,
+        claimed: Option<ClaimedRouteContract<'a>>,
+        max_payload_size: u64,
+        prepare_token: Option<&'a str>,
+    },
+    Direct,
+    Intent {
+        cancel: &'a CancellationToken,
+    },
+}
+
+pub(crate) enum RegistrationResult {
+    Prepared,
+    Registered,
+    SameOwner,
+}
+
+#[derive(Debug)]
+pub(crate) enum RegistrationError {
+    Control(ControlError),
+    Connect(c2_ipc::IpcError),
+    IdentityMismatch,
+    Attestation(RouteAttestationError),
+}
+
+impl From<ControlError> for RegistrationError {
+    fn from(error: ControlError) -> Self {
+        Self::Control(error)
+    }
+}
+
+impl From<RouteAttestationError> for RegistrationError {
+    fn from(error: RouteAttestationError) -> Self {
+        Self::Attestation(error)
+    }
+}
+
+fn check_max_payload_size(
+    name: &str,
+    claimed: u64,
+    attested: u64,
+) -> Result<(), RouteAttestationError> {
+    if claimed != attested {
+        return Err(RouteAttestationError::ContractMismatch {
+            reason: format!(
+                "IPC upstream route '{name}' max_payload_size mismatch: claimed {claimed}, got {attested}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) async fn execute_registration(
+    state: &Arc<RelayState>,
+    target: &UpstreamTarget,
+    source: RegistrationSource<'_>,
+) -> Result<RegistrationResult, RegistrationError> {
+    let authority = RouteAuthority::new(state);
+    let anchor_instance = match source {
+        RegistrationSource::Anchor {
+            server_instance_id, ..
+        } => {
+            validate_server_instance_id_value(server_instance_id)
+                .map_err(|reason| ControlError::InvalidServerInstanceId { reason })?;
+            Some(server_instance_id)
+        }
+        _ => None,
+    };
+    let replacement = match authority
+        .prepare_registration(target, anchor_instance)
+        .await?
+    {
+        RegisterPreparation::Available { replacement } => replacement,
+        RegisterPreparation::SameOwner => None,
+        RegisterPreparation::DuplicateAlive { existing_address } => {
+            return Err(ControlError::DuplicateRoute { existing_address }.into());
+        }
+    };
+    let mut client = crate::relay::server::connect_register_attestation_client(
+        &target.endpoint,
+        &state.clients,
+        !matches!(source, RegistrationSource::Intent { .. }),
+    )
+    .await
+    .map_err(RegistrationError::Connect)?;
+
+    let instance = client
+        .server_instance_id()
+        .ok_or(RegistrationError::IdentityMismatch)?;
+    if client.server_id() != Some(target.server_id())
+        || anchor_instance.is_some_and(|expected| expected != instance)
+    {
+        return Err(RegistrationError::IdentityMismatch);
+    }
+    let server_instance_id = instance.to_owned();
+    let contract = match source {
+        RegistrationSource::Anchor {
+            claimed: Some(claimed),
+            prepare_token,
+            ..
+        } => {
+            match (
+                attest_ipc_route_contract(&client, claimed).await,
+                prepare_token,
+            ) {
+                (Err(RouteAttestationError::NotFound), Some(token)) => {
+                    attest_ipc_pending_route_contract(&mut client, token, claimed).await?
+                }
+                (result, _) => result?,
+            }
+        }
+        _ => {
+            client
+                .rebuild_route_catalog()
+                .await
+                .map_err(|err| attestation_error_from_ipc(target.name(), err))?;
+            let contract = read_ipc_route_contract(&client, target.name()).await?;
+            if let RegistrationSource::Anchor {
+                max_payload_size, ..
+            } = source
+            {
+                check_max_payload_size(target.name(), max_payload_size, contract.max_payload_size)?;
+            }
+            contract
+        }
+    };
+    drop(client);
+
+    if matches!(
+        source,
+        RegistrationSource::Anchor {
+            prepare_token: Some(_),
+            ..
+        }
+    ) {
+        return Ok(RegistrationResult::Prepared);
+    }
+
+    let intent = match source {
+        RegistrationSource::Intent { cancel } => Some(cancel.clone()),
+        _ => None,
+    };
+
+    // Attest the candidate first, then confirm the previously captured owner.
+    let replacement = authority
+        .confirm_replacement_for_commit(replacement)
+        .await?;
+    let result = authority.register_local(LocalRegistration {
+        owner: LocalRouteOwner {
+            name: target.name.clone(),
+            server_id: target.server_id.clone(),
+            server_instance_id,
+            address: target.address().to_owned(),
+        },
+        contract,
+        replacement,
+        intent,
+    })?;
+    let (entry, inserted) = match result {
+        RegisterLocalResult::Registered { ref entry } => (entry, true),
+        RegisterLocalResult::SameOwner { ref entry } => (entry, false),
+    };
+    let status = if inserted { "committed" } else { "same-owner" };
+    if inserted || !matches!(source, RegistrationSource::Intent { .. }) {
+        eprintln!(
+            "[relay] Register {status}: name={} server_id={} server_instance_id={} address={} crm={}/{}/{}",
+            entry.name,
+            target.server_id(),
+            entry.server_instance_id.as_deref().unwrap_or(""),
+            target.address(),
+            entry.crm_ns,
+            entry.crm_name,
+            entry.crm_ver,
+        );
+    }
+    #[cfg(test)]
+    state.before_registration_watch_for_test().await;
+    state.start_upstream_control(entry);
+    if inserted {
+        crate::relay::gossip::broadcast_route_announce(state, entry);
+    }
+    Ok(match result {
+        RegisterLocalResult::Registered { .. } => RegistrationResult::Registered,
+        RegisterLocalResult::SameOwner { .. } => RegistrationResult::SameOwner,
+    })
 }
 
 pub(crate) struct RouteAuthority<'a> {
@@ -358,50 +625,8 @@ impl<'a> RouteAuthority<'a> {
         Self { state }
     }
 
-    pub(crate) fn validate_route_name(&self, name: &str) -> Result<(), ControlError> {
-        if !valid_route_name(name) {
-            return Err(ControlError::InvalidName {
-                reason: format!(
-                    "name must be non-empty, control-character-free, and no more than {MAX_WIRE_TEXT_BYTES} bytes"
-                ),
-            });
-        }
-        Ok(())
-    }
-
     pub(crate) fn validate_relay_id(&self, relay_id: &str) -> Result<(), ControlError> {
         crate::relay::validate_relay_id(relay_id).map_err(|_| ControlError::OwnerMismatch)
-    }
-
-    pub(crate) fn validate_server_id(&self, server_id: &str) -> Result<(), ControlError> {
-        c2_config::validate_server_id(server_id)
-            .map_err(|reason| ControlError::InvalidServerId { reason })?;
-        if server_id.len() > MAX_WIRE_TEXT_BYTES {
-            return Err(ControlError::InvalidServerId {
-                reason: format!("server_id cannot exceed {MAX_WIRE_TEXT_BYTES} bytes"),
-            });
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validate_server_instance_id(
-        &self,
-        server_instance_id: &str,
-    ) -> Result<(), ControlError> {
-        validate_server_instance_id_value(server_instance_id)
-            .map_err(|reason| ControlError::InvalidServerInstanceId { reason })
-    }
-
-    pub(crate) fn validate_ipc_address(&self, address: &str) -> Result<(), ControlError> {
-        // Validate native endpoint capacity in this relay's frozen namespace,
-        // without opening it or consulting configuration again.
-        self.state
-            .endpoint_context()
-            .endpoint(address)
-            .map(|_| ())
-            .map_err(|err| ControlError::InvalidAddress {
-                reason: err.to_string(),
-            })
     }
 
     pub(crate) fn validate_crm_tag(
@@ -432,6 +657,7 @@ impl<'a> RouteAuthority<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn register_local_preflight(
         &self,
         name: &str,
@@ -439,11 +665,33 @@ impl<'a> RouteAuthority<'a> {
         server_instance_id: &str,
         address: &str,
     ) -> Result<RegisterPreflight, ControlError> {
-        self.validate_route_name(name)?;
-        self.validate_server_id(server_id)?;
-        self.validate_server_instance_id(server_instance_id)?;
-        self.validate_ipc_address(address)?;
+        let target = self.target(name, server_id, address)?;
+        self.registration_preflight(&target, Some(server_instance_id))
+    }
 
+    #[cfg(test)]
+    fn target(
+        &self,
+        name: &str,
+        server_id: &str,
+        address: &str,
+    ) -> Result<UpstreamTarget, ControlError> {
+        UpstreamTarget::validate(
+            self.state.endpoint_context(),
+            name.into(),
+            server_id.into(),
+            address,
+        )
+    }
+
+    fn registration_preflight(
+        &self,
+        target: &UpstreamTarget,
+        server_instance_id: Option<&str>,
+    ) -> Result<RegisterPreflight, ControlError> {
+        let name = target.name();
+        let server_id = target.server_id();
+        let address = target.address();
         let existing = self.state.with_route_table(|table| {
             Self::check_peer_name(table, name)?;
             Ok(table.local_route(name))
@@ -458,7 +706,7 @@ impl<'a> RouteAuthority<'a> {
             existing.server_instance_id.as_deref().unwrap_or_default();
         if existing_server_id == server_id {
             if existing_address == address {
-                if existing_server_instance_id == server_instance_id {
+                if Some(existing_server_instance_id) == server_instance_id {
                     return Ok(RegisterPreflight::SameOwner);
                 }
                 return Ok(RegisterPreflight::Available { replacement: None });
@@ -472,57 +720,7 @@ impl<'a> RouteAuthority<'a> {
         })
     }
 
-    pub(crate) async fn prepare_candidate_registration(
-        &self,
-        name: &str,
-        server_id: &str,
-        address: &str,
-    ) -> Result<Option<Box<OwnerReplacementCandidate>>, ControlError> {
-        let mut last_stale_owner = None;
-        for _ in 0..3 {
-            self.validate_route_name(name)?;
-            self.validate_server_id(server_id)?;
-            self.validate_ipc_address(address)?;
-
-            let existing = self.state.with_route_table(|table| {
-                Self::check_peer_name(table, name)?;
-                Ok(table.local_route(name))
-            })?;
-            let Some(existing) = existing else {
-                return Ok(None);
-            };
-
-            let existing_address = existing.ipc_address.clone().unwrap_or_default();
-            let existing_server_id = existing.server_id.as_deref().unwrap_or_default();
-            if existing_server_id == server_id {
-                if existing_address == address {
-                    return Ok(None);
-                }
-                return Err(ControlError::AddressMismatch { existing_address });
-            }
-
-            let replacement = self.different_owner_replacement(&existing)?;
-
-            match self.probe_captured_owner(&replacement).await {
-                OwnerProbe::Alive => {
-                    return Err(ControlError::DuplicateRoute {
-                        existing_address: replacement.existing_address,
-                    });
-                }
-                OwnerProbe::RouteMissing | OwnerProbe::Dead => {
-                    return Ok(Some(Box::new(replacement)));
-                }
-                OwnerProbe::Stale => {
-                    last_stale_owner = Some(replacement.existing_address);
-                }
-            }
-        }
-
-        Err(ControlError::DuplicateRoute {
-            existing_address: last_stale_owner.unwrap_or_else(|| "<unknown>".to_string()),
-        })
-    }
-
+    #[cfg(test)]
     pub(crate) async fn prepare_register(
         &self,
         name: &str,
@@ -530,9 +728,19 @@ impl<'a> RouteAuthority<'a> {
         server_instance_id: &str,
         address: &str,
     ) -> Result<RegisterPreparation, ControlError> {
+        let target = self.target(name, server_id, address)?;
+        self.prepare_registration(&target, Some(server_instance_id))
+            .await
+    }
+
+    async fn prepare_registration(
+        &self,
+        target: &UpstreamTarget,
+        server_instance_id: Option<&str>,
+    ) -> Result<RegisterPreparation, ControlError> {
         let mut last_stale_owner = None;
         for _ in 0..3 {
-            match self.register_local_preflight(name, server_id, server_instance_id, address)? {
+            match self.registration_preflight(target, server_instance_id)? {
                 RegisterPreflight::Available { replacement: None } => {
                     return Ok(RegisterPreparation::Available { replacement: None });
                 }
@@ -542,16 +750,16 @@ impl<'a> RouteAuthority<'a> {
                 } => match self.probe_captured_owner(&replacement).await {
                     OwnerProbe::Alive => {
                         return Ok(RegisterPreparation::DuplicateAlive {
-                            existing_address: replacement.existing_address,
+                            existing_address: replacement.address().to_owned(),
                         });
                     }
-                    OwnerProbe::RouteMissing | OwnerProbe::Dead => {
+                    OwnerProbe::Gone => {
                         return Ok(RegisterPreparation::Available {
                             replacement: Some(replacement),
                         });
                     }
                     OwnerProbe::Stale => {
-                        last_stale_owner = Some(replacement.existing_address);
+                        last_stale_owner = Some(replacement.address().to_owned());
                     }
                 },
             }
@@ -570,19 +778,39 @@ impl<'a> RouteAuthority<'a> {
         };
 
         match self.probe_captured_owner(&replacement).await {
-            OwnerProbe::Alive => Err(ControlError::DuplicateRoute {
-                existing_address: replacement.existing_address,
-            }),
-            OwnerProbe::RouteMissing => Ok(Some(
-                (*replacement).with_evidence(OwnerReplacementEvidence::ConfirmedRouteMissing),
-            )),
-            OwnerProbe::Dead => Ok(Some(
-                (*replacement).with_evidence(OwnerReplacementEvidence::ConfirmedDead),
-            )),
-            OwnerProbe::Stale => Err(ControlError::DuplicateRoute {
-                existing_address: replacement.existing_address,
+            OwnerProbe::Gone => Ok(Some(OwnerReplacement(*replacement))),
+            OwnerProbe::Alive | OwnerProbe::Stale => Err(ControlError::DuplicateRoute {
+                existing_address: replacement.address().to_owned(),
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn validate_test_registration(
+        &self,
+        registration: &LocalRegistration,
+    ) -> Result<(), ControlError> {
+        let owner = &registration.owner;
+        self.target(&owner.name, &owner.server_id, &owner.address)?;
+        validate_server_instance_id_value(&owner.server_instance_id)
+            .map_err(|reason| ControlError::InvalidServerInstanceId { reason })?;
+        let contract = &registration.contract;
+        c2_contract::validate_expected_route_contract(&contract.expected(&owner.name)).map_err(
+            |err| ControlError::ContractMismatch {
+                reason: err.to_string(),
+            },
+        )?;
+        c2_contract::validate_call_route_key("route_uid", &contract.route_uid).map_err(|err| {
+            ControlError::ContractMismatch {
+                reason: err.to_string(),
+            }
+        })?;
+        if contract.max_payload_size == 0 {
+            return Err(ControlError::ContractMismatch {
+                reason: "max_payload_size must be > 0".into(),
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn register_local(
@@ -597,47 +825,37 @@ impl<'a> RouteAuthority<'a> {
                     server_instance_id,
                     address,
                 },
-            contract:
-                AttestedRouteContract {
-                    route_uid,
-                    crm_ns,
-                    crm_name,
-                    crm_ver,
-                    abi_hash,
-                    signature_hash,
-                    max_payload_size,
-                },
+            contract,
             replacement,
+            intent,
         } = registration;
-        self.validate_route_name(&name)?;
-        self.validate_server_id(&server_id)?;
-        self.validate_server_instance_id(&server_instance_id)?;
-        self.validate_ipc_address(&address)?;
-        self.validate_crm_tag(&crm_ns, &crm_name, &crm_ver)?;
-        c2_contract::validate_contract_hash("abi_hash", &abi_hash).map_err(|err| {
-            ControlError::ContractMismatch {
-                reason: err.to_string(),
-            }
-        })?;
-        c2_contract::validate_contract_hash("signature_hash", &signature_hash).map_err(|err| {
-            ControlError::ContractMismatch {
-                reason: err.to_string(),
-            }
-        })?;
-        if max_payload_size == 0 {
-            return Err(ControlError::ContractMismatch {
-                reason: "max_payload_size must be > 0".to_string(),
-            });
-        }
-        c2_contract::validate_call_route_key("route_uid", &route_uid).map_err(|err| {
-            ControlError::ContractMismatch {
-                reason: err.to_string(),
-            }
-        })?;
-
         let mut route_table = self.state.route_table_write();
+        if intent.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(ControlError::IntentPaused);
+        }
+        if intent.is_some()
+            && let Some(previous) = route_table.intent_expected_contract(&name)
+        {
+            let current = contract.expected(&name);
+            if current != previous {
+                return Err(ControlError::ContractMismatch {
+                    reason: format!(
+                        "CRM contract changed for upstream '{name}' (previous {previous:?}, got {current:?})"
+                    ),
+                });
+            }
+        }
+        let AttestedRouteContract {
+            route_uid,
+            crm_ns,
+            crm_name,
+            crm_ver,
+            abi_hash,
+            signature_hash,
+            max_payload_size,
+        } = contract;
         Self::check_peer_name(&route_table, &name)?;
-        let mut required_replacement_address = None;
+
         let mut old_endpoint_for_cleanup = None;
         if let Some(existing) = route_table.local_route(&name) {
             let existing_address = existing.ipc_address.clone().unwrap_or_default();
@@ -646,6 +864,13 @@ impl<'a> RouteAuthority<'a> {
                 existing.server_instance_id.clone().unwrap_or_default();
             let existing_endpoint =
                 UpstreamEndpointKey::from_route(&existing).ok_or(ControlError::OwnerMismatch)?;
+            if intent.is_some()
+                && existing_server_id == server_id
+                && (existing_server_instance_id != server_instance_id
+                    || existing.route_uid.as_deref() != Some(route_uid.as_str()))
+            {
+                return Err(ControlError::DuplicateRoute { existing_address });
+            }
             if existing_server_id == server_id {
                 if existing_address == address {
                     if existing_server_instance_id == server_instance_id {
@@ -667,7 +892,9 @@ impl<'a> RouteAuthority<'a> {
                             return Err(ControlError::ContractMismatch { reason });
                         }
                         if existing.route_uid.as_deref() == Some(route_uid.as_str()) {
-                            if let Some(token) =
+                            if intent.is_some() {
+                                route_table.record_opened_intent_contract(&existing);
+                            } else if let Some(token) =
                                 self.state.owner_token_for_endpoint(&existing_endpoint)
                             {
                                 self.state
@@ -682,26 +909,16 @@ impl<'a> RouteAuthority<'a> {
                     return Err(ControlError::AddressMismatch { existing_address });
                 }
             } else {
-                match replacement.as_ref() {
-                    Some(token) if token.existing_address == existing_address => {
-                        if token.route_name != name
-                            || token.server_id != existing_server_id
-                            || token.server_instance_id != existing_server_instance_id
-                            || token.ipc_address != existing_address
-                            || token.crm_ns != existing.crm_ns
-                            || token.crm_name != existing.crm_name
-                            || token.crm_ver != existing.crm_ver
-                            || token.abi_hash != existing.abi_hash
-                            || token.signature_hash != existing.signature_hash
-                            || token.max_payload_size != existing.max_payload_size
-                            || Some(token.route_uid.as_str()) != existing.route_uid.as_deref()
-                        {
-                            return Err(ControlError::DuplicateRoute { existing_address });
-                        }
-                    }
-                    _ => return Err(ControlError::DuplicateRoute { existing_address }),
+                let valid_replacement = replacement.as_ref().is_some_and(|proof| {
+                    local_route_matches(&existing, &proof.0.entry)
+                        && self
+                            .state
+                            .validate_replaceable_owner_token(&existing_endpoint, &proof.0.token)
+                            .is_ok()
+                });
+                if !valid_replacement {
+                    return Err(ControlError::DuplicateRoute { existing_address });
                 }
-                required_replacement_address = Some(existing_address);
                 old_endpoint_for_cleanup = Some(existing_endpoint);
             }
         }
@@ -724,39 +941,14 @@ impl<'a> RouteAuthority<'a> {
             locality: Locality::Local,
             registered_at: route_table.next_local_timestamp(),
         };
-        if !route_table.can_register_route(&entry) {
-            return Err(ControlError::OwnerMismatch);
-        }
-        let new_endpoint =
-            UpstreamEndpointKey::from_route(&entry).ok_or(ControlError::OwnerMismatch)?;
-
-        if let Some(required_replacement_address) = required_replacement_address {
-            let Some(token) = replacement else {
-                return Err(ControlError::DuplicateRoute {
-                    existing_address: required_replacement_address,
-                });
-            };
-            let token_existing_address = token.existing_address.clone();
-            let evidence: OwnerReplacementEvidence = token.evidence;
-            let Some(old_endpoint) = old_endpoint_for_cleanup.as_ref() else {
-                return Err(ControlError::DuplicateRoute {
-                    existing_address: token_existing_address,
-                });
-            };
-            match self
-                .state
-                .validate_replaceable_owner_token(old_endpoint, &token.token, evidence)
-            {
-                Ok(()) => {}
-                Err(OwnerReplaceError::StaleToken | OwnerReplaceError::NotReplaceable) => {
-                    return Err(ControlError::DuplicateRoute {
-                        existing_address: token_existing_address,
-                    });
-                }
-            }
-        }
+        let new_endpoint = UpstreamEndpointKey::from_route(&entry).expect("local route owner");
         self.state.insert_owner_slot(&entry);
         route_table.register_prevalidated_route(entry.clone());
+        if intent.is_some() {
+            route_table.record_opened_intent_contract(&entry);
+        } else {
+            route_table.wake_upstream_intent(&entry.name);
+        }
         drop(route_table);
         if let Some(old_endpoint) = old_endpoint_for_cleanup
             && old_endpoint != new_endpoint
@@ -788,21 +980,7 @@ impl<'a> RouteAuthority<'a> {
                     });
                 };
                 Ok(OwnerReplacementCandidate {
-                    route_name: existing.name.clone(),
-                    server_id: existing.server_id.clone().unwrap_or_default(),
-                    server_instance_id: existing.server_instance_id.clone().unwrap_or_default(),
-                    ipc_address: existing_address.clone(),
-                    existing_address: endpoint.address().to_string(),
-                    crm_ns: existing.crm_ns.clone(),
-                    crm_name: existing.crm_name.clone(),
-                    crm_ver: existing.crm_ver.clone(),
-                    abi_hash: existing.abi_hash.clone(),
-                    signature_hash: existing.signature_hash.clone(),
-                    max_payload_size: existing.max_payload_size,
-                    route_uid: existing
-                        .route_uid
-                        .clone()
-                        .expect("local registration has UID"),
+                    entry: existing.clone(),
                     token,
                 })
             }
@@ -814,8 +992,8 @@ impl<'a> RouteAuthority<'a> {
         &self,
         scope: &c2_http::client::RelayRegistrationScope,
     ) -> Result<RegistrationWithdrawal, ControlError> {
-        self.validate_route_name(&scope.name)?;
-        self.validate_server_id(&scope.server_id)?;
+        validate_route_name(&scope.name)?;
+        validate_server_id(&scope.server_id)?;
         validate_server_instance_id_value(&scope.server_instance_id)
             .map_err(|reason| ControlError::InvalidServerInstanceId { reason })?;
         if !valid_route_name(&scope.route_uid) {
@@ -826,24 +1004,18 @@ impl<'a> RouteAuthority<'a> {
         let (entry, removed_at, client) = {
             let mut table = self.state.route_table_write();
             let Some(existing) = table.local_route(&scope.name) else {
-                return Ok(if table.registration_already_withdrawn(scope) {
-                    RegistrationWithdrawal::AlreadyRemoved
-                } else {
-                    RegistrationWithdrawal::NotFound
-                });
+                return Ok(RegistrationWithdrawal::NoChange);
             };
             if existing.server_id.as_deref() != Some(scope.server_id.as_str())
                 || existing.server_instance_id.as_deref() != Some(scope.server_instance_id.as_str())
                 || existing.route_uid.as_deref() != Some(scope.route_uid.as_str())
             {
-                return Ok(RegistrationWithdrawal::Superseded);
+                return Ok(RegistrationWithdrawal::NoChange);
             }
-            let expected = existing.clone();
-            let (entry, removed_at) = table.unregister_local_route_if_matches(&expected);
+            let (entry, removed_at) = table.withdraw_local_route(&existing);
             let Some(entry) = entry else {
-                return Ok(RegistrationWithdrawal::Superseded);
+                return Ok(RegistrationWithdrawal::NoChange);
             };
-            table.record_registration_withdrawal(scope.clone());
             let client = UpstreamEndpointKey::from_route(&entry).and_then(|key| {
                 if table.has_local_route_for_endpoint(&key) {
                     None
@@ -865,13 +1037,14 @@ impl<'a> RouteAuthority<'a> {
         name: String,
         server_id: String,
     ) -> Result<UnregisterLocalResult, ControlError> {
-        self.validate_route_name(&name)?;
-        self.validate_server_id(&server_id)?;
+        validate_route_name(&name)?;
+        validate_server_id(&server_id)?;
 
         let (entry, removed_at) = {
             let mut route_table = self.state.route_table_write();
             let Some(existing) = route_table.local_route(&name) else {
                 if route_table.local_tombstone_matches_server(&name, &server_id) {
+                    route_table.pause_upstream_intent(&name, &server_id);
                     return Ok(UnregisterLocalResult::AlreadyUnregistered);
                 }
                 return Err(ControlError::NotFound);
@@ -879,8 +1052,10 @@ impl<'a> RouteAuthority<'a> {
             if existing.server_id.as_deref() != Some(server_id.as_str()) {
                 return Err(ControlError::OwnerMismatch);
             }
-            let (entry, removed_at) =
-                route_table.unregister_local_route_with_tombstone(&name, &server_id);
+            let (entry, removed_at) = route_table.withdraw_local_route(&existing);
+            if entry.is_some() {
+                route_table.pause_upstream_intent(&name, &server_id);
+            }
             (entry, removed_at)
         };
         let Some(entry) = entry else {
@@ -916,7 +1091,7 @@ impl<'a> RouteAuthority<'a> {
         sender: PeerSender<'_>,
         mut entry: RouteEntry,
     ) -> Result<(), ControlError> {
-        self.validate_route_name(&entry.name)?;
+        validate_route_name(&entry.name)?;
         self.validate_relay_id(sender.relay_id)?;
         self.validate_relay_id(&entry.relay_id)?;
         self.validate_crm_tag(&entry.crm_ns, &entry.crm_name, &entry.crm_ver)?;
@@ -959,7 +1134,7 @@ impl<'a> RouteAuthority<'a> {
         relay_id: String,
         removed_at: f64,
     ) -> Result<(), ControlError> {
-        self.validate_route_name(&name)?;
+        validate_route_name(&name)?;
         self.validate_relay_id(sender.relay_id)?;
         self.validate_relay_id(&relay_id)?;
         let mut table = self.state.route_table_write();
@@ -999,10 +1174,10 @@ impl<'a> RouteAuthority<'a> {
         let endpoint = match self
             .state
             .endpoint_context()
-            .endpoint(&replacement.existing_address)
+            .endpoint(replacement.address())
         {
             Ok(endpoint) => endpoint,
-            Err(_) => return OwnerProbe::Dead,
+            Err(_) => return OwnerProbe::Stale,
         };
         let Ok(mut client) = self
             .state
@@ -1015,19 +1190,13 @@ impl<'a> RouteAuthority<'a> {
         };
         match client.connect().await {
             Ok(()) => {
-                let identity_matches = client.server_id() == Some(replacement.server_id.as_str())
-                    && client.server_instance_id() == Some(replacement.server_instance_id.as_str());
+                let identity_matches = client.server_id() == replacement.entry.server_id.as_deref()
+                    && client.server_instance_id()
+                        == replacement.entry.server_instance_id.as_deref();
                 if !identity_matches {
-                    return OwnerProbe::RouteMissing;
+                    return OwnerProbe::Gone;
                 }
-                let expected = ExpectedRouteContract {
-                    route_name: replacement.route_name.clone(),
-                    crm_ns: replacement.crm_ns.clone(),
-                    crm_name: replacement.crm_name.clone(),
-                    crm_ver: replacement.crm_ver.clone(),
-                    abi_hash: replacement.abi_hash.clone(),
-                    signature_hash: replacement.signature_hash.clone(),
-                };
+                let expected = expected_contract_for_route(&replacement.entry);
                 let route_probe = tokio::time::timeout(
                     self.state.config().control_timeout,
                     client.attest_route_for_registration(&expected),
@@ -1038,7 +1207,7 @@ impl<'a> RouteAuthority<'a> {
                     Ok(Ok(_)) => {
                         if self
                             .state
-                            .matches_owner_token(&replacement.route_name, &replacement.token)
+                            .matches_owner_token(&replacement.entry.name, &replacement.token)
                         {
                             OwnerProbe::Alive
                         } else {
@@ -1050,19 +1219,26 @@ impl<'a> RouteAuthority<'a> {
                         | Err(c2_ipc::IpcError::RouteRemoved { .. })
                         | Err(c2_ipc::IpcError::RouteClosed { .. })
                         | Err(c2_ipc::IpcError::ContractMismatch(_)),
-                    ) => OwnerProbe::RouteMissing,
+                    ) => OwnerProbe::Gone,
                     Ok(Err(_)) | Err(_) => OwnerProbe::Stale,
                 }
             }
-            Err(_) => OwnerProbe::Dead,
+            Err(c2_ipc::IpcError::Connect(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                OwnerProbe::Gone
+            }
+            Err(_) => OwnerProbe::Stale,
         }
     }
 }
 
 enum OwnerProbe {
     Alive,
-    RouteMissing,
-    Dead,
+    Gone,
     Stale,
 }
 
@@ -1099,13 +1275,6 @@ mod tests {
         )
     }
 
-    fn source_between<'a>(source: &'a str, start: &str, end: &str) -> Option<&'a str> {
-        let start_idx = source.find(start)?;
-        let after_start = &source[start_idx..];
-        let end_idx = after_start.find(end)?;
-        Some(&after_start[..end_idx])
-    }
-
     #[test]
     fn endpoint_validation_preserves_platform_default_logical_addresses() {
         let context = c2_config::LocalEndpointContext::default_for_platform().unwrap();
@@ -1115,11 +1284,11 @@ mod tests {
             context,
         );
         let authority = RouteAuthority::new(&state);
-        authority.validate_ipc_address("ipc://worker").unwrap();
+        authority.target("grid", "server", "ipc://worker").unwrap();
         for address in ["worker", "http://worker", "ipc://", "ipc://../worker"] {
             assert!(
                 matches!(
-                    authority.validate_ipc_address(address),
+                    authority.target("grid", "server", address),
                     Err(ControlError::InvalidAddress { .. })
                 ),
                 "{address}"
@@ -1142,73 +1311,8 @@ mod tests {
         let default = c2_config::LocalEndpointContext::default_for_platform().unwrap();
         default.endpoint("ipc://worker").unwrap();
         RouteAuthority::new(&state)
-            .validate_ipc_address("ipc://worker")
+            .target("grid", "server", "ipc://worker")
             .unwrap();
-    }
-
-    #[test]
-    fn preliminary_registration_paths_do_not_attach_replacement_evidence() {
-        let source = include_str!("authority.rs");
-        let prepare_candidate = source_between(
-            source,
-            "pub(crate) async fn prepare_candidate_registration",
-            "pub(crate) async fn prepare_register",
-        )
-        .expect("prepare_candidate_registration body should be found");
-        let prepare_register = source_between(
-            source,
-            "pub(crate) async fn prepare_register",
-            "pub(crate) async fn confirm_replacement_for_commit",
-        )
-        .expect("prepare_register body should be found");
-
-        assert!(
-            !prepare_candidate.contains(".with_evidence("),
-            "preliminary command-loop preparation must not create commit evidence"
-        );
-        assert!(
-            !prepare_candidate.contains("OwnerReplacementEvidence::"),
-            "preliminary command-loop preparation must not name commit evidence"
-        );
-        assert!(
-            !prepare_register.contains(".with_evidence("),
-            "preliminary HTTP preparation must not create commit evidence"
-        );
-        assert!(
-            !prepare_register.contains("OwnerReplacementEvidence::"),
-            "preliminary HTTP preparation must not name commit evidence"
-        );
-    }
-
-    #[test]
-    fn replacement_proof_types_do_not_expose_fields() {
-        let source = include_str!("authority.rs");
-        let owner_replacement = source_between(
-            source,
-            "pub(crate) struct OwnerReplacement {",
-            "pub(crate) struct OwnerReplacementCandidate {",
-        )
-        .expect("OwnerReplacement definition should be found");
-        assert!(
-            !owner_replacement
-                .lines()
-                .skip(1)
-                .any(|line| line.trim_start().starts_with("pub ")),
-            "OwnerReplacement fields must stay private so evidence cannot be constructed outside authority"
-        );
-        let candidate = source_between(
-            source,
-            "pub(crate) struct OwnerReplacementCandidate {",
-            "impl OwnerReplacementCandidate",
-        )
-        .expect("OwnerReplacementCandidate definition should be found");
-        assert!(
-            !candidate
-                .lines()
-                .skip(1)
-                .any(|line| line.trim_start().starts_with("pub ")),
-            "OwnerReplacementCandidate fields must stay private so callers cannot forge captured owner state"
-        );
     }
 
     fn peer_route(name: &str, relay_id: &str) -> RouteEntry {

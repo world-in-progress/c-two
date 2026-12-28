@@ -17,15 +17,17 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::relay::authority::{
-    ControlError, LocalRegistration, LocalRouteOwner, RouteAttestationError, RouteAuthority,
+    ControlError, RegistrationError, RegistrationResult, RegistrationSource, RouteAttestationError,
+    UpstreamTarget, UpstreamTargets, execute_registration,
 };
 use crate::relay::background::spawn_background_tasks;
-use crate::relay::gossip::{broadcast_route_announce, broadcast_route_withdraw};
+use crate::relay::gossip::broadcast_route_withdraw;
 use crate::relay::iroh_transport::{IrohMeshTransport, MeshLane};
 use crate::relay::peer::{PeerEnvelope, PeerMessage};
 use crate::relay::peer_client::PeerHttpClient;
+use crate::relay::route_table::UpstreamIntent;
 use crate::relay::router;
-use crate::relay::state::{RegisterCommitResult, RelayState, UnregisterResult};
+use crate::relay::state::{RelayState, UnregisterResult};
 use crate::relay::tls::EdgeTls;
 use crate::relay::transport::{EdgeLimits, HttpListener, ListenerSurface};
 use crate::relay::{RelayBridgeSpec, RelayConfig};
@@ -118,6 +120,10 @@ enum Command {
         address: String,
         reply: oneshot::Sender<Result<(), RelayControlError>>,
     },
+    StartUpstreamIntents {
+        targets: Vec<UpstreamTarget>,
+        reply: oneshot::Sender<Result<Vec<oneshot::Receiver<()>>, String>>,
+    },
     UnregisterUpstream {
         name: String,
         server_id: String,
@@ -133,41 +139,6 @@ impl Drop for RelayThreadCompletion {
     fn drop(&mut self) {
         let _ = self.0.send(());
     }
-}
-
-fn validate_register_command(
-    state: &RelayState,
-    name: &str,
-    server_id: &str,
-) -> Result<(), RelayControlError> {
-    let authority = RouteAuthority::new(state);
-    authority
-        .validate_route_name(name)
-        .map_err(control_error_to_relay_error)?;
-    authority
-        .validate_server_id(server_id)
-        .map_err(control_error_to_relay_error)
-}
-
-fn control_error_to_relay_error(err: ControlError) -> RelayControlError {
-    match err {
-        ControlError::InvalidName { reason }
-        | ControlError::InvalidServerId { reason }
-        | ControlError::InvalidServerInstanceId { reason }
-        | ControlError::InvalidAddress { reason }
-        | ControlError::ContractMismatch { reason } => RelayControlError::Other(reason),
-        ControlError::PeerRouteHeld { registrations } => RelayControlError::Other(registrations),
-        ControlError::AddressMismatch { .. }
-        | ControlError::DuplicateRoute { .. }
-        | ControlError::OwnerMismatch
-        | ControlError::NotFound => {
-            RelayControlError::Other("invalid relay register command".to_string())
-        }
-    }
-}
-
-fn close_client(client: crate::relay::client_lifecycle::ManagedClient) {
-    drop(client);
 }
 
 fn should_retry_register_attestation_connect(error: &c2_ipc::IpcError) -> bool {
@@ -187,26 +158,26 @@ fn should_retry_register_attestation_connect(error: &c2_ipc::IpcError) -> bool {
 }
 
 pub(super) async fn connect_register_attestation_client(
-    address: &str,
-    context: &LocalEndpointContext,
+    endpoint: &c2_config::LocalEndpoint,
     clients: &Arc<crate::relay::client_lifecycle::ClientLifecycle>,
+    retry_transport: bool,
 ) -> Result<crate::relay::client_lifecycle::ManagedClient, c2_ipc::IpcError> {
-    for attempt in 1..=REGISTER_ATTESTATION_CONNECT_ATTEMPTS {
+    let mut retries = 1..REGISTER_ATTESTATION_CONNECT_ATTEMPTS;
+    loop {
         // Attestation uses private memory accounting and the frozen relay endpoint namespace.
-        let endpoint = context.endpoint(address).map_err(c2_ipc::IpcError::Io)?;
-        let mut client = clients.manage(|| IpcClient::with_endpoint(endpoint))?;
+        let mut client = clients.manage(|| IpcClient::with_endpoint(endpoint.clone()))?;
         match client.connect().await {
             Ok(()) => return Ok(client),
             Err(err)
-                if attempt < REGISTER_ATTESTATION_CONNECT_ATTEMPTS
-                    && should_retry_register_attestation_connect(&err) =>
+                if retry_transport
+                    && should_retry_register_attestation_connect(&err)
+                    && retries.next().is_some() =>
             {
                 tokio::time::sleep(REGISTER_ATTESTATION_RETRY_DELAY).await;
             }
             Err(err) => return Err(err),
         }
     }
-    unreachable!("register attestation connect loop always returns");
 }
 
 /// Typed startup overrides for the relay's single role domain. Code
@@ -569,6 +540,37 @@ impl RelayServer {
             .map_err(|_| RelayControlError::Other("Relay thread dropped".to_string()))?
     }
 
+    /// Supervise configured upstreams until shutdown or administrative withdrawal.
+    /// Return after each target's first bounded attestation attempt.
+    pub fn start_upstream_intents(
+        &self,
+        UpstreamTargets(targets): UpstreamTargets,
+    ) -> Result<(), String> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        if let Some(target) = targets
+            .iter()
+            .find(|target| target.context() != self.state.endpoint_context())
+        {
+            return Err(format!(
+                "Upstream '{}' has a different endpoint context",
+                target.name()
+            ));
+        }
+        let (reply, installed) = oneshot::channel();
+        self.send_cmd(Command::StartUpstreamIntents { targets, reply })?;
+        for attempted in installed
+            .blocking_recv()
+            .map_err(|_| "Relay thread dropped")??
+        {
+            attempted
+                .blocking_recv()
+                .map_err(|_| "Upstream intent task dropped")?;
+        }
+        Ok(())
+    }
+
     /// Unregister an upstream by name.
     pub fn unregister_upstream(&self, name: &str, server_id: &str) -> Result<(), String> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -708,7 +710,6 @@ impl RelayServer {
             peer_client,
             context,
             domain_budget,
-            idle_timeout,
         ) {
             Ok(state) => Arc::new(state),
             Err(error) => {
@@ -775,11 +776,13 @@ impl RelayServer {
         let bg_handles = spawn_background_tasks(state.clone(), cancel.clone());
         let sweeper = Self::idle_sweeper(state.clone(), idle_timeout);
 
+        let mut intents = tokio::task::JoinSet::new();
         tokio::select! {
             _ = http_servers.join_next() => {}
-            _ = Self::command_loop(state.clone(), &mut cmd_rx) => {}
+            _ = Self::command_loop(state.clone(), &mut cmd_rx, &mut intents) => {}
             _ = sweeper => {}
         }
+        intents.shutdown().await;
 
         // Fence admission and observe native forwarding before the runtime can
         // destroy tasks/IPC futures. Waiter disappearance never counts as drain.
@@ -837,8 +840,24 @@ impl RelayServer {
         }
     }
 
-    async fn command_loop(state: Arc<RelayState>, cmd_rx: &mut mpsc::Receiver<Command>) {
-        while let Some(cmd) = cmd_rx.recv().await {
+    async fn command_loop(
+        state: Arc<RelayState>,
+        cmd_rx: &mut mpsc::Receiver<Command>,
+        intents: &mut tokio::task::JoinSet<()>,
+    ) {
+        loop {
+            let cmd = tokio::select! {
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+                result = intents.join_next(), if !intents.is_empty() => {
+                    if let Some(Err(error)) = result {
+                        tracing::error!(%error, "upstream intent task failed");
+                    }
+                    continue;
+                }
+            };
             match cmd {
                 Command::RegisterUpstream {
                     name,
@@ -846,269 +865,41 @@ impl RelayServer {
                     address,
                     reply,
                 } => {
-                    eprintln!(
-                        "[relay] Register command: name={name} server_id={server_id} address={address}"
-                    );
-                    if let Err(err) = validate_register_command(&state, &name, &server_id) {
-                        eprintln!(
-                            "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason={err}"
-                        );
-                        let _ = reply.send(Err(err));
-                        continue;
-                    }
-                    let replacement_candidate = match RouteAuthority::new(&state)
-                        .prepare_candidate_registration(&name, &server_id, &address)
-                        .await
-                    {
-                        Ok(replacement) => replacement,
-                        Err(ControlError::PeerRouteHeld { registrations }) => {
-                            let _ = reply.send(Err(RelayControlError::PeerRouteHeld {
-                                name,
-                                registrations,
-                            }));
-                            continue;
+                    let result = match UpstreamTarget::validate(
+                        state.endpoint_context(),
+                        name.clone(),
+                        server_id,
+                        &address,
+                    ) {
+                        Ok(target) => {
+                            execute_registration(&state, &target, RegistrationSource::Direct)
+                                .await
+                                .map(|_| ())
+                                .map_err(|error| direct_registration_error(name, &address, error))
                         }
-                        Err(ControlError::AddressMismatch { .. })
-                        | Err(ControlError::DuplicateRoute { .. }) => {
-                            eprintln!(
-                                "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason=duplicate"
-                            );
-                            let _ = reply.send(Err(RelayControlError::DuplicateRoute { name }));
-                            continue;
-                        }
-                        Err(ControlError::InvalidName { reason })
-                        | Err(ControlError::InvalidServerId { reason })
-                        | Err(ControlError::InvalidServerInstanceId { reason })
-                        | Err(ControlError::InvalidAddress { reason })
-                        | Err(ControlError::ContractMismatch { reason }) => {
-                            eprintln!(
-                                "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                            );
-                            let _ = reply.send(Err(RelayControlError::Other(reason)));
-                            continue;
-                        }
-                        Err(ControlError::OwnerMismatch) | Err(ControlError::NotFound) => {
-                            eprintln!(
-                                "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason=owner_not_replaceable"
-                            );
-                            let _ = reply.send(Err(RelayControlError::DuplicateRoute { name }));
-                            continue;
-                        }
+                        Err(error) => Err(RelayControlError::Other(error.to_string())),
                     };
-                    let result = {
-                        match connect_register_attestation_client(
-                            &address,
-                            state.endpoint_context(),
-                            &state.clients,
-                        )
-                        .await
-                        {
-                            Ok(client) => {
-                                let server_identity_matches =
-                                    client.server_id() == Some(server_id.as_str());
-                                if !server_identity_matches {
-                                    close_client(client);
-                                    eprintln!(
-                                        "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason=identity_mismatch"
-                                    );
-                                    let _ = reply.send(Err(RelayControlError::Other(format!(
-                                        "IPC server identity mismatch for upstream '{name}'"
-                                    ))));
-                                    continue;
-                                }
-                                let Some(server_instance_id) =
-                                    client.server_instance_id().map(ToOwned::to_owned)
-                                else {
-                                    close_client(client);
-                                    eprintln!(
-                                        "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason=missing_server_instance_id"
-                                    );
-                                    let _ = reply.send(Err(RelayControlError::Other(format!(
-                                        "IPC server identity mismatch for upstream '{name}'"
-                                    ))));
-                                    continue;
-                                };
-                                if let Err(ControlError::InvalidServerInstanceId { reason }) =
-                                    RouteAuthority::new(&state)
-                                        .validate_server_instance_id(&server_instance_id)
-                                {
-                                    close_client(client);
-                                    eprintln!(
-                                        "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                                    );
-                                    let _ = reply.send(Err(RelayControlError::Other(reason)));
-                                    continue;
-                                }
-                                if let Err(err) = client.rebuild_route_catalog().await {
-                                    let reason = match err {
-                                        c2_ipc::IpcError::RouteNotFound(_) => {
-                                            "route_not_exported".to_string()
-                                        }
-                                        c2_ipc::IpcError::ContractMismatch(reason)
-                                        | c2_ipc::IpcError::Protocol(reason) => reason,
-                                        other => format!("route_attestation_failed: {other}"),
-                                    };
-                                    close_client(client);
-                                    eprintln!(
-                                        "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                                    );
-                                    let _ = reply.send(Err(RelayControlError::Other(format!(
-                                        "IPC upstream at {address} does not export route '{name}'"
-                                    ))));
-                                    continue;
-                                }
-                                let contract =
-                                    match crate::relay::authority::read_ipc_route_contract(
-                                        &client, &name,
-                                    )
-                                    .await
-                                    {
-                                        Ok(contract) => contract,
-                                        Err(RouteAttestationError::ContractMismatch { reason }) => {
-                                            close_client(client);
-                                            eprintln!(
-                                                "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                                            );
-                                            let _ =
-                                                reply.send(Err(RelayControlError::Other(reason)));
-                                            continue;
-                                        }
-                                        Err(RouteAttestationError::NotFound) => {
-                                            close_client(client);
-                                            eprintln!(
-                                                "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason=route_not_exported"
-                                            );
-                                            let _ = reply.send(Err(RelayControlError::Other(
-                                                format!(
-                                                    "IPC upstream at {address} does not export route '{name}'"
-                                                ),
-                                            )));
-                                            continue;
-                                        }
-                                        Err(RouteAttestationError::UpstreamUnavailable {
-                                            reason,
-                                        }) => {
-                                            close_client(client);
-                                            eprintln!(
-                                                "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                                            );
-                                            let _ =
-                                                reply.send(Err(RelayControlError::Other(reason)));
-                                            continue;
-                                        }
-                                    };
-                                let client = client.into_shared();
-                                let replacement = match RouteAuthority::new(&state)
-                                    .confirm_replacement_for_commit(replacement_candidate)
-                                    .await
-                                {
-                                    Ok(replacement) => replacement,
-                                    Err(ControlError::PeerRouteHeld { registrations }) => {
-                                        state.clients.close(&client);
-                                        let _ = reply.send(Err(RelayControlError::PeerRouteHeld {
-                                            name,
-                                            registrations,
-                                        }));
-                                        continue;
-                                    }
-                                    Err(ControlError::AddressMismatch { .. })
-                                    | Err(ControlError::DuplicateRoute { .. })
-                                    | Err(ControlError::OwnerMismatch)
-                                    | Err(ControlError::NotFound) => {
-                                        state.clients.close(&client);
-                                        eprintln!(
-                                            "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason=duplicate"
-                                        );
-                                        let _ = reply
-                                            .send(Err(RelayControlError::DuplicateRoute { name }));
-                                        continue;
-                                    }
-                                    Err(ControlError::InvalidName { reason })
-                                    | Err(ControlError::InvalidServerId { reason })
-                                    | Err(ControlError::InvalidServerInstanceId { reason })
-                                    | Err(ControlError::InvalidAddress { reason })
-                                    | Err(ControlError::ContractMismatch { reason }) => {
-                                        state.clients.close(&client);
-                                        eprintln!(
-                                            "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason={reason}"
-                                        );
-                                        let _ = reply.send(Err(RelayControlError::Other(reason)));
-                                        continue;
-                                    }
-                                };
-                                match state.commit_register_upstream(LocalRegistration {
-                                    owner: LocalRouteOwner {
-                                        name: name.clone(),
-                                        server_id,
-                                        server_instance_id,
-                                        address,
-                                    },
-                                    contract,
-                                    replacement,
-                                }) {
-                                    RegisterCommitResult::Registered { entry } => {
-                                        state.clients.close(&client);
-                                        eprintln!(
-                                            "[relay] Register command committed: name={} server_id={} server_instance_id={} address={} crm={}/{}/{}",
-                                            entry.name,
-                                            entry.server_id.as_deref().unwrap_or(""),
-                                            entry.server_instance_id.as_deref().unwrap_or(""),
-                                            entry.ipc_address.as_deref().unwrap_or(""),
-                                            entry.crm_ns,
-                                            entry.crm_name,
-                                            entry.crm_ver
-                                        );
-                                        state.start_upstream_control(&entry);
-                                        broadcast_route_announce(&state, &entry);
-                                        Ok(())
-                                    }
-                                    RegisterCommitResult::SameOwner { entry } => {
-                                        state.clients.close(&client);
-                                        eprintln!(
-                                            "[relay] Register command same-owner: name={} server_id={} server_instance_id={} address={} crm={}/{}/{}",
-                                            entry.name,
-                                            entry.server_id.as_deref().unwrap_or(""),
-                                            entry.server_instance_id.as_deref().unwrap_or(""),
-                                            entry.ipc_address.as_deref().unwrap_or(""),
-                                            entry.crm_ns,
-                                            entry.crm_name,
-                                            entry.crm_ver
-                                        );
-                                        state.start_upstream_control(&entry);
-                                        Ok(())
-                                    }
-                                    RegisterCommitResult::PeerRouteHeld { registrations } => {
-                                        state.clients.close(&client);
-                                        Err(RelayControlError::PeerRouteHeld {
-                                            name,
-                                            registrations,
-                                        })
-                                    }
-                                    RegisterCommitResult::Duplicate { .. }
-                                    | RegisterCommitResult::ConflictingOwner { .. } => {
-                                        state.clients.close(&client);
-                                        eprintln!(
-                                            "[relay] Register command rejected: name={name} reason=duplicate"
-                                        );
-                                        Err(RelayControlError::DuplicateRoute { name })
-                                    }
-                                    RegisterCommitResult::Invalid { reason } => {
-                                        state.clients.close(&client);
-                                        eprintln!(
-                                            "[relay] Register command rejected: name={name} reason={reason}"
-                                        );
-                                        Err(RelayControlError::Other(reason))
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "[relay] Register command rejected: name={name} server_id={server_id} address={address} reason=connect_failed error={e}"
-                                );
-                                Err(RelayControlError::Other(format!("Failed to connect: {e}")))
-                            }
-                        }
-                    };
+                    let _ = reply.send(result);
+                }
+                Command::StartUpstreamIntents { targets, reply } => {
+                    let installed = state
+                        .with_route_table_mut(|table| table.install_upstream_intents(&targets));
+                    let result = installed.map(|installed| {
+                        targets
+                            .into_iter()
+                            .zip(installed)
+                            .map(|(target, intent)| {
+                                let (attempted, ready) = oneshot::channel();
+                                intents.spawn(supervise_upstream(
+                                    state.clone(),
+                                    target,
+                                    intent,
+                                    attempted,
+                                ));
+                                ready
+                            })
+                            .collect()
+                    });
                     let _ = reply.send(result);
                 }
                 Command::UnregisterUpstream {
@@ -1147,6 +938,9 @@ impl RelayServer {
                             let _ =
                                 reply.send(Err(format!("Server id does not own route: '{name}'")));
                         }
+                        UnregisterResult::Invalid { reason } => {
+                            let _ = reply.send(Err(reason));
+                        }
                         UnregisterResult::NotFound => {
                             eprintln!(
                                 "[relay] Unregister command rejected: name={name} server_id={server_id} reason=not_found"
@@ -1168,11 +962,159 @@ impl RelayServer {
     }
 }
 
+fn direct_registration_error(
+    name: String,
+    address: &str,
+    error: RegistrationError,
+) -> RelayControlError {
+    match error {
+        RegistrationError::Control(ControlError::PeerRouteHeld { registrations }) => {
+            RelayControlError::PeerRouteHeld {
+                name,
+                registrations,
+            }
+        }
+        RegistrationError::Control(
+            ControlError::DuplicateRoute { .. }
+            | ControlError::AddressMismatch { .. }
+            | ControlError::OwnerMismatch
+            | ControlError::NotFound,
+        ) => RelayControlError::DuplicateRoute { name },
+        RegistrationError::Control(error) => RelayControlError::Other(error.to_string()),
+        RegistrationError::IdentityMismatch => RelayControlError::Other(format!(
+            "IPC server identity mismatch for upstream '{name}'"
+        )),
+        RegistrationError::Connect(error) => {
+            RelayControlError::Other(format!("Failed to connect: {error}"))
+        }
+        RegistrationError::Attestation(
+            RouteAttestationError::NotFound | RouteAttestationError::PendingNotAttested,
+        ) => RelayControlError::Other(format!(
+            "IPC upstream at {address} does not export route '{name}'"
+        )),
+        RegistrationError::Attestation(
+            RouteAttestationError::ContractMismatch { reason }
+            | RouteAttestationError::ProtocolVersionMismatch { reason }
+            | RouteAttestationError::UpstreamUnavailable { reason },
+        ) => RelayControlError::Other(reason),
+    }
+}
+
+const UPSTREAM_INITIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+const UPSTREAM_RETRY_MIN: Duration = Duration::from_secs(1);
+const UPSTREAM_RETRY_MAX: Duration = Duration::from_secs(30);
+
+fn upstream_retry_delay(backoff: Duration) -> Duration {
+    let mut bytes = [0; 2];
+    if getrandom::fill(&mut bytes).is_err() {
+        return backoff;
+    }
+    let factor = 0.8 + 0.4 * f64::from(u16::from_ne_bytes(bytes)) / f64::from(u16::MAX);
+    backoff.mul_f64(factor).min(UPSTREAM_RETRY_MAX)
+}
+
+fn terminal_upstream_error(error: &RegistrationError) -> bool {
+    matches!(
+        error,
+        RegistrationError::IdentityMismatch
+            | RegistrationError::Connect(
+                c2_ipc::IpcError::ProtocolVersionMismatch { .. }
+                    | c2_ipc::IpcError::Protocol(_)
+                    | c2_ipc::IpcError::Decode(_)
+                    | c2_ipc::IpcError::Config(_)
+                    | c2_ipc::IpcError::IdentityMismatch { .. }
+            )
+            | RegistrationError::Attestation(
+                RouteAttestationError::ContractMismatch { .. }
+                    | RouteAttestationError::ProtocolVersionMismatch { .. }
+            )
+            | RegistrationError::Control(ControlError::ContractMismatch { .. })
+    )
+}
+
+async fn supervise_upstream(
+    state: Arc<RelayState>,
+    target: UpstreamTarget,
+    intent: UpstreamIntent,
+    attempted: oneshot::Sender<()>,
+) {
+    let cancel = &intent.cancel;
+    let mut attempted = Some(attempted);
+    let mut backoff = UPSTREAM_RETRY_MIN;
+    loop {
+        let attempt_timeout = if attempted.is_some() {
+            UPSTREAM_INITIAL_ATTEMPT_TIMEOUT
+        } else {
+            state.config().control_timeout
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if let Some(attempted) = attempted.take() {
+                    let _ = attempted.send(());
+                }
+                return;
+            }
+            result = tokio::time::timeout(attempt_timeout,
+                execute_registration(&state, &target, RegistrationSource::Intent { cancel }),
+            ) => result,
+        };
+        let delay = match result {
+            Ok(Ok(RegistrationResult::Registered | RegistrationResult::SameOwner)) => {
+                backoff = UPSTREAM_RETRY_MIN;
+                None
+            }
+            Ok(Err(error)) if terminal_upstream_error(&error) => {
+                let message =
+                    direct_registration_error(target.name().into(), target.address(), error);
+                tracing::error!(
+                    name = target.name(), server_id = target.server_id(), address = target.address(),
+                    error = %message, "upstream intent terminated",
+                );
+                cancel.cancel();
+                None
+            }
+            _ => {
+                let delay = upstream_retry_delay(backoff);
+                backoff = (backoff * 2).min(UPSTREAM_RETRY_MAX);
+                Some(delay)
+            }
+        };
+        if let Some(attempted) = attempted.take() {
+            let _ = attempted.send(());
+        }
+        match delay {
+            Some(delay) => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = intent.changed.notified() => {
+                        backoff = UPSTREAM_RETRY_MIN;
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = intent.changed.notified() => {
+                        backoff = UPSTREAM_RETRY_MIN;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Drop for RelayServer {
     fn drop(&mut self) {
         let _ = self.stop();
     }
 }
+
+#[cfg(test)]
+mod upstream_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1354,92 +1296,6 @@ mod tests {
         envelopes: Mutex<Vec<PeerEnvelope>>,
     }
 
-    fn source_between<'a>(source: &'a str, start: &str, end: &str) -> Option<&'a str> {
-        let start_idx = source.find(start)?;
-        let after_start = &source[start_idx..];
-        let end_idx = after_start.find(end)?;
-        Some(&after_start[..end_idx])
-    }
-
-    #[test]
-    fn command_register_final_confirmation_stays_after_candidate_attestation() {
-        let source = include_str!("server.rs");
-        let body = source_between(
-            source,
-            "Command::RegisterUpstream {\n                    name,",
-            "Command::UnregisterUpstream",
-        )
-        .expect("RegisterUpstream command branch should be found");
-        let prepare = body
-            .find(".prepare_candidate_registration(")
-            .expect("command registration must prepare replacement eligibility");
-        let connect = body
-            .find("connect_register_attestation_client(")
-            .expect("command registration must connect candidate IPC");
-        let read = body
-            .find("read_ipc_route_contract")
-            .expect("command registration must read candidate route contract");
-        let confirm = body
-            .find(".confirm_replacement_for_commit(")
-            .expect("command registration must perform final replacement confirmation");
-        let commit = body
-            .find(".commit_register_upstream(")
-            .expect("command registration must commit through RelayState");
-
-        assert!(
-            prepare < connect && connect < read,
-            "preliminary eligibility must run before candidate IPC and route attestation"
-        );
-        assert!(
-            read < confirm,
-            "final replacement proof must be created after candidate route attestation"
-        );
-        assert!(
-            confirm < commit,
-            "relay commit must consume only post-attestation final proof"
-        );
-    }
-
-    #[test]
-    fn command_control_plane_logs_register_and_unregister_events() {
-        let source = include_str!("server.rs");
-        let register_body = source_between(
-            source,
-            "Command::RegisterUpstream {\n                    name,",
-            "Command::UnregisterUpstream",
-        )
-        .expect("RegisterUpstream command branch should be found");
-        let unregister_body = source_between(
-            source,
-            "Command::UnregisterUpstream {\n                    name,",
-            "Command::ListRoutes",
-        )
-        .expect("UnregisterUpstream command branch should be found");
-
-        for expected in [
-            "[relay] Register command:",
-            "[relay] Register command committed:",
-            "[relay] Register command same-owner:",
-            "[relay] Register command rejected:",
-        ] {
-            assert!(
-                register_body.contains(expected),
-                "command register path must log diagnostic event: {expected}"
-            );
-        }
-        for expected in [
-            "[relay] Unregister command:",
-            "[relay] Unregister command removed:",
-            "[relay] Unregister command already removed:",
-            "[relay] Unregister command rejected:",
-        ] {
-            assert!(
-                unregister_body.contains(expected),
-                "command unregister path must log diagnostic event: {expected}"
-            );
-        }
-    }
-
     impl RecordingDisseminator {
         fn envelopes(&self) -> Vec<PeerEnvelope> {
             self.envelopes.lock().unwrap().clone()
@@ -1470,7 +1326,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let task_state = state.clone();
         let task = tokio::spawn(async move {
-            RelayServer::command_loop(task_state, &mut rx).await;
+            RelayServer::command_loop(task_state, &mut rx, &mut tokio::task::JoinSet::new()).await;
         });
         (state, disseminator, tx, task)
     }
@@ -1583,14 +1439,17 @@ mod tests {
         };
         // The managed client the relay actually builds connects.
         let client = super::connect_register_attestation_client(
-            &address,
-            &c2_config::LocalEndpointContext::default_for_platform().unwrap(),
+            &c2_config::LocalEndpointContext::default_for_platform()
+                .unwrap()
+                .endpoint(&address)
+                .unwrap(),
             &clients,
+            true,
         )
         .await
         .expect("configured attestation client connects");
         assert_eq!(client.server_id(), Some(server_id));
-        super::close_client(client);
+        drop(client);
         clients.shutdown().await;
         observer.await.unwrap();
 

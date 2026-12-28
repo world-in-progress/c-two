@@ -16,7 +16,7 @@ pub struct RouteTable {
     /// Deleted routes keyed by (name, relay_id). Tombstones are short-lived
     /// control-plane state used by anti-entropy to converge deletions.
     tombstones: HashMap<(String, String), RouteTombstone>,
-    withdrawn_registrations: HashMap<(String, String), c2_http::client::RelayRegistrationScope>,
+    upstream_intents: HashMap<String, UpstreamIntent>,
     /// Known peer relays keyed by relay_id.
     peers: HashMap<String, PeerInfo>,
     /// This relay's ID (for distinguishing LOCAL vs PEER).
@@ -62,12 +62,22 @@ impl TombstoneGcReason {
     }
 }
 
+/// A configured target and the events that wake its supervisor.
+#[derive(Clone)]
+pub(super) struct UpstreamIntent {
+    server_id: String,
+    address: String,
+    expected: Option<ExpectedRouteContract>,
+    pub(super) cancel: tokio_util::sync::CancellationToken,
+    pub(super) changed: std::sync::Arc<tokio::sync::Notify>,
+}
+
 impl RouteTable {
     pub fn new(relay_id: String) -> Self {
         Self {
             routes: HashMap::new(),
             tombstones: HashMap::new(),
-            withdrawn_registrations: HashMap::new(),
+            upstream_intents: HashMap::new(),
             peers: HashMap::new(),
             relay_id,
             next_timestamp: current_epoch_millis().saturating_sub(1) as f64,
@@ -143,16 +153,11 @@ impl RouteTable {
     }
 
     pub(crate) fn register_prevalidated_route(&mut self, entry: RouteEntry) {
-        assert!(
-            self.can_register_route(&entry),
-            "prevalidated route became invalid before commit"
-        );
         let key = (entry.name.clone(), entry.relay_id.clone());
         if !self.routes.contains_key(&key) {
             self.note_conflict_changes([entry.name.clone()]);
         }
         self.tombstones.remove(&key);
-        self.withdrawn_registrations.remove(&key);
         self.routes.insert(key, entry);
     }
 
@@ -193,79 +198,38 @@ impl RouteTable {
         if !self.apply_tombstone(tombstone) {
             return None;
         }
+        if removed.is_some() {
+            self.wake_upstream_intent(name);
+        }
         removed
-    }
-
-    pub fn unregister_local_route_with_tombstone(
-        &mut self,
-        name: &str,
-        server_id: &str,
-    ) -> (Option<RouteEntry>, f64) {
-        let relay_id = self.relay_id.clone();
-        let removed_at = self.next_local_timestamp();
-        let tombstone = RouteTombstone {
-            name: name.to_string(),
-            relay_id: relay_id.clone(),
-            removed_at,
-            server_id: Some(server_id.to_string()),
-            observed_at: Instant::now(),
-        };
-        if !self.valid_tombstone(&tombstone) {
-            return (None, removed_at);
-        }
-        let key = (name.to_string(), relay_id);
-        if self
-            .routes
-            .get(&key)
-            .is_some_and(|entry| entry.registered_at > removed_at)
-        {
-            return (None, removed_at);
-        }
-        let removed = self.routes.get(&key).cloned();
-        if !self.apply_tombstone(tombstone) {
-            return (None, removed_at);
-        }
-        (removed, removed_at)
     }
 
     pub fn unregister_local_route_if_matches(
         &mut self,
         expected: &RouteEntry,
     ) -> (Option<RouteEntry>, f64) {
-        let relay_id = self.relay_id.clone();
-        let key = (expected.name.clone(), relay_id.clone());
-        let matches_expected = self
-            .routes
-            .get(&key)
-            .is_some_and(|entry| local_route_matches(entry, expected));
-        if !matches_expected {
-            return (None, self.next_local_timestamp());
+        if let Some(entry) = self.local_route(&expected.name)
+            && local_route_matches(&entry, expected)
+        {
+            return self.withdraw_local_route(&entry);
         }
+        (None, self.next_local_timestamp())
+    }
+
+    pub(super) fn withdraw_local_route(&mut self, entry: &RouteEntry) -> (Option<RouteEntry>, f64) {
         let removed_at = self.next_local_timestamp();
-        let server_id = self
-            .routes
-            .get(&key)
-            .and_then(|entry| entry.server_id.clone());
         let tombstone = RouteTombstone {
-            name: expected.name.clone(),
-            relay_id,
+            name: entry.name.clone(),
+            relay_id: self.relay_id.clone(),
             removed_at,
-            server_id,
+            server_id: entry.server_id.clone(),
             observed_at: Instant::now(),
         };
-        if !self.valid_tombstone(&tombstone) {
-            return (None, removed_at);
-        }
-        if self
-            .routes
-            .get(&key)
-            .is_some_and(|entry| entry.registered_at > removed_at)
-        {
-            return (None, removed_at);
-        }
-        let removed = self.routes.get(&key).cloned();
-        if !self.apply_tombstone(tombstone) {
-            return (None, removed_at);
+        let removed = self
+            .apply_prevalidated_tombstone(tombstone)
+            .then(|| entry.clone());
+        if removed.is_some() {
+            self.wake_upstream_intent(&entry.name);
         }
         (removed, removed_at)
     }
@@ -280,20 +244,86 @@ impl RouteTable {
         self.next_timestamp
     }
 
-    pub(crate) fn record_registration_withdrawal(
+    pub(super) fn install_upstream_intents(
         &mut self,
-        scope: c2_http::client::RelayRegistrationScope,
-    ) {
-        self.withdrawn_registrations
-            .insert((scope.name.clone(), self.relay_id.clone()), scope);
+        targets: &[crate::relay::UpstreamTarget],
+    ) -> Result<Vec<UpstreamIntent>, String> {
+        if let Some(target) = targets
+            .iter()
+            .find(|target| self.upstream_intents.contains_key(target.name()))
+        {
+            return Err(format!(
+                "Upstream intent already exists for '{}'",
+                target.name()
+            ));
+        }
+        Ok(targets
+            .iter()
+            .map(|target| {
+                let intent = UpstreamIntent {
+                    server_id: target.server_id().into(),
+                    address: target.address().into(),
+                    expected: None,
+                    cancel: tokio_util::sync::CancellationToken::new(),
+                    changed: std::sync::Arc::new(tokio::sync::Notify::new()),
+                };
+                self.upstream_intents
+                    .insert(target.name().into(), intent.clone());
+                intent
+            })
+            .collect())
     }
 
-    pub(crate) fn registration_already_withdrawn(
-        &self,
-        scope: &c2_http::client::RelayRegistrationScope,
-    ) -> bool {
-        let key = (scope.name.clone(), self.relay_id.clone());
-        self.tombstones.contains_key(&key) && self.withdrawn_registrations.get(&key) == Some(scope)
+    pub(super) fn intent_expected_contract(&self, name: &str) -> Option<ExpectedRouteContract> {
+        self.upstream_intents
+            .get(name)
+            .and_then(|intent| intent.expected.clone())
+    }
+
+    pub(super) fn record_opened_intent_contract(&mut self, entry: &RouteEntry) {
+        if let Some(intent) = self.upstream_intents.get_mut(&entry.name)
+            && entry.server_id.as_deref() == Some(intent.server_id.as_str())
+            && entry.ipc_address.as_deref() == Some(intent.address.as_str())
+        {
+            intent
+                .expected
+                .get_or_insert_with(|| crate::relay::state::expected_contract_for_route(entry));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn upstream_intent_cancelled(&self, name: &str) -> bool {
+        self.upstream_intents
+            .get(name)
+            .is_some_and(|intent| intent.cancel.is_cancelled())
+    }
+
+    pub(super) fn pause_upstream_intent(&self, name: &str, server_id: &str) {
+        if let Some(intent) = self.upstream_intents.get(name)
+            && intent.server_id == server_id
+        {
+            intent.cancel.cancel();
+        }
+    }
+
+    pub(super) fn wake_upstream_intent(&self, name: &str) {
+        if let Some(intent) = self.upstream_intents.get(name) {
+            intent.changed.notify_one();
+        }
+    }
+
+    pub(super) fn wake_upstream_intents_for_owner(&self, key: &UpstreamEndpointKey) {
+        for (name, intent) in &self.upstream_intents {
+            if self
+                .local_route(name)
+                .as_ref()
+                .and_then(UpstreamEndpointKey::from_route)
+                .as_ref()
+                == Some(key)
+            {
+                intent.changed.notify_one();
+            }
+        }
     }
 
     pub fn local_tombstone_matches_server(&self, name: &str, server_id: &str) -> bool {
@@ -303,10 +333,11 @@ impl RouteTable {
             .is_some_and(|stored| stored == server_id)
     }
 
-    pub fn apply_tombstone(&mut self, mut tombstone: RouteTombstone) -> bool {
-        if !self.valid_tombstone(&tombstone) {
-            return false;
-        }
+    pub fn apply_tombstone(&mut self, tombstone: RouteTombstone) -> bool {
+        self.valid_tombstone(&tombstone) && self.apply_prevalidated_tombstone(tombstone)
+    }
+
+    fn apply_prevalidated_tombstone(&mut self, mut tombstone: RouteTombstone) -> bool {
         let key = (tombstone.name.clone(), tombstone.relay_id.clone());
         if let Some(entry) = self.routes.get(&key)
             && entry.registered_at > tombstone.removed_at
@@ -608,7 +639,6 @@ impl RouteTable {
         let mut removed = Vec::with_capacity(expired.len());
         for (key, reason) in expired {
             if let Some(tombstone) = self.tombstones.remove(&key) {
-                self.withdrawn_registrations.remove(&key);
                 removed.push(TombstoneGcEntry { tombstone, reason });
             }
         }
@@ -1144,7 +1174,7 @@ mod tests {
             if deleted {
                 assert!(
                     owner
-                        .unregister_local_route_with_tombstone("grid", "server-grid-relay-a")
+                        .unregister_local_route_if_matches(&owner.local_route("grid").unwrap())
                         .0
                         .is_some()
                 );
@@ -1516,9 +1546,9 @@ mod tests {
             ..local_entry("grid", "relay-a")
         });
 
-        rt.unregister_local_route_with_tombstone("grid", "server-grid");
+        rt.unregister_local_route_if_matches(&rt.local_route("grid").unwrap());
 
-        assert!(rt.local_tombstone_matches_server("grid", "server-grid"));
+        assert!(rt.local_tombstone_matches_server("grid", "server-grid-relay-a"));
         assert!(!rt.local_tombstone_matches_server("grid", "server-other"));
     }
 
@@ -1531,7 +1561,7 @@ mod tests {
             ..local_entry("grid", "relay-a")
         });
 
-        rt.unregister_local_route_with_tombstone("grid", "server-grid");
+        rt.unregister_local_route_if_matches(&rt.local_route("grid").unwrap());
         let json = serde_json::to_string(&FullSyncSnapshot::from_internal(FullSync {
             routes: Vec::new(),
             tombstones: rt.list_tombstones(),
@@ -1539,7 +1569,7 @@ mod tests {
         }))
         .unwrap();
 
-        assert!(!json.contains("server-grid"));
+        assert!(!json.contains("server-grid-relay-a"));
         assert!(!json.contains("server_id"));
     }
 
@@ -1551,7 +1581,7 @@ mod tests {
             registered_at,
             ..local_entry("grid", "relay-a")
         });
-        rt.unregister_local_route_with_tombstone("grid", "server-grid");
+        rt.unregister_local_route_if_matches(&rt.local_route("grid").unwrap());
         let newer_removed_at = rt.list_tombstones()[0].removed_at + 1.0;
 
         assert!(rt.apply_tombstone(RouteTombstone {
@@ -1562,7 +1592,7 @@ mod tests {
             observed_at: Instant::now(),
         }));
 
-        assert!(rt.local_tombstone_matches_server("grid", "server-grid"));
+        assert!(rt.local_tombstone_matches_server("grid", "server-grid-relay-a"));
     }
 
     #[test]
@@ -1575,7 +1605,7 @@ mod tests {
         });
 
         let (_removed, removed_at) =
-            rt.unregister_local_route_with_tombstone("grid", "server-grid");
+            rt.unregister_local_route_if_matches(&rt.local_route("grid").unwrap());
         assert!(removed_at > first);
     }
 
@@ -1912,18 +1942,6 @@ mod tests {
     }
 
     #[test]
-    fn unregister_local_route_rejects_invalid_tombstone_without_removing_route() {
-        let mut rt = RouteTable::new("relay-a".into());
-        assert!(rt.register_route(local_entry("grid", "relay-a")));
-
-        let (removed, _) = rt.unregister_local_route_with_tombstone("grid", "bad/server");
-
-        assert!(removed.is_none());
-        assert!(rt.local_route("grid").is_some());
-        assert!(rt.list_tombstones().is_empty());
-    }
-
-    #[test]
     fn valid_relay_url_rejects_non_base_urls() {
         assert!(valid_relay_url("http://relay-a:8080"));
         assert!(valid_relay_url("https://relay-a.example/mesh"));
@@ -2088,7 +2106,7 @@ mod tests {
         });
 
         let (_removed, removed_at) =
-            rt.unregister_local_route_with_tombstone("grid", "server-grid");
+            rt.unregister_local_route_if_matches(&rt.local_route("grid").unwrap());
         let updated = rt.register_route(RouteEntry {
             registered_at: removed_at + 1.0,
             ..local_entry("grid", "relay-a")
