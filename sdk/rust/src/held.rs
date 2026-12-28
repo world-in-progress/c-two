@@ -94,13 +94,6 @@ impl<T> Held<T> {
     }
 }
 
-/// Report failed cleanup while the caller preserves its primary decode error.
-pub fn release_held_after_error<T>(held: &mut Held<T>) {
-    if let Err(cleanup_error) = held.release() {
-        eprintln!("Warning: held payload decode cleanup failed: {cleanup_error}");
-    }
-}
-
 impl<T> fmt::Debug for Held<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -168,48 +161,6 @@ mod tests {
         assert!(panic.is_err());
         assert!(observed.load(Ordering::SeqCst));
         drop(pool);
-    }
-
-    #[test]
-    fn decode_cleanup_preserves_primary_error_and_invalidates_once() {
-        const CHILD: &str = "C2_TEST_RUST_HELD_INVALIDATION_ERROR_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "held::tests::decode_cleanup_preserves_primary_error_and_invalidates_once",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "child failed: {stderr}");
-            assert!(stderr.lines().any(|line| {
-                line.starts_with("Warning: held payload decode cleanup failed:")
-                    && line.contains("invalidation failed")
-            }));
-            assert_eq!(stderr.matches("Warning:").count(), 1);
-            return;
-        }
-
-        let invalidations = Cell::new(0);
-        let mut held = Held::new(
-            &invalidations,
-            HeldResponse::from_owned_bytes(vec![7]),
-            |calls| {
-                calls.set(calls.get() + 1);
-                Err("invalidation failed".into())
-            },
-        );
-        let primary = Err::<(), _>("original decode error").inspect_err(|_| {
-            release_held_after_error(&mut held);
-        });
-        assert_eq!(primary, Err("original decode error"));
-        assert!(held.value().is_none());
-        held.release().unwrap();
-        drop(held);
-        assert_eq!(invalidations.get(), 1);
     }
 
     #[test]

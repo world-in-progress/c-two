@@ -153,6 +153,16 @@ fn release_projects_runtime_contract_only_after_route_is_supplied() {
 }
 
 #[test]
+fn reference_direct_serialization_matches_canonical_json() {
+    let release = ContractRelease::from_descriptor_json(DESCRIPTOR.as_bytes()).unwrap();
+    let reference = release.reference();
+    assert_eq!(
+        serde_json::to_string(&reference).unwrap(),
+        reference.to_canonical_json().unwrap()
+    );
+}
+
+#[test]
 fn reference_parser_rejects_malformed_json() {
     assert!(matches!(
         ContractReleaseRef::from_json(br#"{"#),

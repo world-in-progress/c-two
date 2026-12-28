@@ -120,20 +120,29 @@ pub struct ContractReleaseRef {
     descriptor_sha256: ContractDescriptorDigest,
 }
 
+#[derive(Serialize)]
+struct CanonicalReleaseRefCrm<'a> {
+    name: &'a str,
+    namespace: &'a str,
+    version: &'a str,
+}
+
 impl Serialize for ContractReleaseRef {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Emit keys in canonical lexicographical order so direct JSON
+        // serialization matches `to_canonical_json()`.
         let mut release = serializer.serialize_struct("ContractReleaseRef", 4)?;
-        release.serialize_field("schema", self.schema())?;
         release.serialize_field("contract_schema", self.contract_schema())?;
         release.serialize_field(
             "crm",
-            &std::collections::BTreeMap::from([
-                ("namespace", self.crm_namespace()),
-                ("name", self.crm_name()),
-                ("version", self.crm_version()),
-            ]),
+            &CanonicalReleaseRefCrm {
+                name: self.crm_name(),
+                namespace: self.crm_namespace(),
+                version: self.crm_version(),
+            },
         )?;
         release.serialize_field("descriptor_sha256", self.descriptor_sha256.as_str())?;
+        release.serialize_field("schema", self.schema())?;
         release.end()
     }
 }

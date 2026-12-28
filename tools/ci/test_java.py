@@ -290,7 +290,8 @@ def validate(args, output, work, env, receipt):
         output / "acceptance-release-ref.log", env, timeout)
     acceptance = compile_java(javac, binding, ROOT / "cli/tests/fixtures/GeneratedJavaIpc.java",
                               work / "acceptance-classes", classpath,
-                              output / "acceptance-javac.log", env, timeout)
+                              output / "acceptance-javac.log", env, timeout,
+                              SDK / "src/test/java/io/ctwo/internal/NativeTestProbes.java")
     run([*acceptance, str(reference)], output / "generated-java-ipc.log", env, timeout)
     receipt["generated_java_ipc"] = "passed"
 

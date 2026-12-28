@@ -911,12 +911,13 @@ def with_call_options(proxy, *, timeout=_UNSET, metadata=_UNSET):
     if instance_dict is not None:
         view.__dict__.update(instance_dict)
     for base in type(proxy).__mro__:
-        for slot in vars(base).values():
-            if isinstance(slot, MemberDescriptorType):
-                try:
-                    value = slot.__get__(proxy)
-                except AttributeError:  # An optional slot was never assigned.
-                    continue
-                slot.__set__(view, value)
-    view.client = client.with_call_options(timeout=timeout, metadata=metadata)
+        for slot_name, slot in vars(base).items():
+            if slot_name == 'client' or not isinstance(slot, MemberDescriptorType):
+                continue
+            try:
+                value = slot.__get__(proxy)
+            except AttributeError:  # An optional slot was never assigned.
+                continue
+            slot.__set__(view, value)
+    object.__setattr__(view, 'client', client.with_call_options(timeout=timeout, metadata=metadata))
     return view

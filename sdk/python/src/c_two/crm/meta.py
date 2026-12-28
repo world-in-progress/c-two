@@ -161,12 +161,22 @@ def _crm_exit(self, exc_type, exc_val, exc_tb):
     return False
 
 
-def _slotted_direction(self):
-    return getattr(self, '_c2_direction', '->')
+class _DirectionDescriptor:
+    __slots__ = ('_slot',)
 
+    def __init__(self, slot: MemberDescriptorType) -> None:
+        self._slot = slot
 
-def _set_slotted_direction(self, direction):
-    self._c2_direction = direction
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return '->'
+        try:
+            return self._slot.__get__(obj, objtype)
+        except AttributeError:
+            return '->'
+
+    def __set__(self, obj, value) -> None:
+        self._slot.__set__(obj, value)
 
 
 def crm(*, namespace: str, version: str):
@@ -190,7 +200,7 @@ def crm(*, namespace: str, version: str):
         topic_methods = {}
         from .topic import _build_topic_wrapper, build_topic_output_binding
         for name, value in cls.__dict__.items():
-            if isfunction(value) and name not in ('__dict__', '__weakref__', '__module__', '__qualname__', '__init__', '__tag__'):
+            if isfunction(value) and not (name.startswith('__') and name.endswith('__')):
                 if getattr(value, _TOPIC_ATTR, False):
                     # Topics are publication channels, not RPC methods: wrap
                     # the stub into the client-facing subscription entry. The
@@ -215,29 +225,32 @@ def crm(*, namespace: str, version: str):
         class_name = cls.__name__
         bases = (cls,)
 
+        slotted = not any('__dict__' in vars(base) for base in cls.__mro__)
+        sdk_slots = ('client', 'resource', '_c2_direction')
+
         # Create the new class with injected context-manager methods.
         attrs = {
             **{k: v for k, v in cls.__dict__.items()
             if k not in decorated_methods and k not in topic_methods
             and k not in ('__dict__', '__weakref__', '__slots__')
+            and not (slotted and k in sdk_slots)
             and not isinstance(v, MemberDescriptorType)},
             **decorated_methods,
             **topic_methods,
             '__enter__': _crm_enter,
             '__exit__': _crm_exit,
         }
-        slotted = not any('__dict__' in vars(base) for base in cls.__mro__)
         if slotted:
             # Inherit the application's slots and give the SDK room for
             # its client and resource bindings without adding a dictionary.
-            sdk_slots = ('client', 'resource', '_c2_direction')
             attrs['__slots__'] = tuple(
                 name for name in sdk_slots
                 if not isinstance(inspect.getattr_static(cls, name, None), MemberDescriptorType)
             )
         new_cls = CRMMeta(class_name, bases, attrs)
         if slotted:
-            new_cls.direction = property(_slotted_direction, _set_slotted_direction)
+            direction_slot = inspect.getattr_static(new_cls, '_c2_direction')
+            new_cls.direction = _DirectionDescriptor(direction_slot)
 
         # Copy over type hints explicitly to help type checkers
         try:

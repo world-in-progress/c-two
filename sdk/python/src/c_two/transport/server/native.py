@@ -152,8 +152,8 @@ class NativeServerBridge:
             input_lifetime_map,
         )
         instance = crm_class()
-        instance.resource = resource
-        instance.direction = '<-'
+        object.__setattr__(instance, 'resource', resource)
+        object.__setattr__(instance, 'direction', '<-')
         cc_config = concurrency or ConcurrencyConfig()
         contract, descriptor_json, portability_diagnostics = _registration_descriptor(definition)
         dispatch_entries: list[_DispatchEntry] = []

@@ -626,7 +626,7 @@ class Runtime:
 
         try:
             crm = crm_class()
-            crm.client = proxy
+            object.__setattr__(crm, 'client', proxy)
             _connect_native_call(attempt.check, 'python_connect_finish')
             if remote:
                 with _connect_lock(self._lock, attempt, 'python_connect_finish'):

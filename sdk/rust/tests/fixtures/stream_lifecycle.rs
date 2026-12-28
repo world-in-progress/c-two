@@ -94,16 +94,26 @@ pub struct Gate {
 
 impl Gate {
     pub fn release(&self) {
-        *self.open.lock().unwrap() = true;
+        *self
+            .open
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
         self.changed.notify_all();
     }
 
     fn wait(&self) {
-        let (open, _) = self
-            .changed
-            .wait_timeout_while(self.open.lock().unwrap(), WAIT, |open| !*open)
-            .unwrap();
-        assert!(*open, "controller did not release the resource barrier");
+        let open = {
+            let guard = self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (guard, _) = self
+                .changed
+                .wait_timeout_while(guard, WAIT, |open| !*open)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard
+        };
+        assert!(open, "controller did not release the resource barrier");
     }
 }
 
