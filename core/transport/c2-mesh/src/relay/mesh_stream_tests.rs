@@ -54,11 +54,11 @@ struct Observed {
 struct Resource(Arc<Observed>);
 
 impl CrmCallback for Resource {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        _: Vec<u8>,
+        _: c2_server::RecycledBytes,
         _: Arc<ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         Ok(ResponseMeta::Inline(Vec::new()))
@@ -66,12 +66,11 @@ impl CrmCallback for Resource {
 }
 
 impl CrmStreamCallback for Resource {
-    fn open_stream(
+    fn open_stream_recycled(
         &self,
         _: &str,
         method: u16,
-        input: Vec<u8>,
-        _: Arc<ResponsePool>,
+        input: c2_server::RecycledBytes,
     ) -> Result<Box<dyn CrmStream>, CrmError> {
         assert_eq!(method, 1);
         let (finite, random) = match input.as_slice() {

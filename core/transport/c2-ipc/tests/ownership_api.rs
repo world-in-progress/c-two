@@ -74,7 +74,7 @@ const CASES: &[(&str, Probe)] = &[
     ),
     (
         "vuln_server_response_pool_replacement",
-        Probe::Fails(&["E0133"]),
+        Probe::Fails(&["E0599"]),
     ),
     (
         "vuln_response_read_guard_recovers_write_lock",

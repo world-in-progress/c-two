@@ -29,6 +29,7 @@ futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+c2-server = { version = "0.1.0", path = "../../transport/c2-server", features = ["test-support"] }
 axum = "0.8"
 c2-mesh = { version = "0.1.0", path = "../../transport/c2-mesh", features = ["test-support"] }
 tempfile = "3"

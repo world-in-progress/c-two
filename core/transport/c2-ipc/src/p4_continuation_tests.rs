@@ -289,15 +289,15 @@ async fn writer_assigns_monotonic_ids_after_input_preparation() {
 
 struct CountEcho(AtomicU64);
 impl CrmCallback for CountEcho {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        data: Vec<u8>,
+        data: c2_server::RecycledBytes,
         _: Arc<c2_server::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ResponseMeta::Inline(data))
+        Ok(ResponseMeta::Inline(data.into_vec()))
     }
 }
 

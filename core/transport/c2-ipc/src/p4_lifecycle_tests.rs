@@ -874,7 +874,7 @@ async fn real_lazy_startup_sends_one_byte_without_mapping_buddy_backing() {
         b"x"
     );
     assert_eq!(client.request_pool().unwrap().read().segment_count(), 0);
-    assert_eq!(server.response_pool_arc().read().segment_count(), 0);
+    assert_eq!(server.response_pool_stats().total_segments, 0);
     assert_eq!(client.domain_snapshot().memory.used_bytes, 0);
     assert_eq!(server.domain_snapshot().memory.used_bytes, 0);
     assert!(client.close_shared_bounded(WAIT).await);
@@ -884,17 +884,17 @@ async fn real_lazy_startup_sends_one_byte_without_mapping_buddy_backing() {
 struct LargeEcho;
 
 impl CrmCallback for LargeEcho {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        data: Vec<u8>,
+        data: c2_server::RecycledBytes,
         _: Arc<c2_server::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
-        Ok(ResponseMeta::Inline(if data == b"large" {
+        Ok(ResponseMeta::Inline(if data.as_ref() == b"large" {
             vec![3; CHUNK_SIZE as usize + 1]
         } else {
-            data
+            data.into_vec()
         }))
     }
 }

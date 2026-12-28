@@ -79,3 +79,5 @@ mod test_support {
         pair
     }
 }
+
+pub use c2_mem::RecycledBytes;

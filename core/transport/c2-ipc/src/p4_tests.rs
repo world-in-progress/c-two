@@ -524,14 +524,14 @@ async fn cancellation_before_writer_publication_releases_ordinary_and_stream_pre
 
 struct Echo;
 impl CrmCallback for Echo {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        data: Vec<u8>,
+        data: c2_server::RecycledBytes,
         _: Arc<c2_server::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
-        Ok(ResponseMeta::Inline(data))
+        Ok(ResponseMeta::Inline(data.into_vec()))
     }
 }
 async fn start(
@@ -609,11 +609,11 @@ async fn real_server_releases_request_before_slow_callback() {
         gate: (std::sync::Mutex<bool>, std::sync::Condvar),
     }
     impl CrmCallback for Slow {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            data: Vec<u8>,
+            data: c2_server::RecycledBytes,
             _: Arc<c2_server::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             self.entered.lock().take().unwrap().send(()).unwrap();
@@ -621,7 +621,7 @@ async fn real_server_releases_request_before_slow_callback() {
             while !*gate {
                 gate = self.gate.1.wait(gate).unwrap();
             }
-            Ok(ResponseMeta::Inline(data))
+            Ok(ResponseMeta::Inline(data.into_vec()))
         }
     }
     let endpoint = Endpoint::new();
@@ -685,12 +685,12 @@ async fn real_response_is_released_before_local_copy_is_held_and_close() {
         "no transport lease escapes a call"
     );
     let held_copy = response.into_owned_bytes().unwrap();
-    let stats = server.response_pool_arc().read().stats();
+    let stats = server.response_pool_stats();
     assert!(
         stats.buddy_expanded_allocs + stats.buddy_reused_allocs + stats.dedicated_allocs > 0,
         "this test requires an actual server SHM response: {stats:?}"
     );
-    eventually(|| server.response_pool_arc().read().stats().alloc_count == 0).await;
+    eventually(|| server.response_pool_stats().alloc_count == 0).await;
     assert!(client.close_shared_bounded(WAIT).await);
     stop(server, runner).await;
     assert_eq!(held_copy, payload);
@@ -801,11 +801,11 @@ async fn cancelling_a_started_shm_write_keeps_the_driver_and_never_replays() {
 async fn r13_prepared_reply_drop_before_publication_releases_buddy_and_dedicated() {
     struct Discard;
     impl CrmCallback for Discard {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            _: Vec<u8>,
+            _: c2_server::RecycledBytes,
             pool: Arc<c2_server::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             // The original R13 cancellation point was after preparation and
@@ -1935,23 +1935,20 @@ async fn route_catalog_control_reply_can_exceed_the_business_frame_cap() {
 async fn oversized_business_error_preserves_concurrent_calls_on_the_connection() {
     struct LargeError;
     impl CrmCallback for LargeError {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            data: Vec<u8>,
+            data: c2_server::RecycledBytes,
             _: Arc<c2_server::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
-            if data == b"fail" {
-                return Err(CrmError::UserError(
-                    C2Error::new(
-                        ErrorCode::ResourceFunctionExecuting,
-                        "例".repeat(MAX_RPC_FRAME_BYTES as usize),
-                    )
-                    .to_wire_bytes(),
-                ));
+            if data.as_ref() == b"fail" {
+                return Err(CrmError::UserError(C2Error::new(
+                    ErrorCode::ResourceFunctionExecuting,
+                    "例".repeat(MAX_RPC_FRAME_BYTES as usize),
+                )));
             }
-            Ok(ResponseMeta::Inline(data))
+            Ok(ResponseMeta::Inline(data.into_vec()))
         }
     }
     let endpoint = Endpoint::new();
@@ -2108,8 +2105,8 @@ async fn route_lookup_flight_shares_one_wire_result_and_restarts_after_cancellat
                 state_reason: RouteStateReasonWire::RegisterCommitted,
             },
         };
-        let mut leader = Box::pin(client.lookup_route(&expected));
-        let mut waiter = Box::pin(client.lookup_route(&expected));
+        let mut leader = Box::pin(client.acquire_route(&expected));
+        let mut waiter = Box::pin(client.acquire_route(&expected));
         assert!(futures_util::poll!(&mut leader).is_pending());
         let (first, request) = read_frame(&mut peer).await;
         assert_eq!(first.flags, flags::FLAG_CTRL);
@@ -2148,19 +2145,16 @@ async fn route_lookup_flight_shares_one_wire_result_and_restarts_after_cancellat
                     .await
                     .unwrap();
             };
-            let (outcome, ()) = timeout(WAIT, async { tokio::join!(waiter, serve_successor) })
+            let (outcome, ()) = timeout(WAIT, async { tokio::join!(&mut waiter, serve_successor) })
                 .await
                 .unwrap();
-            outcome.unwrap();
+            assert_eq!(outcome.unwrap().max_payload_size(), 1024);
         } else {
             peer.write_all(&frame_for(first.request_id, ready()))
                 .await
                 .unwrap();
-            let (leader, waiter) = timeout(WAIT, async { tokio::join!(leader, waiter) })
-                .await
-                .unwrap();
-            leader.unwrap();
-            waiter.unwrap();
+            let binding = timeout(WAIT, leader).await.unwrap().unwrap();
+            assert_eq!(binding.max_payload_size(), 1024);
         }
         client.validate_route_contract(&expected).unwrap();
 
@@ -2184,6 +2178,37 @@ async fn route_lookup_flight_shares_one_wire_result_and_restarts_after_cancellat
         assert!(
             matches!(timeout(WAIT, next).await.unwrap(), Err(IpcError::RouteRemoved { route_name }) if route_name == expected.route_name)
         );
+        assert!(!client.has_route(&expected.route_name));
+        if !cancel_leader {
+            // The later lookup removed the directory entry before the waiter
+            // consumed the original flight. It still owns the validated binding.
+            let binding = timeout(WAIT, waiter).await.unwrap().unwrap();
+            assert_eq!(binding.route_name(), expected.route_name);
+            assert_eq!(binding.max_payload_size(), 1024);
+        }
+
+        let serve_publication = async {
+            let (missing, _) = read_frame(&mut peer).await;
+            peer.write_all(&frame_for(
+                missing.request_id,
+                RouteLookupResponse::NotFound {
+                    route_name: expected.route_name.clone(),
+                },
+            ))
+            .await
+            .unwrap();
+            let (published, _) = read_frame(&mut peer).await;
+            assert_eq!(published.request_id, missing.request_id + 1);
+            peer.write_all(&frame_for(published.request_id, ready()))
+                .await
+                .unwrap();
+        };
+        let (acquired, ()) = timeout(WAIT, async {
+            tokio::join!(client.acquire_route(&expected), serve_publication)
+        })
+        .await
+        .unwrap();
+        assert_eq!(acquired.unwrap().max_payload_size(), 1024);
 
         drop(peer);
         crate::tests::close_listener(listener).await;

@@ -47,25 +47,23 @@ struct Echo {
     stream_dispatches: Arc<AtomicUsize>,
 }
 impl CrmCallback for Echo {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         method: u16,
-        mut request: Vec<u8>,
+        request: c2_server::RecycledBytes,
         _: Arc<c2_server::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
+        let mut request = request.into_vec();
         if method != 0 {
             return Err(CrmError::InternalError("unexpected unary method".into()));
         }
         self.unary_dispatches.fetch_add(1, Ordering::Relaxed);
         if request == [253] {
-            return Err(CrmError::UserError(
-                c2_error::C2Error::new(
-                    c2_error::ErrorCode::ResourceFunctionExecuting,
-                    "keyed failure",
-                )
-                .to_wire_bytes(),
-            ));
+            return Err(CrmError::UserError(c2_error::C2Error::new(
+                c2_error::ErrorCode::ResourceFunctionExecuting,
+                "keyed failure",
+            )));
         }
         if request == [255] || request == [254] {
             emit(json!({"kind": "unary_blocked"}));
@@ -112,7 +110,7 @@ impl CrmStream for BytesStream {
                     "transport_phase".into(),
                     "pre_dispatch".into(),
                 )]));
-                return Err(CrmError::UserError(error.to_wire_bytes()));
+                return Err(CrmError::UserError(error));
             }
             return Ok(None);
         }
@@ -134,12 +132,11 @@ impl CrmStream for BytesStream {
 }
 
 impl CrmStreamCallback for Echo {
-    fn open_stream(
+    fn open_stream_recycled(
         &self,
         _: &str,
         method: u16,
-        request: Vec<u8>,
-        _: Arc<c2_server::ResponsePool>,
+        request: c2_server::RecycledBytes,
     ) -> Result<Box<dyn CrmStream>, CrmError> {
         if method != 1 || request.len() != 6 {
             return Err(CrmError::InternalError("invalid stream request".into()));
@@ -287,7 +284,7 @@ async fn main() {
         }
         if line == "stats" {
             emit(
-                json!({"kind": "stats", "allocations": server.response_pool_arc().read().stats().alloc_count,
+                json!({"kind": "stats", "allocations": server.response_pool_stats().alloc_count,
                     "unary_dispatches": unary_dispatches.load(Ordering::Relaxed),
                     "stream_dispatches": stream_dispatches.load(Ordering::Relaxed)}),
             );

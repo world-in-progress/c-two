@@ -295,11 +295,11 @@ async fn selected_relay_accepts_larger_unary_and_stream_after_same_contract_rere
 struct LiveFollowResource;
 
 impl c2_server::CrmCallback for LiveFollowResource {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         method: u16,
-        _: Vec<u8>,
+        _: c2_server::RecycledBytes,
         _: Arc<c2_server::ResponsePool>,
     ) -> Result<c2_server::ResponseMeta, c2_server::CrmError> {
         assert_eq!(method, 0);
@@ -308,12 +308,11 @@ impl c2_server::CrmCallback for LiveFollowResource {
 }
 
 impl c2_server::CrmStreamCallback for LiveFollowResource {
-    fn open_stream(
+    fn open_stream_recycled(
         &self,
         _: &str,
         method: u16,
-        _: Vec<u8>,
-        _: Arc<c2_server::ResponsePool>,
+        _: c2_server::RecycledBytes,
     ) -> Result<Box<dyn c2_server::CrmStream>, c2_server::CrmError> {
         assert_eq!(method, 1);
         Ok(Box::new(LiveFollowStream(false)))

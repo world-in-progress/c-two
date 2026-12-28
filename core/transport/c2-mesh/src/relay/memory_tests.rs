@@ -113,11 +113,11 @@ struct Probe {
 }
 
 impl CrmCallback for Probe {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _route: &str,
         method: u16,
-        request: Vec<u8>,
+        request: c2_server::RecycledBytes,
         _response_pool: Arc<c2_server::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         if method == 1 {
@@ -126,7 +126,7 @@ impl CrmCallback for Probe {
                 "response-only method has an inline empty request"
             );
         } else {
-            assert_eq!(request, self.expected);
+            assert_eq!(request.as_ref(), self.expected);
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(ResponseMeta::Inline(if self.large_reply || method == 1 {

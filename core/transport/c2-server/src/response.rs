@@ -128,17 +128,6 @@ impl ResponsePool {
         // let safe callers recover the mutable lock and replace this owner.
         parking_lot::RwLockReadGuard::map(self.inner.read(), |pool| pool)
     }
-
-    /// Raw access for integrations that manage pool storage themselves.
-    ///
-    /// # Safety
-    /// The caller must preserve the advertised pool identity and every live
-    /// allocation's access/release authority. In particular it must not replace
-    /// or destroy the pool, or free a backing, while the server, a callback,
-    /// a prepared response or a connected peer can still use that storage.
-    pub unsafe fn write(&self) -> parking_lot::RwLockWriteGuard<'_, MemPool> {
-        self.inner.write()
-    }
 }
 
 /// Try to prepare a large response directly in the server response SHM pool.

@@ -91,11 +91,11 @@ impl CrmStreamItem for RangeFailureItem {
 }
 
 impl CrmCallback for Resource {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         method: u16,
-        input: Vec<u8>,
+        input: c2_server::RecycledBytes,
         _: Arc<ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         self.0.unary_calls.fetch_add(1, Ordering::SeqCst);
@@ -103,18 +103,18 @@ impl CrmCallback for Resource {
         if input.is_empty() {
             return Ok(ResponseMeta::Inline(b"pong".to_vec()));
         }
-        let size = u32::from_le_bytes(input.try_into().expect("unary size input")) as usize;
+        let size =
+            u32::from_le_bytes(input.as_slice().try_into().expect("unary size input")) as usize;
         Ok(ResponseMeta::Inline(vec![7; size]))
     }
 }
 
 impl CrmStreamCallback for Resource {
-    fn open_stream(
+    fn open_stream_recycled(
         &self,
         _: &str,
         method: u16,
-        input: Vec<u8>,
-        _: Arc<ResponsePool>,
+        input: c2_server::RecycledBytes,
     ) -> Result<Box<dyn CrmStream>, CrmError> {
         assert_eq!(method, 1);
         assert_eq!(input.len(), 8);

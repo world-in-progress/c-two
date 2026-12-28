@@ -1107,7 +1107,7 @@ where
 }
 
 type RouteLookupKey = c2_contract::ExpectedRouteContract;
-type RouteLookupReceiver = watch::Receiver<Option<Result<(), IpcError>>>;
+type RouteLookupReceiver = watch::Receiver<Option<Result<RouteBinding, IpcError>>>;
 type RouteLookups = StdMutex<HashMap<RouteLookupKey, RouteLookupReceiver>>;
 
 struct RouteLookupFlight<'a> {
@@ -1806,6 +1806,7 @@ impl IpcClient {
         decode_route_list_response(&payload).map_err(IpcError::Protocol)
     }
 
+    #[cfg(test)]
     fn bound_route_table(&self, route_name: &str) -> Result<MethodTable, IpcError> {
         connect_directory_read(&self.route_directory)?
             .route_table(route_name)
@@ -3317,7 +3318,9 @@ impl IpcClient {
     async fn lookup_route_contract(
         &self,
         expected: &c2_contract::ExpectedRouteContract,
-    ) -> Result<(), IpcError> {
+    ) -> Result<RouteBinding, IpcError> {
+        c2_contract::validate_expected_route_contract(expected)
+            .map_err(|err| IpcError::ContractMismatch(err.to_string()))?;
         loop {
             let (mut rx, leader) = {
                 let mut lookups = self.inflight_route_lookups.lock();
@@ -3337,13 +3340,13 @@ impl IpcClient {
                     receiver: rx,
                 };
                 let result = self.lookup_route_contract_wire(expected).await;
-                drop(flight);
                 tx.send_replace(Some(
                     result
                         .as_ref()
-                        .copied()
+                        .cloned()
                         .map_err(stream::clone_observation_error),
                 ));
+                drop(flight);
                 return result;
             }
             if let Ok(result) = rx.wait_for(Option::is_some).await {
@@ -3351,7 +3354,7 @@ impl IpcClient {
                     .as_ref()
                     .expect("lookup published a result")
                     .as_ref()
-                    .copied()
+                    .cloned()
                     .map_err(stream::clone_observation_error);
             }
             // The leader was cancelled before publishing its result.
@@ -3361,7 +3364,7 @@ impl IpcClient {
     async fn lookup_route_contract_wire(
         &self,
         expected: &c2_contract::ExpectedRouteContract,
-    ) -> Result<(), IpcError> {
+    ) -> Result<RouteBinding, IpcError> {
         let request = RouteLookupRequest {
             expected: Self::expected_contract_wire(expected),
         };
@@ -3373,8 +3376,19 @@ impl IpcClient {
         let response = decode_route_lookup_response(&payload).map_err(IpcError::Protocol)?;
         match response {
             RouteLookupResponse::Ready { current } => {
-                connect_directory_write(&self.route_directory)?.apply_record(current);
-                self.validate_route_contract(expected)
+                let mut directory = connect_directory_write(&self.route_directory)?;
+                if current.route_name != expected.route_name {
+                    return Err(IpcError::RouteNotFound(expected.route_name.clone()));
+                }
+                if current.state != RouteStateWire::Ready {
+                    directory.remove_route(&current.route_name);
+                    return Err(IpcError::RouteNotFound(current.route_name));
+                }
+                let table = MethodTable::from_record(&current);
+                let result =
+                    Self::validate_method_table_contract(&current.route_name, &table, expected);
+                directory.routes.insert(current.route_name, table.clone());
+                result.map(|()| RouteBinding::from_table(table))
             }
             RouteLookupResponse::NotFound { route_name } => {
                 connect_directory_write(&self.route_directory)?.remove_route(&route_name);
@@ -3412,26 +3426,6 @@ impl IpcClient {
         }
     }
 
-    async fn lookup_route_contract_for_acquire(
-        &self,
-        expected: &c2_contract::ExpectedRouteContract,
-    ) -> Result<(), IpcError> {
-        let mut delays = ROUTE_PUBLICATION_LOOKUP_RETRY_DELAYS_MS.iter();
-        loop {
-            let result = self.lookup_route_contract(expected).await;
-
-            match result {
-                Err(err @ IpcError::RouteNotFound(_)) => {
-                    let Some(&delay_ms) = delays.next() else {
-                        return Err(err);
-                    };
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                }
-                other => return other,
-            }
-        }
-    }
-
     /// Rebuild the route directory from the connected server catalog.
     pub async fn rebuild_route_catalog(&self) -> Result<(), IpcError> {
         ensure_owner_process()?;
@@ -3444,7 +3438,7 @@ impl IpcClient {
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<(), IpcError> {
         ensure_owner_process()?;
-        self.lookup_route_contract(expected).await
+        self.lookup_route_contract(expected).await.map(|_| ())
     }
 
     /// Authoritatively acquire a route binding for the expected CRM contract.
@@ -3465,8 +3459,7 @@ impl IpcClient {
         ensure_owner_process()?;
         let mut delays = ROUTE_PUBLICATION_LOOKUP_RETRY_DELAYS_MS.iter();
         loop {
-            self.lookup_route_contract_for_acquire(expected).await?;
-            match self.bind_cached_route(expected) {
+            match self.lookup_route_contract(expected).await {
                 Err(err @ IpcError::RouteNotFound(_)) => {
                     let Some(&delay_ms) = delays.next() else {
                         return Err(err);
@@ -3519,7 +3512,7 @@ impl IpcClient {
         }
     }
 
-    /// Bind the cached route record for internal tests and post-lookup callers.
+    #[cfg(test)]
     pub(crate) fn bind_cached_route(
         &self,
         expected: &c2_contract::ExpectedRouteContract,

@@ -29,24 +29,21 @@ const WAIT: Duration = Duration::from_secs(30);
 struct Echo(Arc<AtomicU64>);
 
 impl CrmCallback for Echo {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        input: Vec<u8>,
+        input: c2_server::RecycledBytes,
         _: Arc<ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        if input == b"fail" {
-            return Err(CrmError::UserError(
-                c2_error::C2Error::new(
-                    c2_error::ErrorCode::ResourceFunctionExecuting,
-                    "resource error",
-                )
-                .to_wire_bytes(),
-            ));
+        if input.as_ref() == b"fail" {
+            return Err(CrmError::UserError(c2_error::C2Error::new(
+                c2_error::ErrorCode::ResourceFunctionExecuting,
+                "resource error",
+            )));
         }
-        Ok(ResponseMeta::Inline(input))
+        Ok(ResponseMeta::Inline(input.into_vec()))
     }
 }
 
@@ -918,14 +915,14 @@ struct GatedEcho {
 }
 
 impl CrmCallback for GatedEcho {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        input: Vec<u8>,
+        input: c2_server::RecycledBytes,
         _: Arc<ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
-        if input == b"hold" {
+        if input.as_ref() == b"hold" {
             self.entered.store(true, Ordering::SeqCst);
             let (lock, cv) = &*self.release;
             let mut released = lock.lock().unwrap();
@@ -933,7 +930,7 @@ impl CrmCallback for GatedEcho {
                 released = cv.wait(released).unwrap();
             }
         }
-        Ok(ResponseMeta::Inline(input))
+        Ok(ResponseMeta::Inline(input.into_vec()))
     }
 }
 

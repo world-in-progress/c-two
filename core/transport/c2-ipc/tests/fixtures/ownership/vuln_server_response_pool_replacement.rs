@@ -1,14 +1,12 @@
-//! Compile only: callback allocation cannot replace the advertised response pool.
+//! The production Server surface only exposes a response pool statistics snapshot.
 #![forbid(unsafe_code)]
 
-use c2_mem::MemPool;
-use c2_server::Server;
+fn pool_owner(server: &c2_server::Server) {
+    let _pool = server.response_pool_for_test();
+}
 
-fn replace(server: &Server) {
-    let pool = server.response_pool_arc();
-    let mut guard = pool.write();
-    let replacement = MemPool::new(guard.config().clone()).unwrap();
-    let _advertised_pool = std::mem::replace(&mut *guard, replacement);
+fn write_guard(pool: &c2_server::ResponsePool) {
+    let _guard = pool.write();
 }
 
 fn main() {}

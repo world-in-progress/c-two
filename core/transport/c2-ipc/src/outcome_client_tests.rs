@@ -183,16 +183,16 @@ async fn outcome_query_bypasses_saturated_client_and_server() {
         release: StdMutex<std::sync::mpsc::Receiver<()>>,
     }
     impl CrmCallback for GatedEcho {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            data: Vec<u8>,
+            data: c2_server::RecycledBytes,
             _: Arc<c2_server::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             self.entered.lock().take().unwrap().send(()).unwrap();
             self.release.lock().recv_timeout(WAIT * 2).unwrap();
-            Ok(ResponseMeta::Inline(data))
+            Ok(ResponseMeta::Inline(data.into_vec()))
         }
     }
 

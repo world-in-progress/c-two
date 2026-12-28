@@ -1145,7 +1145,7 @@ impl Server {
     /// that removes the route, so local handle clones and remote route lookup
     /// cannot observe an open-but-unregistered window.
     pub async fn unregister_route(&self, name: &str) -> bool {
-        self.unregister_route_matching(name, None).await
+        self.unregister_route_matching(name, None, None).await
     }
 
     /// Unregister only the route that owns these topics.
@@ -1154,24 +1154,33 @@ impl Server {
         name: &str,
         topics: &Arc<crate::topic::RouteTopics>,
     ) -> bool {
-        self.unregister_route_matching(name, Some(topics)).await
+        self.unregister_route_matching(name, Some(topics), None)
+            .await
+    }
+
+    /// Unregister only the registration identified by the given route UID.
+    pub async fn unregister_route_if_uid(&self, name: &str, expected_route_uid: &str) -> bool {
+        self.unregister_route_matching(name, None, Some(expected_route_uid))
+            .await
     }
 
     async fn unregister_route_matching(
         &self,
         name: &str,
         expected_topics: Option<&Arc<crate::topic::RouteTopics>>,
+        expected_route_uid: Option<&str>,
     ) -> bool {
         let (route, cancellations) = {
             let _guard = self.route_registration.lock().await;
             let dispatcher = self.dispatcher.write();
             let route = dispatcher.resolve(name).filter(|route| {
-                expected_topics.is_none_or(|expected| {
-                    route
-                        .topics
-                        .as_ref()
-                        .is_some_and(|topics| Arc::ptr_eq(topics, expected))
-                })
+                expected_route_uid.is_none_or(|expected| route.route_uid == expected)
+                    && expected_topics.is_none_or(|expected| {
+                        route
+                            .topics
+                            .as_ref()
+                            .is_some_and(|topics| Arc::ptr_eq(topics, expected))
+                    })
             });
             let cancellations = if let Some(route) = &route {
                 route
@@ -1566,8 +1575,14 @@ impl Server {
         }
     }
 
-    /// Get a shared reference to the response pool (for zero-copy dispatch).
-    pub fn response_pool_arc(&self) -> Arc<crate::ResponsePool> {
+    /// Read-only snapshot of the server's response pool.
+    pub fn response_pool_stats(&self) -> c2_mem::PoolStats {
+        self.response_pool.read().stats()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn response_pool_for_test(&self) -> Arc<crate::ResponsePool> {
         Arc::clone(&self.response_pool)
     }
 
@@ -5543,15 +5558,7 @@ fn rpc_call_context(
 
 fn callback_error(error: CrmError) -> C2Error {
     let error = match error {
-        CrmError::UserError(bytes) => C2Error::from_wire_bytes(&bytes)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| {
-                C2Error::new(
-                    ErrorCode::ResourceFunctionExecuting,
-                    "invalid CRM error payload",
-                )
-            }),
+        CrmError::UserError(error) => error,
         CrmError::InternalError(message) => {
             C2Error::new(ErrorCode::ResourceFunctionExecuting, message)
         }

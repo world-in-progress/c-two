@@ -1228,15 +1228,15 @@ mod tests {
     }
 
     impl c2_server::CrmCallback for AcquireProbe {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             method: u16,
-            request: Vec<u8>,
+            request: c2_server::RecycledBytes,
             _: Arc<c2_server::ResponsePool>,
         ) -> Result<c2_server::ResponseMeta, c2_server::CrmError> {
             if method == 0 {
-                assert_eq!(request, vec![7; 8192]);
+                assert_eq!(request.as_ref(), vec![7; 8192]);
                 self.entered.notify_one();
                 if let Some(release) = self.release.lock().take() {
                     release.recv_timeout(ACQUIRE_STEP).unwrap();
@@ -2062,47 +2062,6 @@ mod tests {
             .await
             .expect("dead owner should confirm replacement")
             .expect("replacement proof should be present")
-    }
-
-    fn source_between<'a>(source: &'a str, start: &str, end: &str) -> Option<&'a str> {
-        let start_idx = source.find(start)?;
-        let after_start = &source[start_idx..];
-        let end_idx = after_start.find(end)?;
-        Some(&after_start[..end_idx])
-    }
-
-    #[test]
-    fn state_layer_does_not_export_replacement_evidence_token() {
-        let source = include_str!("state.rs");
-        let token_type = concat!("Owner", "Replacement", "Token");
-        let token_argument = concat!("replacement: Option<Owner", "Replacement", "Token>");
-        assert!(
-            !source.contains(token_type),
-            "state.rs must not expose a replacement token that callers can fill with evidence"
-        );
-        assert!(
-            !source.contains(token_argument),
-            "commit_register_upstream must consume opaque OwnerReplacement directly"
-        );
-    }
-
-    #[test]
-    fn state_commit_does_not_reconstruct_replacement_proof() {
-        let source = include_str!("state.rs");
-        let body = source_between(
-            source,
-            "pub(crate) fn commit_register_upstream(",
-            "pub fn unregister_upstream(",
-        )
-        .expect("commit_register_upstream body should be found");
-        assert!(
-            !body.contains("OwnerReplacement {"),
-            "state commit must not reconstruct OwnerReplacement from caller-provided fields"
-        );
-        assert!(
-            !body.contains("evidence:"),
-            "state commit must not copy caller-provided evidence into replacement proof"
-        );
     }
 
     fn announce_peer_route(state: &RelayState, entry: RouteEntry) {

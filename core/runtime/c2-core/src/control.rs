@@ -87,8 +87,11 @@ impl Runtime {
         c2_config::ensure_owner_process()?;
         c2_config::deadline_after(Instant::now(), timeout)
             .map_err(|error| LifecycleError::Configuration(error.to_string()))?;
-        c2_ipc::ping_with_context(address, &self.freeze_local_endpoint_context()?, timeout)
-            .map_err(|error| LifecycleError::Configuration(error.to_string()))
+        ping_direct_ipc(
+            address,
+            Some(&self.freeze_local_endpoint_context()?),
+            timeout,
+        )
     }
 
     /// Initiate admin shutdown inside this Runtime's frozen local domain.
@@ -101,8 +104,11 @@ impl Runtime {
         c2_config::ensure_owner_process()?;
         c2_config::deadline_after(Instant::now(), timeout)
             .map_err(|error| LifecycleError::Configuration(error.to_string()))?;
-        c2_ipc::shutdown_with_context(address, &self.freeze_local_endpoint_context()?, timeout)
-            .map_err(|error| LifecycleError::Configuration(error.to_string()))
+        shutdown_direct_ipc(
+            address,
+            Some(&self.freeze_local_endpoint_context()?),
+            timeout,
+        )
     }
 }
 

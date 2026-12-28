@@ -80,14 +80,14 @@ fn relay_ephemeral_bind_reports_a_reachable_actual_address() {
 struct Echo;
 
 impl CrmCallback for Echo {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        payload: Vec<u8>,
+        payload: c2_server::RecycledBytes,
         _: Arc<ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
-        Ok(ResponseMeta::Inline(payload))
+        Ok(ResponseMeta::Inline(payload.into_vec()))
     }
 }
 

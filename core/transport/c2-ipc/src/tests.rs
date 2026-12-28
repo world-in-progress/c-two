@@ -395,11 +395,11 @@ mod endpoint_context_transport_tests {
 
     struct Tag(u8);
     impl CrmCallback for Tag {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            _: Vec<u8>,
+            _: c2_server::RecycledBytes,
             _: Arc<c2_server::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             Ok(ResponseMeta::Inline(vec![self.0]))

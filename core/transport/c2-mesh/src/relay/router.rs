@@ -4241,14 +4241,14 @@ mod tests {
     struct RequestKindCallback;
 
     impl CrmCallback for RequestKindCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _route_name: &str,
             _method_idx: u16,
-            request: Vec<u8>,
+            request: c2_server::RecycledBytes,
             _response_pool: Arc<c2_server::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
-            Ok(ResponseMeta::Inline(request))
+            Ok(ResponseMeta::Inline(request.into_vec()))
         }
     }
 
@@ -4299,11 +4299,11 @@ mod tests {
     }
 
     impl CrmCallback for MarkerCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _route_name: &str,
             _method_idx: u16,
-            _request: Vec<u8>,
+            _request: c2_server::RecycledBytes,
             _response_pool: Arc<c2_server::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             Ok(ResponseMeta::Inline(self.marker.to_vec()))
@@ -6999,11 +6999,11 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct CountCalls(Arc<AtomicUsize>);
         impl CrmCallback for CountCalls {
-            fn invoke(
+            fn invoke_recycled(
                 &self,
                 _: &str,
                 _: u16,
-                _: Vec<u8>,
+                _: c2_server::RecycledBytes,
                 _: Arc<c2_server::ResponsePool>,
             ) -> Result<ResponseMeta, CrmError> {
                 self.0.fetch_add(1, Ordering::SeqCst);

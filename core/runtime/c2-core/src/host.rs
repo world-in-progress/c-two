@@ -1896,7 +1896,7 @@ fn route_spec(definition: &ServiceDefinition) -> Result<RouteBuildSpec, Error> {
 
 fn callback_error(mut error: C2Error) -> CrmError {
     crate::strip_callback_error_phases(&mut error);
-    CrmError::UserError(error.to_wire_bytes())
+    CrmError::UserError(error)
 }
 
 struct CoreCallback {
@@ -1904,19 +1904,6 @@ struct CoreCallback {
 }
 
 impl CrmCallback for CoreCallback {
-    fn invoke(
-        &self,
-        _route_name: &str,
-        method_idx: u16,
-        request: Vec<u8>,
-        _response_pool: Arc<c2_server::ResponsePool>,
-    ) -> Result<ResponseMeta, CrmError> {
-        self.service
-            .invoke(method_idx, request)
-            .map(ResponseMeta::Inline)
-            .map_err(callback_error)
-    }
-
     fn invoke_recycled(
         &self,
         _: &str,
@@ -1936,19 +1923,6 @@ struct CoreStreamCallback {
 }
 
 impl CrmCallback for CoreStreamCallback {
-    fn invoke(
-        &self,
-        _: &str,
-        index: u16,
-        request: Vec<u8>,
-        _: Arc<c2_server::ResponsePool>,
-    ) -> Result<ResponseMeta, CrmError> {
-        self.service
-            .invoke(index, request)
-            .map(ResponseMeta::Inline)
-            .map_err(callback_error)
-    }
-
     fn invoke_recycled(
         &self,
         _: &str,
@@ -1964,25 +1938,11 @@ impl CrmCallback for CoreStreamCallback {
 }
 
 impl CrmStreamCallback for CoreStreamCallback {
-    fn open_stream(
-        &self,
-        _: &str,
-        index: u16,
-        request: Vec<u8>,
-        _: Arc<c2_server::ResponsePool>,
-    ) -> Result<Box<dyn CrmStream>, CrmError> {
-        self.service
-            .open_stream(index, request)
-            .map(|stream| Box::new(CoreStream(stream)) as Box<dyn CrmStream>)
-            .map_err(callback_error)
-    }
-
     fn open_stream_recycled(
         &self,
         _: &str,
         index: u16,
         request: RecycledBytes,
-        _: Arc<c2_server::ResponsePool>,
     ) -> Result<Box<dyn CrmStream>, CrmError> {
         self.service
             .open_stream_recycled(index, request)
@@ -2221,7 +2181,7 @@ mod lifecycle_tests {
         let bytes = vec![3; 512];
         let original = bytes.as_ptr() as usize;
         let response = callback
-            .invoke_recycled("echo", 1, bytes.into(), server.response_pool_arc())
+            .invoke_recycled("echo", 1, bytes.into(), server.response_pool_for_test())
             .unwrap();
         assert_eq!(
             service.0.load(std::sync::atomic::Ordering::Acquire),
@@ -2353,7 +2313,7 @@ mod lifecycle_tests {
         let definition = local_echo_definition();
         let expected = definition.expected_route().clone();
         let registration = host.register(definition).unwrap();
-        let response_pool = host.inner.server.response_pool_arc();
+        let response_pool = host.inner.server.response_pool_for_test();
         let weak_pool = Arc::downgrade(&response_pool);
         let client = runtime
             .connect(
@@ -2528,7 +2488,7 @@ mod lifecycle_tests {
         // A dedicated backing refunds on release while the original Host and
         // pool are still alive.
         assert!(loan.is_dedicated);
-        let first_pool = first.inner.server.response_pool_arc();
+        let first_pool = first.inner.server.response_pool_for_test();
         let loan_stats = first_pool.read().stats();
         assert_eq!(loan_stats.alloc_count, 1);
         let server_before = runtime.memory_stats().server;
