@@ -10,11 +10,11 @@ use c2_server::{CrmCallback, CrmError, PreparedShmResponse, ResponseMeta};
 struct ForgedPublisher;
 
 impl CrmCallback for ForgedPublisher {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _route_name: &str,
         _method_idx: u16,
-        _request: Vec<u8>,
+        _request: c2_server::RecycledBytes,
         _response_pool: Arc<c2_server::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         let mut other_pool = MemPool::new(PoolConfig::default()).unwrap();

@@ -61,11 +61,11 @@ struct ScriptedStream {
 }
 
 impl CrmCallback for ScriptedCallback {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         method_idx: u16,
-        _: Vec<u8>,
+        _: c2_server::RecycledBytes,
         _: Arc<ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         assert_eq!(method_idx, 0);
@@ -80,12 +80,11 @@ impl CrmCallback for ScriptedCallback {
 }
 
 impl CrmStreamCallback for ScriptedCallback {
-    fn open_stream(
+    fn open_stream_recycled(
         &self,
         _: &str,
         method_idx: u16,
-        request: Vec<u8>,
-        _: Arc<ResponsePool>,
+        request: c2_server::RecycledBytes,
     ) -> Result<Box<dyn CrmStream>, CrmError> {
         assert_eq!(method_idx, 1);
         self.0.opened.fetch_add(1, Ordering::SeqCst);
@@ -935,8 +934,7 @@ async fn deactivation_preserves_admitted_stream_and_local_copy_after_shm_receive
         .unwrap();
     let first = stream.recv().await.unwrap().unwrap();
     assert_eq!(first.as_ref(), &[0; ITEM_BYTES as usize]);
-    let pool = fixture.server.response_pool_arc();
-    let stats = pool.read().stats();
+    let stats = fixture.server.response_pool_stats();
     assert!(
         stats.buddy_reused_allocs + stats.buddy_expanded_allocs + stats.dedicated_allocs > 0,
         "first stream item did not allocate SHM: {stats:?}"
@@ -989,8 +987,7 @@ async fn fragmented_inline_and_shm_items_reuse_the_same_local_buffer() {
     let ptr = item.as_ptr();
     drop(item);
     assert!(stream.recv().await.unwrap().is_none());
-    let pool = fixture.server.response_pool_arc();
-    let stats = pool.read().stats();
+    let stats = fixture.server.response_pool_stats();
     assert_eq!(stats.buddy_expanded_allocs + stats.dedicated_allocs, 0);
     drop(pressure);
 
@@ -1013,7 +1010,7 @@ async fn fragmented_inline_and_shm_items_reuse_the_same_local_buffer() {
     assert_eq!(item.as_ref(), expected);
     assert_eq!(item.as_ptr(), ptr);
     assert!(stream.recv().await.unwrap().is_none());
-    let stats = pool.read().stats();
+    let stats = fixture.server.response_pool_stats();
     assert!(stats.buddy_expanded_allocs + stats.dedicated_allocs > 0);
     drop(item);
     assert_eq!(budget.snapshot().memory.used_bytes, 0);

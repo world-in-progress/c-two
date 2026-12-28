@@ -50,46 +50,43 @@ impl Callback {
 
 fn nested_denial() -> CrmError {
     CrmError::UserError(
-        C2Error::new(ErrorCode::AdmissionDenied, "nested denial")
-            .with_details(
-                [
-                    ("transport_phase".into(), "pre_dispatch".into()),
-                    ("dispatch_phase".into(), "pre_dispatch".into()),
-                ]
-                .into(),
-            )
-            .to_wire_bytes(),
+        C2Error::new(ErrorCode::AdmissionDenied, "nested denial").with_details(
+            [
+                ("transport_phase".into(), "pre_dispatch".into()),
+                ("dispatch_phase".into(), "pre_dispatch".into()),
+            ]
+            .into(),
+        ),
     )
 }
 
 impl CrmCallback for Callback {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        request: Vec<u8>,
+        request: crate::RecycledBytes,
         _: Arc<crate::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         if self.observe("invoke") {
             Err(nested_denial())
         } else {
-            Ok(ResponseMeta::Inline(request))
+            Ok(ResponseMeta::Inline(request.into_vec()))
         }
     }
 }
 
 impl CrmStreamCallback for Callback {
-    fn open_stream(
+    fn open_stream_recycled(
         &self,
         _: &str,
         _: u16,
-        request: Vec<u8>,
-        _: Arc<crate::ResponsePool>,
+        request: crate::RecycledBytes,
     ) -> Result<Box<dyn CrmStream>, CrmError> {
         self.observe("open");
         Ok(Box::new(TestStream(
             Callback(self.0.clone()),
-            Some(request),
+            Some(request.into_vec()),
         )))
     }
 }

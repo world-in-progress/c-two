@@ -102,19 +102,3 @@ pub(crate) fn check(deadline: ConnectDeadline, stage: &'static str) -> Result<()
         .check(stage)
         .map_err(|error| connect_deadline_error(error.stage))
 }
-
-pub(crate) fn lock<'a, T>(
-    mutex: &'a parking_lot::Mutex<T>,
-    deadline: ConnectDeadline,
-    stage: &'static str,
-) -> Result<parking_lot::MutexGuard<'a, T>, Error> {
-    check(deadline, stage)?;
-    let guard = match deadline.instant() {
-        None => mutex.lock(),
-        Some(instant) => mutex
-            .try_lock_until(instant)
-            .ok_or_else(|| connect_deadline_error(stage))?,
-    };
-    check(deadline, stage)?;
-    Ok(guard)
-}

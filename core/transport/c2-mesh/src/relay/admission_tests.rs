@@ -25,11 +25,11 @@ const WAIT: Duration = Duration::from_secs(5);
 struct ProduceResponse;
 
 impl CrmCallback for ProduceResponse {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _route_name: &str,
         _method_idx: u16,
-        request: Vec<u8>,
+        request: c2_server::RecycledBytes,
         _response_pool: Arc<c2_server::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         assert!(request.is_empty());

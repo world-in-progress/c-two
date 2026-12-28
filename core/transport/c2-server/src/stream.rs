@@ -519,7 +519,6 @@ pub(super) async fn dispatch_stream_call(
             }
         };
     let route_name = route.name.clone();
-    let response_pool = server.response_pool.clone();
     let Some(record) = conn.calls.lock().get(id) else {
         return;
     };
@@ -549,7 +548,7 @@ pub(super) async fn dispatch_stream_call(
         drop(_start);
         let _context = crate::enter_call_context(first_context);
         let mut stream = callback
-            .open_stream_recycled(&route_name, method_idx, bytes, response_pool)
+            .open_stream_recycled(&route_name, method_idx, bytes)
             .map_err(FirstError::Crm)?;
         let result = stream.step();
         Ok((stream, result))

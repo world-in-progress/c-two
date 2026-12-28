@@ -461,7 +461,7 @@ async fn peer_views_keep_only_buddy_mappings_and_retire_on_close() {
             .unwrap()
             .into_owned_bytes()
             .unwrap();
-        let stats = server.response_pool_arc().read().stats();
+        let stats = server.response_pool_stats();
         assert!(
             if dedicated {
                 stats.dedicated_allocs > 0

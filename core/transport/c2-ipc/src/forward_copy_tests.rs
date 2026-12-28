@@ -18,23 +18,22 @@ const WAIT: Duration = Duration::from_secs(5);
 struct Callback;
 struct Items(bool);
 impl CrmCallback for Callback {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        _: Vec<u8>,
+        _: c2_server::RecycledBytes,
         _: Arc<ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         Ok(ResponseMeta::Inline(b"pong".to_vec()))
     }
 }
 impl CrmStreamCallback for Callback {
-    fn open_stream(
+    fn open_stream_recycled(
         &self,
         _: &str,
         _: u16,
-        _: Vec<u8>,
-        _: Arc<ResponsePool>,
+        _: c2_server::RecycledBytes,
     ) -> Result<Box<dyn CrmStream>, CrmError> {
         Ok(Box::new(Items(false)))
     }

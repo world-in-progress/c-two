@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -37,6 +37,8 @@ thread_local! {
         const { std::cell::Cell::new(false) };
     static FORCE_SHUTDOWN_SPAWN_FAILURE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    static BEFORE_POOL_SEAL: std::cell::RefCell<Option<ShutdownStartGate>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn unlimited_lifecycle_error(error: crate::Error) -> LifecycleError {
@@ -50,15 +52,6 @@ fn connect_stage_check(deadline: ConnectDeadline, stage: &'static str) -> Result
     deadline
         .check(stage)
         .map_err(|_| crate::connect_deadline_error(stage))
-}
-
-fn connect_state_lock<'a, T>(
-    mutex: &'a Mutex<T>,
-    deadline: ConnectDeadline,
-    stage: &'static str,
-) -> Result<parking_lot::MutexGuard<'a, T>, crate::Error> {
-    ensure_owner_process()?;
-    crate::connect_deadline::lock(mutex, deadline, stage)
 }
 
 fn connect_error_to_ipc(error: crate::Error) -> c2_ipc::IpcError {
@@ -350,7 +343,7 @@ struct ShutdownStartGate {
 }
 
 struct RetirementExecution {
-    executor: tokio::runtime::Runtime,
+    executor: &'static tokio::runtime::Runtime,
     seed: Option<c2_ipc::pool::ClientCloseSeed>,
     shutdown_timeout: Duration,
     // Kept until after result publication so Host Drop cannot wait on this driver.
@@ -635,6 +628,31 @@ impl Runtime {
         }
     }
 
+    fn load_role_catalog(&self) -> Result<c2_config::EnvCatalog, LifecycleError> {
+        c2_config::EnvCatalog::load(self.default_config_sources())
+            .map_err(|error| LifecycleError::Configuration(error.to_string()))
+    }
+
+    // Resolve the file outside RuntimeState. A concurrent freeze wins over
+    // this snapshot, including errors from reading a stale catalog.
+    fn state_with_role_catalog(
+        &self,
+        needs_catalog: impl Fn(&RuntimeState) -> bool,
+    ) -> (
+        parking_lot::MutexGuard<'_, RuntimeState>,
+        Option<Result<c2_config::EnvCatalog, LifecycleError>>,
+    ) {
+        let state = self.state.lock();
+        if !needs_catalog(&state) || state.retirement.is_some() {
+            return (state, None);
+        }
+        drop(state);
+        let catalog = self.load_role_catalog();
+        let state = self.state.lock();
+        let catalog = needs_catalog(&state).then_some(catalog);
+        (state, catalog)
+    }
+
     pub(crate) fn same_instance(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
     }
@@ -656,21 +674,22 @@ impl Runtime {
         deadline: ConnectDeadline,
     ) -> Result<(), crate::Error> {
         ensure_owner_process()?;
-        connect_state_lock(&self.state, deadline, "runtime_admission_wait")?.ensure_active()?;
+        connect_stage_check(deadline, "runtime_admission_wait")?;
+        self.state.lock().ensure_active()?;
         Ok(())
     }
 
     pub fn retirement_receipt(
         &self,
-        deadline: Instant,
+        _deadline: Instant,
     ) -> Result<Option<RuntimeShutdownReceipt>, LifecycleError> {
         ensure_owner_process()?;
-        Ok(
-            shutdown_lock(&self.state, deadline, "core_retirement_wait")?
-                .retirement
-                .clone()
-                .map(|transaction| RuntimeShutdownReceipt { transaction }),
-        )
+        Ok(self
+            .state
+            .lock()
+            .retirement
+            .clone()
+            .map(|transaction| RuntimeShutdownReceipt { transaction }))
     }
 
     /// Permanently close this Runtime's admission and hand its selected scope
@@ -715,7 +734,7 @@ impl Runtime {
             })
         };
         {
-            let state = shutdown_lock(&self.state, deadline, "core_retirement_wait")?;
+            let state = self.state.lock();
             if let Some(transaction) = &state.retirement {
                 return observe_existing(transaction);
             }
@@ -737,100 +756,115 @@ impl Runtime {
             }
         };
         // All fallible executor preparation precedes seal and ownership handoff.
-        // A pending-to-terminal race needs this same executor, not a spare worker.
         let mut execution = RetirementExecution {
             executor: Self::server_runtime()?,
             seed: None,
             shutdown_timeout: work.shutdown_timeout,
             _host: host,
         };
-        let mut state = shutdown_lock(&self.state, deadline, "core_retirement_wait")?;
-        if let Some(transaction) = &state.retirement {
-            return observe_existing(transaction);
-        }
-        match &state.host_slot {
-            HostSlot::Starting(_) => return Err(pending_host_teardown()),
-            HostSlot::Running { server, .. }
-                if required_server
-                    .as_ref()
-                    .is_some_and(|target| !Weak::ptr_eq(target, server))
-                    && server.upgrade().is_some_and(|current| current.is_running()) =>
-            {
-                return Err(LifecycleError::Configuration(
-                    "shutdown target is outside the current Host scope".into(),
-                ));
+        let mut pool = self.state.lock().client_pool.clone();
+        loop {
+            // The client pool is installed at most once. Prepare its seal
+            // before taking RuntimeState; a dropped guard leaves it open.
+            let seal = pool
+                .as_ref()
+                .map(|pool| {
+                    #[cfg(test)]
+                    if let Some(gate) = BEFORE_POOL_SEAL.with(|gate| gate.borrow_mut().take()) {
+                        gate.entered.send(()).unwrap();
+                        gate.proceed.lock().recv().unwrap();
+                    }
+                    pool.prepare_seal(deadline)
+                        .ok_or(LifecycleError::ShutdownWaitTimeout {
+                            stage: "core_pool_seal_wait",
+                        })
+                })
+                .transpose();
+            let mut state = self.state.lock();
+            if let Some(transaction) = &state.retirement {
+                return observe_existing(transaction);
             }
-            _ => {}
-        }
-        let key = work
-            .server
-            .as_ref()
-            .map(|server| format!("{}:{:p}", server.server_instance_id(), server.as_ref()));
-        let existing = selected.or_else(|| {
-            key.as_ref()
-                .and_then(|key| state.shutdown_transactions.get(key).cloned())
-        });
-        // Acquire the original pool locks within this caller's deadline before
-        // spawning or publishing. An uncommitted guard leaves admission intact.
-        let pool = state.client_pool.clone();
-        let seal = pool
-            .as_ref()
-            .map(|pool| {
-                pool.prepare_seal(deadline)
-                    .ok_or(LifecycleError::ShutdownWaitTimeout {
-                        stage: "core_pool_seal_wait",
-                    })
-            })
-            .transpose()?;
-        let historical = if let Some(transaction) = &existing {
-            let mut progress =
-                shutdown_lock(&transaction.outcome, deadline, "core_shutdown_outcome_wait")?;
-            if progress.outcome.is_none() {
-                execution.seed = seal.map(|seal| seal.commit());
-                progress.retirement = Some(execution);
-                state.client_domain.close_operations();
-                state.server_role.close_operations();
-                if let Some(host) = &progress.retirement.as_ref().and_then(|exec| exec._host.clone()) {
-                    host.seal_all_topics_for_shutdown();
+            match &state.host_slot {
+                HostSlot::Starting(_) => return Err(pending_host_teardown()),
+                HostSlot::Running { server, .. }
+                    if required_server
+                        .as_ref()
+                        .is_some_and(|target| !Weak::ptr_eq(target, server))
+                        && server.upgrade().is_some_and(|current| current.is_running()) =>
+                {
+                    return Err(LifecycleError::Configuration(
+                        "shutdown target is outside the current Host scope".into(),
+                    ));
                 }
-                state.retirement = Some(transaction.clone());
-                return Ok(RuntimeShutdownReceipt {
-                    transaction: transaction.clone(),
-                });
+                _ => {}
             }
-            progress.outcome.clone()
-        } else {
-            None
-        };
-        let transaction = ShutdownTransaction::new(
-            self,
-            required_server.unwrap_or_default(),
-            work.shutdown_timeout,
-        );
-        // The new worker first takes RuntimeState. It cannot execute until this
-        // section has published both the scope and its permanent admission fence.
-        self.spawn_shutdown_driver(transaction.clone(), work, historical)?;
-        execution.seed = seal.map(|seal| seal.commit());
-        transaction.outcome.lock().retirement = Some(execution);
-        if existing.is_none() {
-            if let Some(key) = key {
-                state.shutdown_transactions.insert(key, transaction.clone());
+            if pool.is_none()
+                && let Some(installed) = &state.client_pool
+            {
+                let installed = installed.clone();
+                drop(state);
+                drop(seal);
+                pool = Some(installed);
+                continue;
             }
+            let seal = seal?;
+            let key = work
+                .server
+                .as_ref()
+                .map(|server| format!("{}:{:p}", server.server_instance_id(), server.as_ref()));
+            let existing = selected.or_else(|| {
+                key.as_ref()
+                    .and_then(|key| state.shutdown_transactions.get(key).cloned())
+            });
+            let historical = if let Some(transaction) = &existing {
+                let mut progress =
+                    shutdown_lock(&transaction.outcome, deadline, "core_shutdown_outcome_wait")?;
+                if progress.outcome.is_none() {
+                    let seal_host = execution._host.clone();
+                    execution.seed = seal.map(|seal| seal.commit());
+                    progress.retirement = Some(execution);
+                    state.client_domain.close_operations();
+                    state.server_role.close_operations();
+                    state.retirement = Some(transaction.clone());
+                    drop(progress);
+                    drop(state);
+                    if let Some(host) = seal_host {
+                        host.seal_all_topics_for_shutdown();
+                    }
+                    return Ok(RuntimeShutdownReceipt {
+                        transaction: transaction.clone(),
+                    });
+                }
+                progress.outcome.clone()
+            } else {
+                None
+            };
+            let transaction = ShutdownTransaction::new(
+                self,
+                required_server.unwrap_or_default(),
+                work.shutdown_timeout,
+            );
+            // The new worker first takes RuntimeState. It cannot execute until this
+            // section has published both the scope and its permanent admission fence.
+            self.spawn_shutdown_driver(transaction.clone(), work, historical)?;
+            let seal_host = execution._host.clone();
+            execution.seed = seal.map(|seal| seal.commit());
+            transaction.outcome.lock().retirement = Some(execution);
+            if existing.is_none() {
+                if let Some(key) = key {
+                    state.shutdown_transactions.insert(key, transaction.clone());
+                }
+            }
+            // Permanent retirement closes both role domains' call admission.
+            state.client_domain.close_operations();
+            state.server_role.close_operations();
+            state.retirement = Some(transaction.clone());
+            drop(state);
+            if let Some(host) = seal_host {
+                host.seal_all_topics_for_shutdown();
+            }
+            return Ok(RuntimeShutdownReceipt { transaction });
         }
-        // Permanent retirement closes both role domains' call admission.
-        state.client_domain.close_operations();
-        state.server_role.close_operations();
-        if let Some(host) = &transaction
-            .outcome
-            .lock()
-            .retirement
-            .as_ref()
-            .and_then(|exec| exec._host.clone())
-        {
-            host.seal_all_topics_for_shutdown();
-        }
-        state.retirement = Some(transaction.clone());
-        Ok(RuntimeShutdownReceipt { transaction })
     }
 
     /// Capture this session's retirement handoff for a replacement session:
@@ -924,10 +958,20 @@ impl Runtime {
     pub fn new(options: RuntimeOptions) -> Result<Self, LifecycleError> {
         ensure_owner_process()?;
         let inherit_env = options.inherit_env;
-        let mut client_domain =
-            crate::roles::RoleDomain::new_with_inherit_env(options.client_limits, inherit_env);
+        let mut client_domain = crate::roles::RoleDomain::new(options.client_limits);
         if options.client_limits != c2_config::DomainLimitsOverrides::default() {
-            client_domain.update(c2_config::DomainLimitsPatch::default())?;
+            let sources = if inherit_env {
+                c2_config::ConfigSources::from_process()
+            } else {
+                c2_config::ConfigSources::empty()
+            };
+            client_domain.update_with_catalog(
+                c2_config::DomainLimitsPatch::default(),
+                Some(
+                    c2_config::EnvCatalog::load(sources)
+                        .map_err(|error| LifecycleError::Configuration(error.to_string())),
+                ),
+            )?;
         }
         Ok(Self {
             inherit_env,
@@ -935,10 +979,7 @@ impl Runtime {
             state: Arc::new(Mutex::new(RuntimeState {
                 connection_event_source: c2_local::ConnectionEventSource::new(),
                 client_domain,
-                server_role: crate::roles::ServerRole::new_with_inherit_env(
-                    Default::default(),
-                    inherit_env,
-                ),
+                server_role: crate::roles::ServerRole::new(Default::default()),
                 host_slot: HostSlot::default(),
                 local_endpoint_options: options.local_endpoint,
                 local_endpoint_sources: None,
@@ -985,9 +1026,12 @@ impl Runtime {
         patch: crate::roles::ClientConfigPatch,
     ) -> Result<(), LifecycleError> {
         ensure_owner_process()?;
-        let mut state = self.state.lock();
+        let (mut state, catalog) =
+            self.state_with_role_catalog(|state| !state.client_domain.frozen());
         state.ensure_active()?;
-        state.client_domain.update(patch.domain_limits)
+        state
+            .client_domain
+            .update_with_catalog(patch.domain_limits, catalog)
     }
 
     /// Tri-state incremental update of the server role configuration: Host
@@ -1011,11 +1055,12 @@ impl Runtime {
         hook: c2_config::ConfigField<Arc<dyn crate::AdmissionHook>>,
     ) -> Result<(), LifecycleError> {
         ensure_owner_process()?;
-        let mut state = self.state.lock();
+        let (mut state, catalog) =
+            self.state_with_role_catalog(|state| !state.server_role.frozen());
         state.ensure_no_pending_teardown()?;
         state.server_role.check_admission_hook(&hook)?;
         let old_id = state.server_role.overrides().server_id.clone();
-        state.server_role.update(patch)?;
+        state.server_role.update_with_catalog(patch, catalog)?;
         if !state.server_role.frozen() && state.server_role.overrides().server_id != old_id {
             state.identity = None;
         }
@@ -1079,12 +1124,17 @@ impl Runtime {
 
     pub(crate) fn call_execution_context(&self) -> Result<CallExecutionContext, LifecycleError> {
         ensure_owner_process()?;
-        let mut state = self.state.lock();
+        let (mut state, catalog) =
+            self.state_with_role_catalog(|state| !state.client_domain.frozen());
         if let Some(budget) = state.client_domain.budget() {
             return Ok(CallExecutionContext::new(budget.clone()));
         }
         state.ensure_active()?;
-        Ok(CallExecutionContext::new(state.client_domain.freeze()?))
+        Ok(CallExecutionContext::new(
+            state
+                .client_domain
+                .freeze_with_catalog(catalog.expect("unfrozen client role")?)?,
+        ))
     }
 
     /// Configure local endpoints without binding, connecting, or freezing memory policy.
@@ -1264,7 +1314,9 @@ impl Runtime {
         };
         loop {
             let (options, sources, revision) = {
-                let mut state = connect_state_lock(&self.state, deadline, "runtime_context_wait")?;
+                ensure_owner_process()?;
+                connect_stage_check(deadline, "runtime_context_wait")?;
+                let mut state = self.state.lock();
                 if let Some(context) = &state.frozen_local_endpoint {
                     return Ok(accepts(context).then(|| context.clone()));
                 }
@@ -1293,7 +1345,9 @@ impl Runtime {
                     sources.unwrap_or_else(|| self.default_config_sources()),
                 ),
             };
-            let mut state = connect_state_lock(&self.state, deadline, "runtime_context_wait")?;
+            ensure_owner_process()?;
+            connect_stage_check(deadline, "runtime_context_wait")?;
+            let mut state = self.state.lock();
             if let Some(context) = &state.frozen_local_endpoint {
                 return Ok(accepts(context).then(|| context.clone()));
             }
@@ -1410,7 +1464,9 @@ impl Runtime {
         deadline: ConnectDeadline,
         publish: impl FnOnce() -> T,
     ) -> Result<T, crate::Error> {
-        let mut state = connect_state_lock(&self.state, deadline, "connect_finish")?;
+        ensure_owner_process()?;
+        connect_stage_check(deadline, "connect_finish")?;
+        let mut state = self.state.lock();
         state.ensure_active()?;
         let client = publish();
         connect_stage_check(deadline, "connect_finish")?;
@@ -1449,7 +1505,8 @@ impl Runtime {
         options: &crate::HostOptions,
     ) -> Result<HostAdmission, LifecycleError> {
         ensure_owner_process()?;
-        let mut state = self.state.lock();
+        let (mut state, catalog) =
+            self.state_with_role_catalog(|state| !state.server_role.frozen());
         state.ensure_no_pending_teardown()?;
         let mut running_host = None;
         let mut starting = None;
@@ -1479,8 +1536,9 @@ impl Runtime {
         state
             .server_role
             .check_admission_hook(&options.admission_hook)?;
-        let freeze = state.server_role.start(
+        let freeze = state.server_role.start_with_catalog(
             options.server.clone(),
+            catalog,
             || {
                 previous_identity
                     .as_ref()
@@ -1662,24 +1720,24 @@ impl Runtime {
         deadline: ConnectDeadline,
     ) -> Result<Arc<c2_ipc::ClientPool>, c2_ipc::IpcError> {
         ensure_owner_process()?;
+        connect_stage_check(deadline, "runtime_config_wait").map_err(connect_error_to_ipc)?;
         let (budget, activation_catalog) = {
-            let mut state = connect_state_lock(&self.state, deadline, "runtime_config_wait")
-                .map_err(connect_error_to_ipc)?;
+            let (mut state, catalog) =
+                self.state_with_role_catalog(|state| !state.client_domain.frozen());
+            connect_stage_check(deadline, "runtime_config_wait").map_err(connect_error_to_ipc)?;
             state
                 .ensure_active()
                 .map_err(|_| c2_ipc::IpcError::PoolRetired)?;
             if let Some(budget) = state.client_domain.budget() {
                 (budget.clone(), None)
             } else {
+                let catalog = catalog
+                    .expect("unfrozen client role")
+                    .map_err(|error| c2_ipc::IpcError::Config(error.to_string()))?;
                 let budget = state
                     .client_domain
-                    .freeze()
+                    .freeze_with_catalog(catalog.clone())
                     .map_err(|error| c2_ipc::IpcError::Config(error.to_string()))?;
-                let catalog = state
-                    .client_domain
-                    .catalog_ref()
-                    .expect("just captured")
-                    .clone();
                 (budget, Some((state.local_endpoint_revision, catalog)))
             }
         };
@@ -1697,8 +1755,8 @@ impl Runtime {
             )
             .map_err(connect_error_to_ipc)?
             .expect("unconditional context resolution");
-        let mut state = connect_state_lock(&self.state, deadline, "runtime_config_wait")
-            .map_err(connect_error_to_ipc)?;
+        connect_stage_check(deadline, "runtime_config_wait").map_err(connect_error_to_ipc)?;
+        let mut state = self.state.lock();
         state
             .ensure_active()
             .map_err(|_| c2_ipc::IpcError::PoolRetired)?;
@@ -1720,10 +1778,19 @@ impl Runtime {
         &self,
         deadline: ConnectDeadline,
     ) -> Result<c2_mem::DomainBudget, crate::Error> {
-        let mut state = connect_state_lock(&self.state, deadline, "runtime_config_wait")?;
+        ensure_owner_process()?;
+        connect_stage_check(deadline, "runtime_config_wait")?;
+        let (mut state, catalog) =
+            self.state_with_role_catalog(|state| !state.client_domain.frozen());
+        connect_stage_check(deadline, "runtime_config_wait")?;
         state.ensure_active()?;
-        let budget = state.client_domain.freeze()?;
-        Ok(budget)
+        if let Some(budget) = state.client_domain.budget() {
+            return Ok(budget.clone());
+        }
+        state
+            .client_domain
+            .freeze_with_catalog(catalog.expect("unfrozen client role")?)
+            .map_err(Into::into)
     }
 
     pub(crate) fn discard_ipc_client_with_deadline(
@@ -1732,9 +1799,9 @@ impl Runtime {
         client: &Arc<c2_ipc::SyncClient>,
         deadline: ConnectDeadline,
     ) -> Result<(), crate::Error> {
-        let pool = connect_state_lock(&self.state, deadline, "runtime_pool_wait")?
-            .client_pool
-            .clone();
+        ensure_owner_process()?;
+        connect_stage_check(deadline, "runtime_pool_wait")?;
+        let pool = self.state.lock().client_pool.clone();
         if let Some(pool) = pool {
             pool.discard_if_same_with_deadline(address, client, deadline)
                 .map_err(|error| {
@@ -1750,13 +1817,18 @@ impl Runtime {
     /// overrides truthfully.
     pub fn server_ipc_config(&self) -> Result<c2_config::ServerIpcConfig, LifecycleError> {
         ensure_owner_process()?;
+        if let Some(frozen) = self.state.lock().server_role.resolved() {
+            return Ok(frozen.ipc);
+        }
+        let catalog = self.load_role_catalog();
         let state = self.state.lock();
         if let Some(frozen) = state.server_role.resolved() {
             return Ok(frozen.ipc);
         }
-        let catalog = c2_config::EnvCatalog::load(self.default_config_sources())
-            .map_err(|error| LifecycleError::Configuration(error.to_string()))?;
-        c2_config::ConfigResolver::resolve_server(state.server_role.overrides(), &catalog)
+        let overrides = state.server_role.overrides().clone();
+        drop(state);
+        let catalog = catalog?;
+        c2_config::ConfigResolver::resolve_server(&overrides, &catalog)
             .map(|resolved| resolved.ipc)
             .map_err(|error| LifecycleError::Configuration(error.to_string()))
     }
@@ -1766,7 +1838,15 @@ impl Runtime {
         explicit_anchor: Option<String>,
         deadline: ConnectDeadline,
     ) -> Result<(String, c2_config::ResolvedRelayClientConfig), crate::Error> {
-        let mut state = connect_state_lock(&self.state, deadline, "relay_config")?;
+        ensure_owner_process()?;
+        connect_stage_check(deadline, "relay_config")?;
+        let (mut state, catalog) = self.state_with_role_catalog(|state| {
+            !state.client_domain.frozen()
+                && (explicit_anchor.is_some()
+                    || state.relay_anchor_address_override.is_some()
+                    || state.use_process_relay_anchor)
+        });
+        connect_stage_check(deadline, "relay_config")?;
         state.ensure_active()?;
         #[cfg(test)]
         if let Some(message) = &state.forced_relay_config_error {
@@ -1779,8 +1859,7 @@ impl Runtime {
         }
         let catalog = match state.client_domain.catalog_ref() {
             Some(catalog) => catalog.clone(),
-            None => c2_config::EnvCatalog::load(self.default_config_sources())
-                .map_err(|error| LifecycleError::Configuration(error.to_string()))?,
+            None => catalog.expect("unfrozen client role with relay configuration")?,
         };
         let anchor = match configured_anchor {
             Some(anchor) => anchor,
@@ -1895,15 +1974,13 @@ impl Runtime {
         deadline: ConnectDeadline,
     ) -> Result<Option<String>, crate::Error> {
         ensure_owner_process()?;
-        #[cfg(test)]
-        if let Some(message) = connect_state_lock(&self.state, deadline, "relay_config")?
-            .forced_relay_config_error
-            .clone()
-        {
-            return Err(LifecycleError::Relay(message).into());
-        }
+        connect_stage_check(deadline, "relay_config")?;
         let (override_address, use_process_relay_anchor) = {
-            let state = connect_state_lock(&self.state, deadline, "relay_config")?;
+            let state = self.state.lock();
+            #[cfg(test)]
+            if let Some(message) = state.forced_relay_config_error.clone() {
+                return Err(LifecycleError::Relay(message).into());
+            }
             (
                 state.relay_anchor_address_override.clone(),
                 state.use_process_relay_anchor,
@@ -2099,7 +2176,7 @@ impl Runtime {
                 max_payload_size: server.config().max_payload_size,
             }) {
                 let local_removed =
-                    self.rollback_closed_registration(&rt, server, &registration_scope);
+                    self.rollback_closed_registration(rt, server, &registration_scope);
                 let relay_cleanup_error = self.relay_cleanup(
                     effective_relay_anchor_address.as_deref(),
                     relay_client_config,
@@ -2132,7 +2209,7 @@ impl Runtime {
                 .expect("relay-backed registration should have a route admission token");
             if let Err(err) = rt.block_on(server.open_route_admission(route_admission_token)) {
                 let local_removed =
-                    self.rollback_closed_registration(&rt, server, &registration_scope);
+                    self.rollback_closed_registration(rt, server, &registration_scope);
                 let relay_cleanup_error = self.relay_cleanup(
                     effective_relay_anchor_address.as_deref(),
                     relay_client_config,
@@ -2169,25 +2246,23 @@ impl Runtime {
         scope: &RelayRegistrationScope,
     ) -> bool {
         let key = format!("{}:{:p}", server.server_instance_id(), server);
-        let mut state = self.state.lock();
-        let Some(current) = state.registration_scopes.get_mut(&key) else {
-            return false;
+        let matches_scope = |state: &RuntimeState| {
+            state
+                .registration_scopes
+                .get(&key)
+                .and_then(|scopes| scopes.get(&scope.name))
+                == Some(scope)
         };
-        if current.get(&scope.name) != Some(scope) {
+        if !matches_scope(&self.state.lock()) {
             return false;
         }
-        // Every Core registration publishes its scope before native commit.
-        // Holding this existing lock excludes a replacement between identity
-        // validation and removal. This path only owns a never-opened route:
-        // no callback can be draining, and Host::register still retains the
-        // ServiceDefinition, so unregister cannot run a service destructor.
-        let local_removed = rt.block_on(server.registered_route_identity(&scope.name))
-            == Some(scope.route_uid.clone())
-            && rt.block_on(server.unregister_route(&scope.name));
-        // Server shutdown can journal this route even when our unregister won
-        // the dispatcher race. Keep its exact scope for the shutdown driver to
-        // consume after the in-flight registration has finished relay cleanup.
-        if !server.business_admission_closed() {
+        let local_removed =
+            rt.block_on(server.unregister_route_if_uid(&scope.name, &scope.route_uid));
+        let mut state = self.state.lock();
+        // Shutdown can journal this route while the unregister drains. Keep its
+        // scope until the shutdown driver has observed registration cleanup.
+        if !server.business_admission_closed() && matches_scope(&state) {
+            let current = state.registration_scopes.get_mut(&key).unwrap();
             current.remove(&scope.name);
             if current.is_empty() {
                 state.registration_scopes.remove(&key);
@@ -2310,7 +2385,9 @@ impl Runtime {
         server: &c2_server::Server,
         deadline: Instant,
     ) -> Result<Option<ShutdownOutcome>, LifecycleError> {
-        let transaction = shutdown_lock(&self.state, deadline, "core_shutdown_outcome_wait")?
+        let transaction = self
+            .state
+            .lock()
             .shutdown_transactions
             .get(&format!("{}:{:p}", server.server_instance_id(), server))
             .cloned();
@@ -2506,7 +2583,7 @@ impl Runtime {
             // Only the new sealed client scope and any still-live Server remain.
             historical
         } else {
-            let outcome = self.execute_shutdown(&work, execution.as_ref().map(|e| &e.executor));
+            let outcome = self.execute_shutdown(&work, execution.as_ref().map(|e| e.executor));
             outcome
         };
         if let Some(mut report) = early_client_close {
@@ -2650,7 +2727,7 @@ impl Runtime {
         if let Some(prepared) = prepared {
             return Ok(execute(prepared));
         }
-        Ok(execute(&Self::server_runtime()?))
+        Ok(execute(Self::server_runtime()?))
     }
 
     fn execute_shutdown(
@@ -2919,9 +2996,9 @@ impl Runtime {
         deadline: ConnectDeadline,
     ) -> Result<RelayResolvedConnection, crate::Error> {
         connect_stage_check(deadline, "relay_acquire")?;
-        let frozen_context = connect_state_lock(&self.state, deadline, "runtime_relay_wait")?
-            .frozen_local_endpoint
-            .clone();
+        ensure_owner_process()?;
+        connect_stage_check(deadline, "runtime_relay_wait")?;
+        let frozen_context = self.state.lock().frozen_local_endpoint.clone();
         let projection = self.relay_projection_for_address_with_deadline(
             relay_anchor_address,
             relay_client_config,
@@ -3020,9 +3097,9 @@ impl Runtime {
         prefer_local_ipc: bool,
         deadline: ConnectDeadline,
     ) -> Result<RelayAwareHttpClient, crate::Error> {
-        let frozen = connect_state_lock(&self.state, deadline, "runtime_relay_wait")?
-            .frozen_local_endpoint
-            .clone();
+        ensure_owner_process()?;
+        connect_stage_check(deadline, "runtime_relay_wait")?;
+        let frozen = self.state.lock().frozen_local_endpoint.clone();
         if let Some(context) = frozen {
             return Ok(client.with_local_endpoint_context(&context));
         }
@@ -3102,7 +3179,9 @@ impl Runtime {
     ) -> Result<RelayProjection, crate::Error> {
         let relay_anchor_address = canonical_relay_anchor_address(relay_anchor_address);
         {
-            let state = connect_state_lock(&self.state, deadline, "runtime_relay_wait")?;
+            ensure_owner_process()?;
+            connect_stage_check(deadline, "runtime_relay_wait")?;
+            let state = self.state.lock();
             if let Some(projection) = state.relay_projection.as_ref()
                 && projection.relay_anchor_address == relay_anchor_address
                 && &projection.relay_client_config == relay_client_config
@@ -3128,12 +3207,35 @@ impl Runtime {
             control,
             local_endpoint_context: local_endpoint_context.cloned(),
         };
-        connect_state_lock(&self.state, deadline, "runtime_relay_wait")?.relay_projection =
-            Some(projection.clone());
+        ensure_owner_process()?;
+        connect_stage_check(deadline, "runtime_relay_wait")?;
+        self.state.lock().relay_projection = Some(projection.clone());
         Ok(projection)
     }
 
-    pub(crate) fn server_runtime() -> Result<tokio::runtime::Runtime, LifecycleError> {
+    fn get_or_init_shared_executor(
+        slot: &'static OnceLock<tokio::runtime::Runtime>,
+        init_lock: &'static Mutex<()>,
+        build: impl FnOnce() -> Result<tokio::runtime::Runtime, String>,
+    ) -> Result<&'static tokio::runtime::Runtime, LifecycleError> {
+        if let Some(runtime) = slot.get() {
+            return Ok(runtime);
+        }
+        let _guard = init_lock.lock();
+        if let Some(runtime) = slot.get() {
+            return Ok(runtime);
+        }
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
+            .unwrap_or_else(|_| Err("executor initialization panicked".into()))
+            .map_err(|error| {
+                LifecycleError::Server(crate::ServerFailure::new(format!(
+                    "failed to create runtime: {error}"
+                )))
+            })?;
+        Ok(slot.get_or_init(|| built))
+    }
+
+    pub(crate) fn server_runtime() -> Result<&'static tokio::runtime::Runtime, LifecycleError> {
         ensure_owner_process()?;
         #[cfg(test)]
         if FORCE_SERVER_RUNTIME_FAILURE.with(|flag| flag.get()) {
@@ -3141,15 +3243,16 @@ impl Runtime {
                 "failed to create runtime: injected test failure".to_string(),
             )));
         }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| {
-                LifecycleError::Server(crate::ServerFailure::new(format!(
-                    "failed to create runtime: {e}"
-                )))
-            })?;
-        Ok(rt)
+        static EXECUTOR: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        static INIT_LOCK: Mutex<()> = Mutex::new(());
+        Self::get_or_init_shared_executor(&EXECUTOR, &INIT_LOCK, || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("c2-server-ctrl")
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+        })
     }
 
     fn relay_cleanup(
@@ -3385,61 +3488,6 @@ mod tests {
         assert!(host.admission_hook().is_none());
         assert_eq!(observed.try_iter().collect::<Vec<_>>(), [true; 3]);
         assert!(host.shutdown().runtime_barrier_error.is_none());
-    }
-
-    #[test]
-    fn connect_deadline_runtime_waits_are_bounded_in_all_modes() {
-        let runtime = Runtime::new(RuntimeOptions {
-            use_process_relay_anchor: false,
-            ..Default::default()
-        })
-        .unwrap();
-        let expected = ExpectedRouteContract {
-            route_name: "connect-timeout".into(),
-            crm_ns: "test.connect".into(),
-            crm_name: "Echo".into(),
-            crm_ver: "0.1.0".into(),
-            abi_hash: "a".repeat(64),
-            signature_hash: "b".repeat(64),
-        };
-        for mode in [
-            crate::Connect::DirectIpc {
-                address: "malformed-no-io".into(),
-            },
-            crate::Connect::ExplicitRelay {
-                relay_url: "malformed-no-io".into(),
-            },
-            crate::Connect::RelayAware,
-        ] {
-            let state = runtime.state.lock();
-            let worker_runtime = runtime.clone();
-            let expected = expected.clone();
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let worker = std::thread::spawn(move || {
-                let result = worker_runtime.connect_with_options(
-                    expected,
-                    mode,
-                    c2_config::ConnectOptions::new().with_timeout(Duration::from_millis(25)),
-                );
-                done_tx.send(result).unwrap();
-            });
-            // Keep the real 25ms budget, but allow the worker to be scheduled.
-            // Completion must still precede release of the contended state.
-            let result = done_rx.recv_timeout(Duration::from_secs(2));
-            drop(state);
-            worker.join().unwrap();
-            let error = result
-                .expect("connect cannot wait forever for RuntimeState")
-                .unwrap_err();
-            let crate::Error::Semantic(error) = error else {
-                panic!("canonical native deadline required")
-            };
-            assert_eq!(error.code, c2_error::ErrorCode::CallDeadlineExceeded);
-            assert_eq!(error.details["operation"], "connect");
-            assert_eq!(error.details["transport_phase"], "pre_dispatch");
-        }
-        assert!(!runtime.client_config_frozen());
-        assert_eq!(runtime.path_counters(), PathCounters::default());
     }
 
     fn client_runtime(memory: u64, calls: u64) -> Runtime {
@@ -3976,11 +4024,11 @@ mod tests {
     struct NoopCallback;
 
     impl CrmCallback for NoopCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _route_name: &str,
             _method_idx: u16,
-            _request: Vec<u8>,
+            _request: c2_server::RecycledBytes,
             _response_pool: Arc<c2_server::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             Ok(ResponseMeta::Empty)
@@ -4021,6 +4069,95 @@ mod tests {
                 Arc::new(NoopCallback),
             )
             .expect("dummy route should build")
+    }
+
+    #[test]
+    fn rollback_drain_keeps_runtime_metadata_available() {
+        let runtime = Runtime::new(RuntimeOptions {
+            use_process_relay_anchor: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let server = test_server("rollback-drain");
+        let route = dummy_route(&server, "grid");
+        let handle = route.route_handle();
+        runtime
+            .register_route(&server, route, None, &Default::default())
+            .unwrap();
+        let mut active = handle.blocking_acquire(0).unwrap();
+        active.commit().unwrap();
+        let scope = runtime
+            .capture_registration_scopes(&server)
+            .remove("grid")
+            .unwrap();
+
+        std::thread::scope(|threads| {
+            let rollback = threads.spawn(|| {
+                runtime.rollback_closed_registration(
+                    Runtime::server_runtime().unwrap(),
+                    &server,
+                    &scope,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !handle.snapshot().closed && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let closed = handle.snapshot().closed;
+            let metadata_available = runtime.state.try_lock().is_some();
+            drop(active);
+            assert!(rollback.join().unwrap());
+            assert!(closed);
+            assert!(metadata_available);
+        });
+        assert!(
+            !runtime
+                .capture_registration_scopes(&server)
+                .contains_key("grid")
+        );
+    }
+
+    #[test]
+    fn server_control_executor_is_shared_across_threads() {
+        let executor = Runtime::server_runtime().unwrap();
+        let from_thread = std::thread::spawn(|| Runtime::server_runtime().unwrap())
+            .join()
+            .unwrap();
+        assert!(std::ptr::eq(executor, from_thread));
+        let worker_name = executor.block_on(async {
+            tokio::spawn(async { std::thread::current().name().map(str::to_owned) })
+                .await
+                .unwrap()
+        });
+        assert_eq!(worker_name.as_deref(), Some("c2-server-ctrl"));
+    }
+
+    #[test]
+    fn shared_executor_retries_after_initial_build_failure() {
+        static TEST_EXECUTOR: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        static TEST_INIT_LOCK: Mutex<()> = Mutex::new(());
+        let first = Runtime::get_or_init_shared_executor(&TEST_EXECUTOR, &TEST_INIT_LOCK, || {
+            Err("transient thread exhaustion".into())
+        });
+        assert!(first.is_err());
+        let panicked =
+            Runtime::get_or_init_shared_executor(&TEST_EXECUTOR, &TEST_INIT_LOCK, || {
+                panic!("transient panic")
+            });
+        assert!(panicked.is_err());
+        let recovered =
+            Runtime::get_or_init_shared_executor(&TEST_EXECUTOR, &TEST_INIT_LOCK, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())
+            })
+            .expect("retry after transient failure should initialize executor");
+        let cached = Runtime::get_or_init_shared_executor(&TEST_EXECUTOR, &TEST_INIT_LOCK, || {
+            Err("must not re-run after success".into())
+        })
+        .expect("cached executor must be reused");
+        assert!(std::ptr::eq(recovered, cached));
     }
 
     fn register_dummy(server: &Arc<c2_server::Server>, name: &str) {
@@ -5855,23 +5992,6 @@ mod retirement_tests {
     }
 
     #[test]
-    fn zero_budget_contended_core_lock_does_not_publish_retirement() {
-        let runtime = Runtime::new(RuntimeOptions::default()).unwrap();
-        let state = runtime.state.lock();
-        let result =
-            runtime.begin_session_retirement(RuntimeShutdownTarget::ClientsOnly, Instant::now());
-        assert!(matches!(
-            result,
-            Err(LifecycleError::ShutdownWaitTimeout {
-                stage: "core_retirement_wait"
-            })
-        ));
-        assert!(state.retirement.is_none());
-        drop(state);
-        runtime.ensure_active().unwrap();
-    }
-
-    #[test]
     fn contended_pool_seal_keeps_original_owner_and_does_not_spawn() {
         let (runtime, host, _root) = hosted_runtime();
         let _client = runtime
@@ -5882,8 +6002,31 @@ mod retirement_tests {
             .unwrap();
         let pool = runtime.state.lock().client_pool.clone().unwrap();
         let guard = pool.prepare_seal(Instant::now()).unwrap();
-        let result =
-            runtime.begin_session_retirement(RuntimeShutdownTarget::Host(&host), Instant::now());
+        let result = std::thread::scope(|threads| {
+            let (entered, observed) = mpsc::sync_channel(1);
+            let (proceed, delayed) = mpsc::channel();
+            let runtime = &runtime;
+            let host = &host;
+            let retirement = threads.spawn(move || {
+                BEFORE_POOL_SEAL.with(|gate| {
+                    gate.replace(Some(ShutdownStartGate {
+                        entered,
+                        proceed: Mutex::new(delayed),
+                    }))
+                });
+                runtime.begin_session_retirement(
+                    RuntimeShutdownTarget::Host(host),
+                    Instant::now() + Duration::from_millis(200),
+                )
+            });
+            let at_seal = observed.recv_timeout(WAIT);
+            let metadata_available = runtime.state.try_lock().is_some();
+            let _ = proceed.send(());
+            let result = retirement.join().unwrap();
+            assert!(at_seal.is_ok());
+            assert!(metadata_available);
+            result
+        });
         assert!(matches!(
             result,
             Err(LifecycleError::ShutdownWaitTimeout {

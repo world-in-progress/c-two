@@ -103,19 +103,19 @@ struct Echo {
 }
 
 impl CrmCallback for Echo {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        input: Vec<u8>,
+        input: c2_server::RecycledBytes,
         _: Arc<ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if input == b"hold" {
+        if input.as_ref() == b"hold" {
             self.held.notify_one();
             let _ = self.release.lock().unwrap().recv();
         }
-        Ok(ResponseMeta::Inline(input))
+        Ok(ResponseMeta::Inline(input.into_vec()))
     }
 }
 

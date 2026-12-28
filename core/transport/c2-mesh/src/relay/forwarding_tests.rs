@@ -151,14 +151,14 @@ struct Probe {
 }
 
 impl CrmCallback for Probe {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         method: u16,
-        input: Vec<u8>,
+        input: c2_server::RecycledBytes,
         response_pool: Arc<c2_server::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
-        assert_eq!(input, vec![7; self.input_len]);
+        assert_eq!(input.as_ref(), vec![7; self.input_len]);
         self.calls[method as usize].fetch_add(1, Ordering::SeqCst);
         if method < 2 {
             self.entered[method as usize].notify_one();

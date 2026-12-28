@@ -908,7 +908,7 @@ async fn stopped_server_releases_idle_backing_before_terminal_and_restarts_cold(
 async fn stopped_server_keeps_live_backing_until_its_original_allocations_release() {
     let server = retained_backing_server("retired_live_backing");
     let observer = server.domain_budget().observe();
-    let response = server.response_pool_arc();
+    let response = server.response_pool_for_test();
     let reassembly = server.chunk_registry.pool();
     let response_handle = response.inner.write().alloc_shm_handle(4096).unwrap();
     let reassembly_handle = reassembly.write().alloc_shm_handle(4096).unwrap();
@@ -1066,11 +1066,11 @@ fn finalize_runtime_stopped_terminalizes_running_states_but_preserves_failed() {
 
 struct Echo;
 impl CrmCallback for Echo {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        _request: Vec<u8>,
+        _request: crate::RecycledBytes,
         _response_pool: Arc<crate::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         Ok(ResponseMeta::Inline(b"echo".to_vec()))
@@ -1676,6 +1676,36 @@ async fn route_admission_token_cannot_open_same_name_replacements() {
 }
 
 #[tokio::test]
+async fn unregister_if_uid_leaves_the_replacement_open() {
+    let server =
+        Arc::new(test_server_new("ipc://unregister-if-uid", ServerIpcConfig::default()).unwrap());
+    server
+        .register_route(make_host_route(&server, "grid"))
+        .await
+        .unwrap();
+    let previous_uid = server.registered_route_identity("grid").await.unwrap();
+    assert!(server.unregister_route_if_uid("grid", &previous_uid).await);
+    let mut replacement = make_host_route(&server, "grid");
+    replacement.route_uid = "grid-replacement".into();
+    server.register_route(replacement).await.unwrap();
+    let replacement_uid = server.registered_route_identity("grid").await.unwrap();
+    assert_ne!(previous_uid, replacement_uid);
+    assert!(!server.unregister_route_if_uid("grid", &previous_uid).await);
+    assert_eq!(
+        server.registered_route_identity("grid").await,
+        Some(replacement_uid)
+    );
+    assert!(
+        !server
+            .route_scheduler_snapshot("grid")
+            .await
+            .unwrap()
+            .closed
+    );
+    assert!(server.unregister_route("grid").await);
+}
+
+#[tokio::test]
 async fn duplicate_route_registration_is_rejected() {
     let s = Arc::new(test_server_new("ipc://dup_route_test", ServerIpcConfig::default()).unwrap());
 
@@ -1742,11 +1772,11 @@ async fn inline_dispatch_rejects_unknown_method_index_before_callback() {
     }
 
     impl CrmCallback for CountingCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            _request: Vec<u8>,
+            _request: crate::RecycledBytes,
             _response_pool: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -1792,15 +1822,15 @@ async fn same_error_code_distinguishes_admission_from_resource_failure() {
 
     struct FailingResource(Arc<AtomicUsize>);
     impl CrmCallback for FailingResource {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            _: Vec<u8>,
+            _: crate::RecycledBytes,
             _: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Err(CrmError::UserError(error_wire(
+            Err(CrmError::UserError(C2Error::new(
                 ErrorCode::ProtocolViolation,
                 "resource failed after entry",
             )))
@@ -1859,11 +1889,11 @@ async fn inline_dispatch_uses_current_registration_and_distinguishes_removed_nam
         reply: &'static [u8],
     }
     impl CrmCallback for Counted {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            _: Vec<u8>,
+            _: crate::RecycledBytes,
             _: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -1959,11 +1989,11 @@ async fn remote_callbacks_respect_server_wide_execution_limit_across_routes() {
     }
 
     impl CrmCallback for BlockingCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            _request: Vec<u8>,
+            _request: crate::RecycledBytes,
             _response_pool: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2065,11 +2095,11 @@ fn route_waiters_do_not_occupy_blocking_execution_threads() {
     }
 
     impl CrmCallback for BlockingCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             route_name: &str,
             _: u16,
-            _request: Vec<u8>,
+            _request: crate::RecycledBytes,
             _response_pool: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             if route_name == "grid_a" {
@@ -2212,11 +2242,11 @@ fn unregister_closes_admission_before_waiting_on_blocking_pool_drain() {
     }
 
     impl CrmCallback for BlockingCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             route_name: &str,
             _: u16,
-            _request: Vec<u8>,
+            _request: crate::RecycledBytes,
             _response_pool: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             if route_name == "grid_a" {
@@ -2439,11 +2469,11 @@ async fn shutdown_signal_waits_for_active_connection_drain_before_stopped() {
     }
 
     impl CrmCallback for BlockingCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            _request: Vec<u8>,
+            _request: crate::RecycledBytes,
             _response_pool: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             self.started.fetch_add(1, Ordering::SeqCst);
@@ -2557,11 +2587,11 @@ async fn unregister_cancels_request_waiting_for_server_execution_slot() {
     }
 
     impl CrmCallback for BlockingCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             route_name: &str,
             _: u16,
-            _request: Vec<u8>,
+            _request: crate::RecycledBytes,
             _response_pool: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             if route_name == "grid_a" {
@@ -2662,11 +2692,11 @@ async fn connection_close_cancels_request_waiting_for_server_execution_slot() {
     }
 
     impl CrmCallback for BlockingCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             route_name: &str,
             _: u16,
-            _request: Vec<u8>,
+            _request: crate::RecycledBytes,
             _response_pool: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             if route_name == "grid_a" {
@@ -2891,11 +2921,11 @@ async fn inline_dispatch_rejects_when_server_pending_capacity_is_exhausted() {
     }
 
     impl CrmCallback for BlockingCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            _request: Vec<u8>,
+            _request: crate::RecycledBytes,
             _response_pool: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             self.started.fetch_add(1, Ordering::SeqCst);
@@ -3300,15 +3330,15 @@ struct EchoRequestBytes {
 }
 
 impl CrmCallback for EchoRequestBytes {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        request: Vec<u8>,
+        request: crate::RecycledBytes,
         _response_pool: Arc<crate::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(ResponseMeta::Inline(request))
+        Ok(ResponseMeta::Inline(request.into_vec()))
     }
 }
 
@@ -3894,14 +3924,14 @@ async fn raw_buddy_request_releases_before_blocked_callback_completes() {
         }
     }
     impl CrmCallback for BlockingEcho {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            request: Vec<u8>,
+            request: crate::RecycledBytes,
             _: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
-            assert_eq!(request, b"copied before callback");
+            assert_eq!(request.as_ref(), b"copied before callback");
             if let Some(started) = self.started.lock().unwrap().take() {
                 let _ = started.send(());
             }
@@ -4609,11 +4639,11 @@ async fn forced_chunked_100_mib_request_succeeds_above_inflight_chunk_limit() {
 
     struct VerifyLargeRequest;
     impl CrmCallback for VerifyLargeRequest {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            request: Vec<u8>,
+            request: crate::RecycledBytes,
             _: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             let data = request;
@@ -4728,15 +4758,15 @@ async fn complete_unary_precedes_incomplete_upload_on_same_connection() {
 
     struct RecordOrder(Arc<Mutex<Vec<u16>>>);
     impl CrmCallback for RecordOrder {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             method_idx: u16,
-            request: Vec<u8>,
+            request: crate::RecycledBytes,
             _: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             self.0.lock().unwrap().push(method_idx);
-            Ok(ResponseMeta::Inline(request))
+            Ok(ResponseMeta::Inline(request.into_vec()))
         }
     }
 
@@ -6137,7 +6167,7 @@ fn server_budget_observer_outlives_the_server_and_tracks_retained_charges() {
         },
     );
     let observer = server.domain_budget().observe();
-    let pool = server.response_pool_arc();
+    let pool = server.response_pool_for_test();
     let handle = pool.inner.write().alloc_shm_handle(4096).unwrap();
     assert!(handle.is_dedicated());
     let charged = observer.snapshot().memory.used_bytes;
@@ -6350,11 +6380,11 @@ impl ShutdownReplyFixture {
             fail: bool,
         }
         impl CrmCallback for Callback {
-            fn invoke(
+            fn invoke_recycled(
                 &self,
                 _: &str,
                 _: u16,
-                _: Vec<u8>,
+                _: crate::RecycledBytes,
                 _: Arc<crate::ResponsePool>,
             ) -> Result<ResponseMeta, CrmError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
@@ -6795,16 +6825,16 @@ async fn saturated_writer_preserves_business_errors_capacity_replies_and_other_c
     const BYTES: usize = c2_config::CHUNK_SIZE as usize;
     struct Replies(Arc<AtomicUsize>);
     impl CrmCallback for Replies {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             method: u16,
-            _: Vec<u8>,
+            _: crate::RecycledBytes,
             _: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             if method == 1 {
-                Err(CrmError::UserError(error_wire(
+                Err(CrmError::UserError(C2Error::new(
                     ErrorCode::ResourceFunctionExecuting,
                     "business failed",
                 )))
@@ -7944,11 +7974,11 @@ async fn stale_input_refusal_cannot_end_a_resource_that_entered_after_the_check(
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl CrmCallback for Callback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            _: Vec<u8>,
+            _: crate::RecycledBytes,
             _: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -8062,19 +8092,19 @@ async fn incomplete_call_end_preserves_running_queued_calls_and_releases() {
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl CrmCallback for Callback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            data: Vec<u8>,
+            data: crate::RecycledBytes,
             _: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if data == b"executing" {
+            if data.as_ref() == b"executing" {
                 let _ = self.entered.lock().unwrap().take().unwrap().send(());
                 let _ = self.resume.lock().unwrap().recv();
             }
-            Ok(ResponseMeta::Inline(data))
+            Ok(ResponseMeta::Inline(data.into_vec()))
         }
     }
     let config = ServerIpcConfig::default();
@@ -8481,7 +8511,7 @@ async fn slow_response_encoding_does_not_block_the_readers_release() {
         .unwrap();
     let (_, _, response) = read_reply_frame(&mut peer).await;
     let (owner, _) = c2_wire::buddy::decode_buddy_payload(&response[2..]).unwrap();
-    let pool = server.response_pool_arc();
+    let pool = server.response_pool_for_test();
     let (entered_tx, entered) = tokio::sync::oneshot::channel();
     let (resume, resume_rx) = std::sync::mpsc::channel();
     let image = pool.clone();

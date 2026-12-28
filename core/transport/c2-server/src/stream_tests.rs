@@ -384,11 +384,11 @@ fn peer_end_prevents_a_step_already_queued_to_the_blocking_pool() {
 struct CounterCallback(Arc<Observed>);
 
 impl CrmCallback for CounterCallback {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        _: Vec<u8>,
+        _: crate::RecycledBytes,
         _: Arc<crate::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         self.0.entries.fetch_add(1, Ordering::SeqCst);
@@ -403,12 +403,11 @@ impl CrmCallback for CounterCallback {
 }
 
 impl CrmStreamCallback for CounterCallback {
-    fn open_stream(
+    fn open_stream_recycled(
         &self,
         _: &str,
         _: u16,
-        request: Vec<u8>,
-        _: Arc<crate::ResponsePool>,
+        request: crate::RecycledBytes,
     ) -> Result<Box<dyn CrmStream>, CrmError> {
         self.0.entries.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(CounterStream {

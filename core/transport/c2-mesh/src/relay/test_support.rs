@@ -31,11 +31,11 @@ pub(crate) const TEST_SIGNATURE_HASH: &str =
     "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
 impl CrmCallback for Echo {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _route_name: &str,
         _method_idx: u16,
-        _request: Vec<u8>,
+        _request: c2_server::RecycledBytes,
         _response_pool: Arc<c2_server::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         Ok(ResponseMeta::Inline(b"echo".to_vec()))

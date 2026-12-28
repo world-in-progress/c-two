@@ -28,23 +28,22 @@ async fn check_shm_item_copy(cancel_during_copy: bool) {
     struct StreamCallback(std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>);
     struct OneItem(std::sync::mpsc::Receiver<()>, bool);
     impl CrmCallback for StreamCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _: &str,
             _: u16,
-            _: Vec<u8>,
+            _: c2_server::RecycledBytes,
             _: Arc<c2_server::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             Ok(ResponseMeta::Inline(b"pong".to_vec()))
         }
     }
     impl CrmStreamCallback for StreamCallback {
-        fn open_stream(
+        fn open_stream_recycled(
             &self,
             _: &str,
             _: u16,
-            _: Vec<u8>,
-            _: Arc<c2_server::ResponsePool>,
+            _: c2_server::RecycledBytes,
         ) -> Result<Box<dyn CrmStream>, CrmError> {
             Ok(Box::new(OneItem(
                 self.0.lock().unwrap().take().unwrap(),

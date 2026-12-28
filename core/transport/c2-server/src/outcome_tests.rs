@@ -37,11 +37,11 @@ struct GatedCallback {
 }
 
 impl CrmCallback for GatedCallback {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _route: &str,
         _method: u16,
-        request: Vec<u8>,
+        request: crate::RecycledBytes,
         _pool: Arc<crate::ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         self.entries.fetch_add(1, Ordering::SeqCst);
@@ -52,7 +52,7 @@ impl CrmCallback for GatedCallback {
             let _ = release.blocking_recv();
         }
         drop(release);
-        assert_ne!(request, b"panic", "gated callback panic");
+        assert_ne!(request.as_ref(), b"panic", "gated callback panic");
         Ok(ResponseMeta::Inline(self.response.clone()))
     }
 }

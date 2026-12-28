@@ -21,8 +21,8 @@ use crate::scheduler::{
 /// Error from CRM method invocation
 #[derive(Debug)]
 pub enum CrmError {
-    /// CRM method raised a user-visible error (serialized error bytes)
-    UserError(Vec<u8>),
+    /// CRM method raised a user-visible error
+    UserError(c2_error::C2Error),
     /// Internal error (method not found, type mismatch, etc.)
     InternalError(String),
 }
@@ -30,7 +30,7 @@ pub enum CrmError {
 impl std::fmt::Display for CrmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CrmError::UserError(bytes) => write!(f, "CrmUserError({} bytes)", bytes.len()),
+            CrmError::UserError(error) => write!(f, "CrmUserError: {error}"),
             CrmError::InternalError(msg) => write!(f, "CrmInternalError: {}", msg),
         }
     }
@@ -40,7 +40,7 @@ impl std::error::Error for CrmError {}
 
 /// Metadata describing how the CRM callback produced its response.
 ///
-/// Returned by `CrmCallback::invoke()`. The server reads these coordinates
+/// Returned by `CrmCallback::invoke_recycled`. The server reads these coordinates
 /// or owned bytes to build the reply frame. For language bindings, large
 /// buffer-like outputs should be prepared through Rust response helpers before
 /// falling back to owned inline bytes.
@@ -304,23 +304,13 @@ impl std::fmt::Debug for RequestData {
 /// Uses owned bytes and pure Rust response metadata in the trait
 /// interface; language bindings handle conversion at the boundary.
 pub trait CrmCallback: Send + Sync + 'static {
-    fn invoke(
-        &self,
-        route_name: &str,
-        method_idx: u16,
-        request: Vec<u8>,
-        response_pool: Arc<crate::ResponsePool>,
-    ) -> Result<ResponseMeta, CrmError>;
-
     fn invoke_recycled(
         &self,
         route_name: &str,
         method_idx: u16,
         request: RecycledBytes,
         response_pool: Arc<crate::ResponsePool>,
-    ) -> Result<ResponseMeta, CrmError> {
-        self.invoke(route_name, method_idx, request.into_vec(), response_pool)
-    }
+    ) -> Result<ResponseMeta, CrmError>;
 }
 
 /// One server stream's resource state, advanced only while holding its route permit.
@@ -352,39 +342,17 @@ impl CrmStreamItem for Vec<u8> {
 }
 
 pub trait CrmStreamCallback: CrmCallback {
-    fn open_stream(
-        &self,
-        route_name: &str,
-        method_idx: u16,
-        request: Vec<u8>,
-        response_pool: Arc<crate::ResponsePool>,
-    ) -> Result<Box<dyn CrmStream>, CrmError>;
-
     fn open_stream_recycled(
         &self,
         route_name: &str,
         method_idx: u16,
         request: RecycledBytes,
-        response_pool: Arc<crate::ResponsePool>,
-    ) -> Result<Box<dyn CrmStream>, CrmError> {
-        self.open_stream(route_name, method_idx, request.into_vec(), response_pool)
-    }
+    ) -> Result<Box<dyn CrmStream>, CrmError>;
 }
 
 struct StreamUnaryCallback(Arc<dyn CrmStreamCallback>);
 
 impl CrmCallback for StreamUnaryCallback {
-    fn invoke(
-        &self,
-        route_name: &str,
-        method_idx: u16,
-        request: Vec<u8>,
-        response_pool: Arc<crate::ResponsePool>,
-    ) -> Result<ResponseMeta, CrmError> {
-        self.0
-            .invoke(route_name, method_idx, request, response_pool)
-    }
-
     fn invoke_recycled(
         &self,
         route_name: &str,
@@ -702,11 +670,11 @@ mod tests {
     struct MockCallback;
 
     impl CrmCallback for MockCallback {
-        fn invoke(
+        fn invoke_recycled(
             &self,
             _route: &str,
             _method_idx: u16,
-            _request: Vec<u8>,
+            _request: crate::RecycledBytes,
             _response_pool: Arc<crate::ResponsePool>,
         ) -> Result<ResponseMeta, CrmError> {
             Ok(ResponseMeta::Inline(b"echo".to_vec()))
@@ -1022,7 +990,7 @@ mod tests {
         ));
         let result = route
             .callback
-            .invoke("grid", 0, b"test".to_vec(), pool.clone())
+            .invoke_recycled("grid", 0, b"test".to_vec().into(), pool.clone())
             .unwrap();
         assert!(matches!(result, ResponseMeta::Inline(ref v) if v == b"echo"));
     }
@@ -1116,8 +1084,11 @@ mod tests {
 
     #[test]
     fn crm_error_display() {
-        let user_err = CrmError::UserError(vec![1, 2, 3]);
-        assert_eq!(format!("{}", user_err), "CrmUserError(3 bytes)");
+        let user_err = CrmError::UserError(c2_error::C2Error::new(
+            c2_error::ErrorCode::ResourceFunctionExecuting,
+            "resource error",
+        ));
+        assert!(user_err.to_string().contains("resource error"));
 
         let internal_err = CrmError::InternalError("not found".into());
         assert_eq!(format!("{}", internal_err), "CrmInternalError: not found");
@@ -1127,11 +1098,11 @@ mod tests {
     fn mock_callback_error() {
         struct FailCallback;
         impl CrmCallback for FailCallback {
-            fn invoke(
+            fn invoke_recycled(
                 &self,
                 _route: &str,
                 _method_idx: u16,
-                _request: Vec<u8>,
+                _request: crate::RecycledBytes,
                 _response_pool: Arc<crate::ResponsePool>,
             ) -> Result<ResponseMeta, CrmError> {
                 Err(CrmError::InternalError("method not found".into()))
@@ -1142,7 +1113,9 @@ mod tests {
             MemPool::new(PoolConfig::default()).unwrap(),
         ));
         let cb: Arc<dyn CrmCallback> = Arc::new(FailCallback);
-        let err = cb.invoke("grid", 99, b"test".to_vec(), pool).unwrap_err();
+        let err = cb
+            .invoke_recycled("grid", 99, b"test".to_vec().into(), pool)
+            .unwrap_err();
         assert!(matches!(err, CrmError::InternalError(_)));
     }
 }

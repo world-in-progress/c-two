@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "Tokio-based local server for C-Two IPC transport"
 
+[features]
+test-support = []
+
 [dependencies]
 c2-config = { version = "0.1.0", path = "../../foundation/c2-config" }
 c2-error = { version = "0.1.0", path = "../../foundation/c2-error" }

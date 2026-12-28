@@ -40,7 +40,7 @@ async fn connected_peer_without_release_keeps_original_loan_past_maintenance_and
     };
     let mut harness = Harness::start(observed, config, CAP_SHM_RESPONSE).await;
     let first = loan_one_item(&mut harness, 1).await;
-    let pool = harness.server.response_pool_arc();
+    let pool = harness.server.response_pool_for_test();
     let conn = harness
         .server
         .active_connection(harness.server.active_connection_ids()[0])

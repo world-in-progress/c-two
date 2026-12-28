@@ -98,11 +98,11 @@ struct FailingWriteStream {
 struct FailingWriteItem;
 
 impl CrmCallback for FailingWriteCallback {
-    fn invoke(
+    fn invoke_recycled(
         &self,
         _: &str,
         _: u16,
-        _: Vec<u8>,
+        _: c2_server::RecycledBytes,
         _: Arc<ResponsePool>,
     ) -> Result<ResponseMeta, CrmError> {
         Ok(ResponseMeta::Inline(b"pong".to_vec()))
@@ -110,12 +110,11 @@ impl CrmCallback for FailingWriteCallback {
 }
 
 impl CrmStreamCallback for FailingWriteCallback {
-    fn open_stream(
+    fn open_stream_recycled(
         &self,
         _: &str,
         _: u16,
-        _: Vec<u8>,
-        _: Arc<ResponsePool>,
+        _: c2_server::RecycledBytes,
     ) -> Result<Box<dyn CrmStream>, CrmError> {
         Ok(Box::new(FailingWriteStream { yielded: 0 }))
     }
@@ -285,8 +284,7 @@ async fn whole_shm_item_larger_than_copy_window_releases_after_last_chunk() {
         ForwardRecord::ItemBegin { total_bytes: 32768 }
     ));
     fixture.unary().await; // Shared connection remains readable while B is held by the caller.
-    let pool = fixture.server.response_pool_arc();
-    assert_eq!(pool.read().stats().alloc_count, 0);
+    assert_eq!(fixture.server.response_pool_stats().alloc_count, 0);
     let mut output = Vec::new();
     for index in 0..8 {
         let chunk = tokio::time::timeout(
@@ -302,7 +300,7 @@ async fn whole_shm_item_larger_than_copy_window_releases_after_last_chunk() {
         // connection, and does not itself allocate response SHM.
         fixture.unary().await;
         assert_eq!(
-            pool.read().stats().alloc_count,
+            fixture.server.response_pool_stats().alloc_count,
             u32::from(index < 7),
             "the original whole-item loan must end only after its last copy"
         );
@@ -367,8 +365,7 @@ async fn consumer_cancel_mid_item_keeps_shared_unary_alive() {
         .unwrap()
         .unwrap();
     assert_eq!(part.as_ref(), &[0; 8]);
-    let pool = fixture.server.response_pool_arc();
-    assert_eq!(pool.read().stats().alloc_count, 1);
+    assert_eq!(fixture.server.response_pool_stats().alloc_count, 1);
     let part = Arc::new(part);
     let last_reader = part.clone();
     response
@@ -382,7 +379,7 @@ async fn consumer_cancel_mid_item_keeps_shared_unary_alive() {
         .unwrap();
     assert_eq!(end.status, CallStatus::Failed);
     assert_eq!(end.error.unwrap().code, ErrorCode::CallCancelled);
-    assert_eq!(pool.read().stats().alloc_count, 0);
+    assert_eq!(fixture.server.response_pool_stats().alloc_count, 0);
     assert_eq!(last_reader.as_ref().as_ref(), &[0; 8]);
     drop(part);
     assert_eq!(budget.snapshot().memory.used_bytes, 8);

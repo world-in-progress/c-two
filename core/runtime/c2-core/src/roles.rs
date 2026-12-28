@@ -14,23 +14,12 @@
 use std::sync::Arc;
 
 use c2_config::{
-    ConfigField, ConfigResolver, ConfigSources, DomainLimits, DomainLimitsOverrides,
-    DomainLimitsPatch, EnvCatalog, ResolvedServerConfig, ServerConfigOverrides, ServerConfigPatch,
-    ServerIpcConfig,
+    ConfigField, ConfigResolver, DomainLimits, DomainLimitsOverrides, DomainLimitsPatch,
+    EnvCatalog, ResolvedServerConfig, ServerConfigOverrides, ServerConfigPatch, ServerIpcConfig,
 };
 use c2_mem::{DomainBudget, DomainObserverWeak, DomainSnapshot};
 
 use crate::{AdmissionHook, LifecycleError};
-
-fn load_catalog(inherit_env: bool) -> Result<EnvCatalog, LifecycleError> {
-    let sources = if inherit_env {
-        ConfigSources::from_process()
-    } else {
-        ConfigSources::empty()
-    };
-    EnvCatalog::load(sources)
-        .map_err(|error| LifecycleError::Configuration(error.to_string()))
-}
 
 fn config_error(error: c2_config::ConfigError) -> LifecycleError {
     LifecycleError::Configuration(error.to_string())
@@ -47,7 +36,6 @@ pub(crate) struct RoleDomainStats {
 #[derive(Debug)]
 pub(crate) struct RoleDomain {
     overrides: DomainLimitsOverrides,
-    inherit_env: bool,
     /// Catalog captured at freeze; later idempotence comparisons resolve
     /// against this snapshot instead of re-reading the environment.
     catalog: Option<EnvCatalog>,
@@ -64,25 +52,13 @@ impl Default for RoleDomain {
 
 impl RoleDomain {
     pub(crate) fn new(overrides: DomainLimitsOverrides) -> Self {
-        Self::new_with_inherit_env(overrides, true)
-    }
-
-    pub(crate) fn new_with_inherit_env(
-        overrides: DomainLimitsOverrides,
-        inherit_env: bool,
-    ) -> Self {
         Self {
             overrides,
-            inherit_env,
             catalog: None,
             limits: None,
             budget: None,
             generation: 0,
         }
-    }
-
-    pub(crate) fn inherit_env(&self) -> bool {
-        self.inherit_env
     }
 
     pub(crate) fn frozen(&self) -> bool {
@@ -111,7 +87,11 @@ impl RoleDomain {
     /// catalog: a fully identical effective configuration is an idempotent
     /// success (the accepted overrides are still recorded), any difference is
     /// `LifecycleError::ConfigFrozen`.
-    pub(crate) fn update(&mut self, patch: DomainLimitsPatch) -> Result<(), LifecycleError> {
+    pub(crate) fn update_with_catalog(
+        &mut self,
+        patch: DomainLimitsPatch,
+        catalog: Option<Result<EnvCatalog, LifecycleError>>,
+    ) -> Result<(), LifecycleError> {
         let candidate = self.overrides.patched(patch);
         if let (Some(catalog), Some(limits)) = (self.catalog.as_ref(), self.limits) {
             let resolved =
@@ -124,7 +104,7 @@ impl RoleDomain {
         }
         // Pre-freeze validation resolves the complete candidate truthfully
         // against the role's configured sources; nothing is frozen yet.
-        let catalog = load_catalog(self.inherit_env)?;
+        let catalog = catalog.expect("unfrozen role requires a loaded catalog")?;
         ConfigResolver::resolve_domain_limits(&candidate, &catalog).map_err(config_error)?;
         self.overrides = candidate;
         Ok(())
@@ -138,16 +118,6 @@ impl RoleDomain {
         self.limits = Some(limits);
         self.budget = Some(budget.clone());
         budget
-    }
-
-    /// Freeze the client role: capture the catalog once, resolve once, mint
-    /// the budget. An already frozen role returns its budget unchanged.
-    pub(crate) fn freeze(&mut self) -> Result<DomainBudget, LifecycleError> {
-        if let Some(budget) = &self.budget {
-            return Ok(budget.clone());
-        }
-        let catalog = load_catalog(self.inherit_env)?;
-        self.freeze_with_catalog(catalog)
     }
 
     pub(crate) fn freeze_with_catalog(
@@ -265,17 +235,9 @@ pub(crate) struct ServerRole {
 }
 
 impl ServerRole {
-    #[allow(dead_code)]
     pub(crate) fn new(server_overrides: ServerConfigOverrides) -> Self {
-        Self::new_with_inherit_env(server_overrides, true)
-    }
-
-    pub(crate) fn new_with_inherit_env(
-        server_overrides: ServerConfigOverrides,
-        inherit_env: bool,
-    ) -> Self {
         Self {
-            domain: RoleDomain::new_with_inherit_env(server_overrides.domain_limits, inherit_env),
+            domain: RoleDomain::new(server_overrides.domain_limits),
             server_overrides,
             resolved: None,
             host_settings: None,
@@ -369,7 +331,11 @@ impl ServerRole {
     /// candidate resolves atomically; once frozen it resolves against the
     /// captured catalog, where identical effective values (auto identity
     /// aligned) stay idempotent and any difference is `ConfigFrozen`.
-    pub(crate) fn update(&mut self, patch: ServerConfigPatch) -> Result<(), LifecycleError> {
+    pub(crate) fn update_with_catalog(
+        &mut self,
+        patch: ServerConfigPatch,
+        catalog: Option<Result<EnvCatalog, LifecycleError>>,
+    ) -> Result<(), LifecycleError> {
         let candidate = self.server_overrides.clone().patched(patch);
         if let Some(frozen) = &self.resolved {
             let catalog = self
@@ -385,7 +351,7 @@ impl ServerRole {
             self.domain.adopt_overrides(limits);
             return Ok(());
         }
-        let catalog = load_catalog(self.domain.inherit_env())?;
+        let catalog = catalog.expect("unfrozen role requires a loaded catalog")?;
         Self::resolve(&candidate, &catalog)?;
         let limits = candidate.domain_limits;
         self.server_overrides = candidate;
@@ -398,9 +364,10 @@ impl ServerRole {
     /// the start idempotently only when the candidate's complete effective
     /// configuration (auto identity aligned) equals the frozen one; the
     /// budget is reused with its real in-flight accounting intact.
-    pub(crate) fn start(
+    pub(crate) fn start_with_catalog(
         &mut self,
         patch: ServerConfigPatch,
+        catalog: Option<Result<EnvCatalog, LifecycleError>>,
         auto_identity: impl FnOnce() -> String,
         settings: impl FnOnce(
             &EnvCatalog,
@@ -432,7 +399,7 @@ impl ServerRole {
                 restart: true,
             });
         }
-        let catalog = load_catalog(self.domain.inherit_env())?;
+        let catalog = catalog.expect("unfrozen role requires a loaded catalog")?;
         let mut resolved = Self::resolve(&candidate, &catalog)?;
         let host_settings = settings(&catalog, None)?;
         self.auto_identity = resolved.server_id.is_none();
@@ -541,7 +508,7 @@ mod tests {
 
     #[test]
     fn frozen_domain_inherits_from_captured_catalog_and_rejects_partial_updates() {
-        let catalog = EnvCatalog::load(ConfigSources {
+        let catalog = EnvCatalog::load(c2_config::ConfigSources {
             env_file: EnvFilePolicy::Disabled,
             process_env: EnvMap::from([
                 ("C2_MEMORY_BUDGET_BYTES".into(), "12345".into()),
@@ -560,11 +527,14 @@ mod tests {
         let charge = budget.try_reserve_memory(16).unwrap();
         let before = budget.snapshot();
 
-        role.update(DomainLimitsPatch {
-            memory_budget_bytes: ConfigField::Inherit,
-            file_spill_budget_bytes: ConfigField::Set(6789),
-            max_outstanding_calls: ConfigField::Keep,
-        })
+        role.update_with_catalog(
+            DomainLimitsPatch {
+                memory_budget_bytes: ConfigField::Inherit,
+                file_spill_budget_bytes: ConfigField::Set(6789),
+                max_outstanding_calls: ConfigField::Keep,
+            },
+            None,
+        )
         .unwrap();
 
         let accepted = DomainLimitsOverrides {
@@ -576,18 +546,24 @@ mod tests {
         assert_eq!(role.stats().snapshot, Some(before));
 
         assert_eq!(
-            role.update(DomainLimitsPatch {
-                max_outstanding_calls: ConfigField::Inherit,
-                ..Default::default()
-            }),
+            role.update_with_catalog(
+                DomainLimitsPatch {
+                    max_outstanding_calls: ConfigField::Inherit,
+                    ..Default::default()
+                },
+                None
+            ),
             Err(LifecycleError::ConfigFrozen)
         );
         assert!(matches!(
-            role.update(DomainLimitsPatch {
-                memory_budget_bytes: ConfigField::Set(0),
-                file_spill_budget_bytes: ConfigField::Inherit,
-                max_outstanding_calls: ConfigField::Keep,
-            }),
+            role.update_with_catalog(
+                DomainLimitsPatch {
+                    memory_budget_bytes: ConfigField::Set(0),
+                    file_spill_budget_bytes: ConfigField::Inherit,
+                    max_outstanding_calls: ConfigField::Keep,
+                },
+                None
+            ),
             Err(LifecycleError::Configuration(_))
         ));
         assert_eq!(*role.overrides(), accepted);
