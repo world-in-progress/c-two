@@ -70,7 +70,6 @@ fn register(
     host.register(
         ServiceDefinition::new(
             &release,
-            release.reference(),
             route,
             [
                 MethodDefinition {

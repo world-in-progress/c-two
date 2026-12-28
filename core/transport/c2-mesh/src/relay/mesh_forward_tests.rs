@@ -48,14 +48,15 @@ impl CrmCallback for Echo {
 }
 
 fn expected() -> ExpectedRouteContract {
-    ExpectedRouteContract {
-        route_name: "grid".into(),
-        crm_ns: "test.echo".into(),
-        crm_name: "Echo".into(),
-        crm_ver: "0.1.0".into(),
-        abi_hash: TEST_ABI_HASH.into(),
-        signature_hash: TEST_SIGNATURE_HASH.into(),
-    }
+    ExpectedRouteContract::new(
+        "grid",
+        "test.echo",
+        "Echo",
+        "0.1.0",
+        TEST_ABI_HASH,
+        TEST_SIGNATURE_HASH,
+    )
+    .unwrap()
 }
 
 fn contract_headers(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {

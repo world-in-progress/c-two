@@ -397,15 +397,12 @@ def _build_stream_wrapper(func, input_binding, output_binding):
             if bound.kwargs:
                 raise TypeError('stream methods cannot transport keyword-only arguments')
             values = bound.args[1:]
+        from ..transport.client.proxy import CRMProxy, _LocalRouteClosed
+
         client = self.client
-        if _c2_follow_budget is not None:
-            client = client.resolve_for_call(_c2_follow_budget)
-        else:
-            following = getattr(client, '_following_local', None)
-            if following is not None:
-                target = following.target
-                if target is not None:
-                    client = client.snapshot_followed_target(target)
+        if not isinstance(client, CRMProxy):
+            raise TypeError('CRM calls require a connected CRM instance')
+        client = client._target_for_dispatch(_c2_follow_budget)
         budget = _c2_follow_budget
         if client.supports_direct_call:
             try:
@@ -418,7 +415,6 @@ def _build_stream_wrapper(func, input_binding, output_binding):
                         raise _client_input_error(exc) from exc
                 native = client.open_direct_stream(method_name, direct_values, output=output_binding)
             except Exception as exc:
-                from ..transport.client.proxy import _LocalRouteClosed
                 if not issubclass(type(exc), _LocalRouteClosed):
                     raise
                 if budget is None:
@@ -449,9 +445,7 @@ def _build_stream_wrapper(func, input_binding, output_binding):
                     raise _client_input_error(exc) from exc
                 dispatched = True
                 release_view_in_native = (
-                    fastdb_input
-                    and isinstance(data, memoryview)
-                    and getattr(prepared, '_supports_release_input', False)
+                    fastdb_input and isinstance(data, memoryview)
                 )
                 try:
                     if release_view_in_native:

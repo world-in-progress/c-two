@@ -108,7 +108,7 @@ pub struct ContractClient {
 
 impl ContractClient {
     pub fn new(client: c_two::Client) -> Result<Self, c_two::Error> {
-        let expected = expected_route(client.expected_route().route_name.clone())?;
+        let expected = expected_route(client.expected_route().route_name())?;
         if client.expected_route() != &expected {
             return Err(c_two::contract::ContractError::InvalidDescriptor {
                 path: "$.client.expected_route".to_string(),
@@ -231,7 +231,6 @@ pub fn service_definition<S: Service>(
     service: S,
 ) -> Result<c_two::ServiceDefinition, c_two::Error> {
     let release = contract_release()?;
-    let release_ref = release.reference();
     let methods = METHODS
         .iter()
         .map(|method| -> Result<c_two::generated::MethodDefinition, c_two::Error> {
@@ -260,7 +259,6 @@ pub fn service_definition<S: Service>(
     });
     output.push_str(
         r#"        &release,
-        release_ref,
         route_name,
         methods,
         std::sync::Arc::new(ServiceAdapter { service }),
@@ -721,22 +719,12 @@ fn render_rust_payload_adapters(output: &mut String, method: &TargetMethod<'_>) 
              \x20           error,\n\
              \x20       )\n\
              \x20   }})?;\n\
-             \x20   let input = c_two::generated::open_borrowed(&spec, bytes).map_err(|error| {{\n\
+             \x20   c_two::generated::open_borrowed(&spec, bytes).map_err(|error| {{\n\
              \x20       c_two::generated::fastdb_adapter_error(\n\
              \x20           c_two::generated::AdapterFailurePhase::ResourceInputFromBuffer,\n\
              \x20           error,\n\
              \x20       )\n\
-             \x20   }})?;\n\
-             \x20   input\n\
-             \x20       .payload()\n\
-             \x20       .require_spec_sha256(&payload_{digest}::PAYLOAD_SHA256_BYTES)\n\
-             \x20       .map_err(|error| {{\n\
-             \x20           c_two::generated::fastdb_adapter_error(\n\
-             \x20               c_two::generated::AdapterFailurePhase::ResourceInputDeserializing,\n\
-             \x20               error,\n\
-             \x20           )\n\
-             \x20       }})?;\n\
-             \x20   Ok(input)\n\
+             \x20   }})\n\
              }}\n\n"
         ));
     } else {
@@ -769,21 +757,12 @@ fn render_rust_payload_adapters(output: &mut String, method: &TargetMethod<'_>) 
              \x20           error,\n\
              \x20       ))\n\
              \x20   }})?;\n\
-             \x20   let payload = c_two::generated::open_owned(&spec, bytes).map_err(|error| {{\n\
+             \x20   c_two::generated::open_owned(&spec, bytes).map_err(|error| {{\n\
              \x20       c_two::Error::Semantic(c_two::generated::fastdb_adapter_error(\n\
              \x20           c_two::generated::AdapterFailurePhase::ClientOutputFromBuffer,\n\
              \x20           error,\n\
              \x20       ))\n\
-             \x20   }})?;\n\
-             \x20   payload\n\
-             \x20       .require_spec_sha256(&payload_{digest}::PAYLOAD_SHA256_BYTES)\n\
-             \x20       .map_err(|error| {{\n\
-             \x20           c_two::Error::Semantic(c_two::generated::fastdb_adapter_error(\n\
-             \x20               c_two::generated::AdapterFailurePhase::ClientOutputDeserializing,\n\
-             \x20               error,\n\
-             \x20           ))\n\
-             \x20       }})?;\n\
-             \x20   Ok(payload)\n\
+             \x20   }})\n\
              }}\n\n\
              pub fn decode_{symbol}_output_held(\n\
              \x20   response: c_two::generated::HeldResponse,\n\
@@ -794,29 +773,12 @@ fn render_rust_payload_adapters(output: &mut String, method: &TargetMethod<'_>) 
              \x20           error,\n\
              \x20       ))\n\
              \x20   }})?;\n\
-             \x20   let mut held = c_two::generated::open_held(&spec, response).map_err(|error| {{\n\
+             \x20   c_two::generated::open_held(&spec, response).map_err(|error| {{\n\
              \x20       c_two::Error::Semantic(c_two::generated::fastdb_adapter_error(\n\
              \x20           c_two::generated::AdapterFailurePhase::ClientOutputFromBuffer,\n\
              \x20           error,\n\
              \x20       ))\n\
-             \x20   }})?;\n\
-             \x20   let Some(payload) = held.value() else {{\n\
-             \x20       return Err(c_two::contract::ContractError::InvalidDescriptor {{\n\
-             \x20           path: \"$.held\".to_string(),\n\
-             \x20           message: \"new held payload was already released\".to_string(),\n\
-             \x20       }}.into());\n\
-             \x20   }};\n\
-             \x20   if let Err(error) =\n\
-             \x20       payload.require_spec_sha256(&payload_{digest}::PAYLOAD_SHA256_BYTES)\n\
-             \x20   {{\n\
-             \x20       let semantic = c_two::generated::fastdb_adapter_error(\n\
-             \x20           c_two::generated::AdapterFailurePhase::ClientOutputDeserializing,\n\
-             \x20           error,\n\
-             \x20       );\n\
-             \x20       c_two::generated::release_held_after_error(&mut held);\n\
-             \x20       return Err(c_two::Error::Semantic(semantic));\n\
-             \x20   }}\n\
-             \x20   Ok(held)\n\
+             \x20   }})\n\
              }}\n\n\
              fn encode_{symbol}_output(\n\
              \x20   payload: &fastdb::Payload,\n\
@@ -998,21 +960,12 @@ fn render_rust_topic_payload_adapters(output: &mut String, topic: &TargetTopic<'
          \x20           error,\n\
          \x20       ))\n\
          \x20   }})?;\n\
-         \x20   let payload = c_two::generated::open_owned(&spec, bytes).map_err(|error| {{\n\
+         \x20   c_two::generated::open_owned(&spec, bytes).map_err(|error| {{\n\
          \x20       c_two::Error::Semantic(c_two::generated::fastdb_adapter_error(\n\
          \x20           c_two::generated::AdapterFailurePhase::ClientOutputFromBuffer,\n\
          \x20           error,\n\
          \x20       ))\n\
-         \x20   }})?;\n\
-         \x20   payload\n\
-         \x20       .require_spec_sha256(&payload_{digest}::PAYLOAD_SHA256_BYTES)\n\
-         \x20       .map_err(|error| {{\n\
-         \x20           c_two::Error::Semantic(c_two::generated::fastdb_adapter_error(\n\
-         \x20               c_two::generated::AdapterFailurePhase::ClientOutputDeserializing,\n\
-         \x20               error,\n\
-         \x20           ))\n\
-         \x20       }})?;\n\
-         \x20   Ok(payload)\n\
+         \x20   }})\n\
          }}\n\n\
          pub fn decode_{symbol}_value_held(\n\
          \x20   response: c_two::generated::HeldResponse,\n\
@@ -1023,29 +976,12 @@ fn render_rust_topic_payload_adapters(output: &mut String, topic: &TargetTopic<'
          \x20           error,\n\
          \x20       ))\n\
          \x20   }})?;\n\
-         \x20   let mut held = c_two::generated::open_held(&spec, response).map_err(|error| {{\n\
+         \x20   c_two::generated::open_held(&spec, response).map_err(|error| {{\n\
          \x20       c_two::Error::Semantic(c_two::generated::fastdb_adapter_error(\n\
          \x20           c_two::generated::AdapterFailurePhase::ClientOutputFromBuffer,\n\
          \x20           error,\n\
          \x20       ))\n\
-         \x20   }})?;\n\
-         \x20   let Some(payload) = held.value() else {{\n\
-         \x20       return Err(c_two::contract::ContractError::InvalidDescriptor {{\n\
-         \x20           path: \"$.held\".to_string(),\n\
-         \x20           message: \"new held topic payload was already released\".to_string(),\n\
-         \x20       }}.into());\n\
-         \x20   }};\n\
-         \x20   if let Err(error) =\n\
-         \x20       payload.require_spec_sha256(&payload_{digest}::PAYLOAD_SHA256_BYTES)\n\
-         \x20   {{\n\
-         \x20       let semantic = c_two::generated::fastdb_adapter_error(\n\
-         \x20           c_two::generated::AdapterFailurePhase::ClientOutputDeserializing,\n\
-         \x20           error,\n\
-         \x20       );\n\
-         \x20       c_two::generated::release_held_after_error(&mut held);\n\
-         \x20       return Err(c_two::Error::Semantic(semantic));\n\
-         \x20   }}\n\
-         \x20   Ok(held)\n\
+         \x20   }})\n\
          }}\n\n"
     ));
 }
@@ -1299,17 +1235,6 @@ def _client_input_error(exc: BaseException) -> SerializationError:
         details=_fastdb_cause_details(exc),
         transport_phase=\"pre_dispatch\",
     )
-
-def _release_failed_payload(payload: Any) -> None:
-    try:
-        close = getattr(payload, \"close\", None)
-        if close is not None:
-            close()
-    except BaseException as cleanup_error:
-        try:
-            print(f\"Warning: payload decode cleanup failed: {_safe_error_text(cleanup_error)}\", file=sys.stderr)
-        except BaseException:
-            pass
 
 def _note_cleanup_failure(primary: BaseException, cleanup_error: BaseException) -> None:
     try:
@@ -1565,19 +1490,10 @@ fn render_python_direction(
         } else {
             "_serialization_error(ErrorCode.ResourceOutputSerializing, exc)"
         };
-        // The input decoder runs on the resource side (codes 4/1), the output
-        // decoder on the client side (codes 8/6); opening the buffer view is
-        // from_buffer, verifying the payload spec is deserialize.
-        let (from_buffer_code, deserialize_code) = if direction == "input" {
-            (
-                "ErrorCode.ResourceInputFromBuffer",
-                "ErrorCode.ResourceInputDeserializing",
-            )
+        let from_buffer_code = if direction == "input" {
+            "ErrorCode.ResourceInputFromBuffer"
         } else {
-            (
-                "ErrorCode.ClientOutputFromBuffer",
-                "ErrorCode.ClientOutputDeserializing",
-            )
+            "ErrorCode.ClientOutputFromBuffer"
         };
         output.push_str(&format!(
             "def encode_{symbol}_{direction}(payload: Payload) -> bytes:\n\
@@ -1594,17 +1510,11 @@ fn render_python_direction(
              \x20   try:\n\
              \x20       if len(data) > 268435456:\n\
              \x20           from fastdb4py.payload import OpenOptions\n\
-             \x20           payload = Payload.open_copy(spec, data, OpenOptions(max_total_bytes=len(data)))\n\
+             \x20           return Payload.open_copy(spec, data, OpenOptions(max_total_bytes=len(data)))\n\
              \x20       else:\n\
-             \x20           payload = Payload.open_copy(spec, data)\n\
+             \x20           return Payload.open_copy(spec, data)\n\
              \x20   except BaseException as exc:\n\
-             \x20       raise _serialization_error({from_buffer_code}, exc) from exc\n\
-             \x20   try:\n\
-             \x20       payload.require_spec_sha256(_PAYLOAD_{digest}.PAYLOAD_SHA256_BYTES)\n\
-             \x20   except BaseException as exc:\n\
-             \x20       _release_failed_payload(payload)\n\
-             \x20       raise _serialization_error({deserialize_code}, exc) from exc\n\
-             \x20   return payload\n\n"
+             \x20       raise _serialization_error({from_buffer_code}, exc) from exc\n\n"
         ));
     } else {
         let decode_code = if direction == "input" {
@@ -1627,8 +1537,7 @@ fn render_python_direction(
 
 /// Topic value codecs mirroring `render_python_direction`'s output direction:
 /// publishing serializes a resource output, subscribing deserializes a client
-/// output, and every decoded payload is checked against the contract's
-/// FastDB specification digest.
+/// output using the contract's compiled FastDB specification.
 fn render_python_topic_value(output: &mut String, topic: &TargetTopic<'_>) {
     let symbol = topic_symbol(topic.index, topic.name);
     let digest = topic.output_sha256;
@@ -1647,17 +1556,11 @@ fn render_python_topic_value(output: &mut String, topic: &TargetTopic<'_>) {
          \x20   try:\n\
          \x20       if len(data) > 268435456:\n\
          \x20           from fastdb4py.payload import OpenOptions\n\
-         \x20           payload = Payload.open_copy(spec, data, OpenOptions(max_total_bytes=len(data)))\n\
+         \x20           return Payload.open_copy(spec, data, OpenOptions(max_total_bytes=len(data)))\n\
          \x20       else:\n\
-         \x20           payload = Payload.open_copy(spec, data)\n\
+         \x20           return Payload.open_copy(spec, data)\n\
          \x20   except BaseException as exc:\n\
-         \x20       raise _serialization_error(ErrorCode.ClientOutputFromBuffer, exc) from exc\n\
-         \x20   try:\n\
-         \x20       payload.require_spec_sha256(_PAYLOAD_{digest}.PAYLOAD_SHA256_BYTES)\n\
-         \x20   except BaseException as exc:\n\
-         \x20       _release_failed_payload(payload)\n\
-         \x20       raise _serialization_error(ErrorCode.ClientOutputDeserializing, exc) from exc\n\
-         \x20   return payload\n\n"
+         \x20       raise _serialization_error(ErrorCode.ClientOutputFromBuffer, exc) from exc\n\n"
     ));
 }
 
@@ -2025,17 +1928,9 @@ fn render_typescript_direction(
              \x20 }}\n\
              }}\n\n\
              export function decode_{symbol}_{direction}(data: Uint8Array): Payload {{\n\
-             \x20 let payload: Payload | undefined;\n\
              \x20 try {{\n\
-             \x20   payload = Payload.openCopy(payload_{digest}.compileSpec(), data);\n\
-             \x20   payload.requireSpecSha256(payload_{digest}.payloadSha256());\n\
-             \x20   return payload;\n\
+             \x20   return Payload.openCopy(payload_{digest}.compileSpec(), data);\n\
              \x20 }} catch (error) {{\n\
-             \x20   try {{\n\
-             \x20     payload?.dispose();\n\
-             \x20   }} catch (cleanupError) {{\n\
-             \x20     console.warn(\"Warning: payload decode cleanup failed:\", cleanupError);\n\
-             \x20   }}\n\
              \x20   throw normalizeFastDbPayloadError(error);\n\
              \x20 }}\n\
              }}\n\n"

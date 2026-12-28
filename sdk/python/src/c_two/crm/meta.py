@@ -2,6 +2,7 @@ import enum
 import inspect
 import unicodedata
 from inspect import isfunction
+from types import MemberDescriptorType
 from typing import TypeVar, Type, Callable
 from .transferable import auto_transfer
 
@@ -160,6 +161,14 @@ def _crm_exit(self, exc_type, exc_val, exc_tb):
     return False
 
 
+def _slotted_direction(self):
+    return getattr(self, '_c2_direction', '->')
+
+
+def _set_slotted_direction(self, direction):
+    self._c2_direction = direction
+
+
 def crm(*, namespace: str, version: str):
     """CRM (Core Resource Model) decorator.
 
@@ -207,15 +216,28 @@ def crm(*, namespace: str, version: str):
         bases = (cls,)
 
         # Create the new class with injected context-manager methods.
-        new_cls = CRMMeta(class_name, bases, {
+        attrs = {
             **{k: v for k, v in cls.__dict__.items()
             if k not in decorated_methods and k not in topic_methods
-            and k not in ('__dict__', '__weakref__')},
+            and k not in ('__dict__', '__weakref__', '__slots__')
+            and not isinstance(v, MemberDescriptorType)},
             **decorated_methods,
             **topic_methods,
             '__enter__': _crm_enter,
             '__exit__': _crm_exit,
-        })
+        }
+        slotted = not any('__dict__' in vars(base) for base in cls.__mro__)
+        if slotted:
+            # Inherit the application's slots and give the SDK room for
+            # its client and resource bindings without adding a dictionary.
+            sdk_slots = ('client', 'resource', '_c2_direction')
+            attrs['__slots__'] = tuple(
+                name for name in sdk_slots
+                if not isinstance(inspect.getattr_static(cls, name, None), MemberDescriptorType)
+            )
+        new_cls = CRMMeta(class_name, bases, attrs)
+        if slotted:
+            new_cls.direction = property(_slotted_direction, _set_slotted_direction)
 
         # Copy over type hints explicitly to help type checkers
         try:

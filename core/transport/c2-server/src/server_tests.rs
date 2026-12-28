@@ -8966,14 +8966,15 @@ async fn subscription_open_requires_opened_registration_and_failed_sync_ends_it(
     let mut route = make_host_route(&server, "grid");
     let identity = call_identity("grid");
     let topics = server.create_route_topics(
-        c2_contract::ExpectedRouteContract {
-            route_name: identity.route_name.clone(),
-            crm_ns: identity.crm_ns.clone(),
-            crm_name: identity.crm_name.clone(),
-            crm_ver: identity.crm_ver.clone(),
-            abi_hash: identity.abi_hash.clone(),
-            signature_hash: identity.signature_hash.clone(),
-        },
+        c2_contract::ExpectedRouteContract::new(
+            identity.route_name.clone(),
+            identity.crm_ns.clone(),
+            identity.crm_name.clone(),
+            identity.crm_ver.clone(),
+            identity.abi_hash.clone(),
+            identity.signature_hash.clone(),
+        )
+        .unwrap(),
         &std::collections::BTreeMap::from([(
             "state".to_string(),
             crate::topic::TopicConfig::default(),

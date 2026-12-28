@@ -278,7 +278,6 @@ impl Fixture {
             .register(
                 ServiceDefinition::new_stream(
                     &release,
-                    release.reference(),
                     "items",
                     [
                         MethodDefinition {
@@ -340,8 +339,8 @@ impl Fixture {
         let release = ContractRelease::from_descriptor_json(DESCRIPTOR).unwrap();
         let expected = release.expected_route("items").unwrap();
         let contract = CString::new(json!({
-            "namespace": expected.crm_ns, "name": expected.crm_name, "version": expected.crm_ver,
-            "abiHash": expected.abi_hash, "signatureHash": expected.signature_hash,
+            "namespace": expected.crm_ns(), "name": expected.crm_name(), "version": expected.crm_ver(),
+            "abiHash": expected.abi_hash(), "signatureHash": expected.signature_hash(),
         }).to_string()).unwrap();
         start_callback(|callback, user| unsafe {
             c2_mem_ffi_endpoint_context_prepare(
@@ -678,7 +677,7 @@ fn prepare_zero_budget_expires_before_acquiring_an_existing_connection() {
     let fixture = Fixture::new(64);
     let release = ContractRelease::from_descriptor_json(DESCRIPTOR).unwrap();
     let expected = release.expected_route("items").unwrap();
-    let contract = CString::new(json!({"namespace":expected.crm_ns,"name":expected.crm_name,"version":expected.crm_ver,"abiHash":expected.abi_hash,"signatureHash":expected.signature_hash}).to_string()).unwrap();
+    let contract = CString::new(json!({"namespace":expected.crm_ns(),"name":expected.crm_name(),"version":expected.crm_ver(),"abiHash":expected.abi_hash(),"signatureHash":expected.signature_hash()}).to_string()).unwrap();
     let route = CString::new("items").unwrap();
     let zero = 0u64;
     let result = async_result(|c, u| unsafe {
@@ -1117,7 +1116,7 @@ fn factory_capacity_and_domain_identity_survive_reconnect() {
     let address = CString::new(fixture.host.local_endpoint().address()).unwrap();
     let release = ContractRelease::from_descriptor_json(DESCRIPTOR).unwrap();
     let expected = release.expected_route("items").unwrap();
-    let contract = CString::new(json!({"namespace":expected.crm_ns,"name":expected.crm_name,"version":expected.crm_ver,"abiHash":expected.abi_hash,"signatureHash":expected.signature_hash}).to_string()).unwrap();
+    let contract = CString::new(json!({"namespace":expected.crm_ns(),"name":expected.crm_name(),"version":expected.crm_ver(),"abiHash":expected.abi_hash(),"signatureHash":expected.signature_hash()}).to_string()).unwrap();
     let route = CString::new("items").unwrap();
     let mut connection_ids = Vec::new();
     for _ in 0..2 {
@@ -1197,7 +1196,7 @@ fn closing_one_endpoint_does_not_close_another_endpoint_at_the_same_address() {
     );
     let release = ContractRelease::from_descriptor_json(DESCRIPTOR).unwrap();
     let expected = release.expected_route("items").unwrap();
-    let contract=CString::new(json!({"namespace":expected.crm_ns,"name":expected.crm_name,"version":expected.crm_ver,"abiHash":expected.abi_hash,"signatureHash":expected.signature_hash}).to_string()).unwrap();
+    let contract=CString::new(json!({"namespace":expected.crm_ns(),"name":expected.crm_name(),"version":expected.crm_ver(),"abiHash":expected.abi_hash(),"signatureHash":expected.signature_hash()}).to_string()).unwrap();
     let route = CString::new("items").unwrap();
     let prepared = async_result(|c, u| unsafe {
         c2_mem_ffi_endpoint_context_prepare(
@@ -1253,9 +1252,9 @@ fn close_waits_for_a_connection_whose_route_preparation_was_refused() {
         C2MemFfiStatus::Ok
     );
     let release = ContractRelease::from_descriptor_json(DESCRIPTOR).unwrap();
-    let mut expected = release.expected_route("items").unwrap();
-    expected.signature_hash = "0".repeat(64);
-    let contract=CString::new(json!({"namespace":expected.crm_ns,"name":expected.crm_name,"version":expected.crm_ver,"abiHash":expected.abi_hash,"signatureHash":expected.signature_hash}).to_string()).unwrap();
+    let expected = release.expected_route("items").unwrap();
+    let wrong_signature = "0".repeat(64);
+    let contract=CString::new(json!({"namespace":expected.crm_ns(),"name":expected.crm_name(),"version":expected.crm_ver(),"abiHash":expected.abi_hash(),"signatureHash":wrong_signature}).to_string()).unwrap();
     let route = CString::new("items").unwrap();
     let rejected = async_result(|c, u| unsafe {
         c2_mem_ffi_endpoint_context_prepare(
@@ -1364,7 +1363,6 @@ fn route_refusal_and_replacement_preserve_other_route_on_same_endpoint() {
     let definition = |label, calls| {
         ServiceDefinition::new_stream(
             &release,
-            release.reference(),
             "other",
             [
                 MethodDefinition {
@@ -1387,7 +1385,7 @@ fn route_refusal_and_replacement_preserve_other_route_on_same_endpoint() {
         .register(definition(b"old", old_calls.clone()))
         .unwrap();
     let expected = release.expected_route("other").unwrap();
-    let contract = CString::new(json!({"namespace":expected.crm_ns,"name":expected.crm_name,"version":expected.crm_ver,"abiHash":expected.abi_hash,"signatureHash":expected.signature_hash}).to_string()).unwrap();
+    let contract = CString::new(json!({"namespace":expected.crm_ns(),"name":expected.crm_name(),"version":expected.crm_ver(),"abiHash":expected.abi_hash(),"signatureHash":expected.signature_hash()}).to_string()).unwrap();
     let other = CString::new("other").unwrap();
     let prepare = || {
         async_result(|c, u| unsafe {
@@ -1487,7 +1485,7 @@ fn topic_release() -> ContractRelease {
 }
 
 fn topic_definition(release: &ContractRelease, route: &str) -> ServiceDefinition {
-    ServiceDefinition::new(release, release.reference(), route, [], Arc::new(Service))
+    ServiceDefinition::new(release, route, [], Arc::new(Service))
         .unwrap()
         .with_initial_topic_bytes("state", b"boot".to_vec())
         .unwrap()
@@ -1497,8 +1495,8 @@ fn topic_contract(release: &ContractRelease, route: &str) -> CString {
     let expected = release.expected_route(route).unwrap();
     CString::new(
         json!({
-            "namespace": expected.crm_ns, "name": expected.crm_name, "version": expected.crm_ver,
-            "abiHash": expected.abi_hash, "signatureHash": expected.signature_hash,
+            "namespace": expected.crm_ns(), "name": expected.crm_name(), "version": expected.crm_ver(),
+            "abiHash": expected.abi_hash(), "signatureHash": expected.signature_hash(),
         })
         .to_string(),
     )

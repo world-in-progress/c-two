@@ -17,9 +17,9 @@
         "sha256": "d25a8e308c803acd08df897279827384fc0de97ea1cacd3323554b94c6b560a3"
       },
       {
-        "bytes": 17732,
+        "bytes": 16120,
         "path": "rust/c_two_contract.rs",
-        "sha256": "191509cf2a4e5f8f781d91b770dd23f1250af14a226a4d1fcb55b85a24d73fe4"
+        "sha256": "83eed33fa8f283bfae5b22bebcb230fed10b69e4de5a1d68f7044e4dfd2ed0b6"
       },
       {
         "bytes": 2840,
@@ -48,9 +48,9 @@
         "sha256": "d25a8e308c803acd08df897279827384fc0de97ea1cacd3323554b94c6b560a3"
       },
       {
-        "bytes": 12676,
+        "bytes": 11648,
         "path": "python/c_two_contract.py",
-        "sha256": "25eb9272f3a2597c757da05d1ff3073bd2cd284901698e563628cd2e7030eb33"
+        "sha256": "0e395e79a6598cae8ae0007df43bdb6b47a98e5c48486d296a0e8416b25a2db7"
       },
       {
         "bytes": 2700,
@@ -79,9 +79,9 @@
         "sha256": "d25a8e308c803acd08df897279827384fc0de97ea1cacd3323554b94c6b560a3"
       },
       {
-        "bytes": 145226,
+        "bytes": 144570,
         "path": "typescript/c_two_contract.ts",
-        "sha256": "746d7a3461090ac6ecd6d63caea13ef5e7ab71773fc68fef8d30ee53dfe319e5"
+        "sha256": "38e0e0f5841e91905eb13f3b578d327e1bc6b4ec404d35035be15f1dc5ff9d44"
       },
       {
         "bytes": 2885,
@@ -110,9 +110,9 @@
         "sha256": "a1e05b1f83b46bbe1aec46b91e953fdd12daea6067279e3cf3735d919d59987e"
       },
       {
-        "bytes": 9334,
+        "bytes": 9264,
         "path": "rust/c_two_contract.rs",
-        "sha256": "6943efb13b9b15e5250044578c0dc21fed95bb2cef2d2bb8b23a6dc044ec90a5"
+        "sha256": "23f9e7c3beda15214f3fb8853efffc027e9c82308f873c207edcc7a50a7c0a03"
       }
     ],
     "fixture": "portable-no-payload",
@@ -136,9 +136,9 @@
         "sha256": "a1e05b1f83b46bbe1aec46b91e953fdd12daea6067279e3cf3735d919d59987e"
       },
       {
-        "bytes": 9017,
+        "bytes": 8642,
         "path": "python/c_two_contract.py",
-        "sha256": "7ce3d50908dcaaa9ef45498d460713966a4bafcd3bfe4bb3e7b85246c738f55d"
+        "sha256": "2a5e4afbf60ddcc3f32c8459010fa668b269893fcebada6d2c095c7795f2df54"
       }
     ],
     "fixture": "portable-no-payload",
@@ -188,9 +188,9 @@
         "sha256": "0eeab1f5cdc6bac8ae7880794dd1b2c1f8eaac34e8e63c9139d6c40a266ce10c"
       },
       {
-        "bytes": 15624,
+        "bytes": 14012,
         "path": "rust/c_two_contract.rs",
-        "sha256": "a1bccc0717dcf5b96c8647e68887a633ea71500e2cdb98a453b6b88ab532ebab"
+        "sha256": "4fc825107cd9a165a3cf2040f81fa12aed3f6769027d737f40c96be25c05ac98"
       },
       {
         "bytes": 14049,
@@ -219,9 +219,9 @@
         "sha256": "0eeab1f5cdc6bac8ae7880794dd1b2c1f8eaac34e8e63c9139d6c40a266ce10c"
       },
       {
-        "bytes": 11445,
+        "bytes": 10417,
         "path": "python/c_two_contract.py",
-        "sha256": "f7bbbc704a503cdab44110a1cea55bc7a84e4006093a8924b3af485d0b6fb3e9"
+        "sha256": "98c013c7228cb1b52ab23a41761562d30b2511f7594098d75c3c42f1b11e994e"
       },
       {
         "bytes": 12918,
@@ -250,9 +250,9 @@
         "sha256": "0eeab1f5cdc6bac8ae7880794dd1b2c1f8eaac34e8e63c9139d6c40a266ce10c"
       },
       {
-        "bytes": 144058,
+        "bytes": 143402,
         "path": "typescript/c_two_contract.ts",
-        "sha256": "2be96c8defebf45d1bb760297b650acca10102094af3285c6da76c54452df628"
+        "sha256": "e0489b6888e8d60342607531cb66b1a72717b5fe7d1a9ac9d71f015ee919ad92"
       },
       {
         "bytes": 14160,
@@ -281,9 +281,9 @@
         "sha256": "a60647161cc12058cc829fdbaa30f999ffad40888ef24172fe3d4dd86bb4c98d"
       },
       {
-        "bytes": 15635,
+        "bytes": 14023,
         "path": "rust/c_two_contract.rs",
-        "sha256": "42787fd2a148836091801ecb01ff24e2d408cad12fd53d2eafe76f16286bd3fd"
+        "sha256": "d0f8cd9181518108f136373b919d966e827b1a7b0e18f2c9534e4d4b4bda989b"
       },
       {
         "bytes": 23176,
@@ -312,9 +312,9 @@
         "sha256": "a60647161cc12058cc829fdbaa30f999ffad40888ef24172fe3d4dd86bb4c98d"
       },
       {
-        "bytes": 11456,
+        "bytes": 10428,
         "path": "python/c_two_contract.py",
-        "sha256": "e0676f5a072b5eea71d5a1b989539b77ca8a8ca34a3da67e35c5e134ef5789f6"
+        "sha256": "1ff0c76f5b2b42b85ed777a2e8acfd72697bbfdf32ce014a8098e9f3f673a185"
       },
       {
         "bytes": 21249,
@@ -343,9 +343,9 @@
         "sha256": "a60647161cc12058cc829fdbaa30f999ffad40888ef24172fe3d4dd86bb4c98d"
       },
       {
-        "bytes": 144069,
+        "bytes": 143413,
         "path": "typescript/c_two_contract.ts",
-        "sha256": "d3209201b815859107194a121ca8bb3078fe0b74b82e2c0f5bde01fbc874c719"
+        "sha256": "a00eb06d331ce86bb86be6e8652df92513bfe3f82152e51f10e7157ddad03d5e"
       },
       {
         "bytes": 22705,

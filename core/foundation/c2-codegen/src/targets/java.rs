@@ -55,7 +55,6 @@ import io.ctwo.generated.StreamServiceHandler;
 import io.ctwo.generated.UnaryCodec;
 import io.fastdb.payload.BuildPlan;
 import io.fastdb.payload.CompiledSpec;
-import io.fastdb.payload.OpenOptions;
 import io.fastdb.payload.Payload;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -454,18 +453,7 @@ fn render_codec(output: &mut String, symbol: &str, direction: &str, digest: Opti
     }}
 
     public static Payload decode_{symbol}_{direction}(byte[] data) {{
-        OpenOptions options = OpenOptions.defaults();
-        if (data.length > options.maxTotalBytes()) {{
-            options = options.withMaxTotalBytes(data.length);
-        }}
-        Payload payload = Payload.openCopy(Bindings.SPEC_{digest}, data, options);
-        try {{
-            payload.requireSpecSha256(Bindings.SPEC_{digest}.sha256());
-            return payload;
-        }} catch (RuntimeException | Error failure) {{
-            payload.close();
-            throw failure;
-        }}
+        return GeneratedContractSupport.decodePayload(Bindings.SPEC_{digest}, data);
     }}"#
         )
         .unwrap();

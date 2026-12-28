@@ -83,14 +83,15 @@ impl Harness {
             "../../../foundation/c2-contract/tests/fixtures/server-stream.contract.json"
         ))
         .unwrap();
-        let expected = c2_contract::ExpectedRouteContract {
-            route_name: "portable".into(),
-            crm_ns: descriptor.crm_namespace().into(),
-            crm_name: descriptor.crm_name().into(),
-            crm_ver: descriptor.crm_version().into(),
-            abi_hash: descriptor.abi_hash().into(),
-            signature_hash: descriptor.signature_hash().into(),
-        };
+        let expected = c2_contract::ExpectedRouteContract::new(
+            "portable",
+            descriptor.crm_namespace(),
+            descriptor.crm_name(),
+            descriptor.crm_version(),
+            descriptor.abi_hash(),
+            descriptor.signature_hash(),
+        )
+        .unwrap();
         let server = Arc::new(
             Server::new_with_endpoint(
                 endpoint.clone(),
@@ -110,12 +111,12 @@ impl Harness {
         let built = server
             .build_stream_route(
                 RouteBuildSpec {
-                    name: expected.route_name.clone(),
-                    crm_ns: expected.crm_ns.clone(),
-                    crm_name: expected.crm_name.clone(),
-                    crm_ver: expected.crm_ver.clone(),
-                    abi_hash: expected.abi_hash.clone(),
-                    signature_hash: expected.signature_hash.clone(),
+                    name: expected.route_name().to_owned(),
+                    crm_ns: expected.crm_ns().to_owned(),
+                    crm_name: expected.crm_name().to_owned(),
+                    crm_ver: expected.crm_ver().to_owned(),
+                    abi_hash: expected.abi_hash().to_owned(),
+                    signature_hash: expected.signature_hash().to_owned(),
                     method_names: vec!["ping".into(), "echo".into()],
                     access_map: HashMap::new(),
                     concurrency_mode: ConcurrencyMode::Parallel,

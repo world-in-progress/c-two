@@ -67,7 +67,6 @@ fn release_with_topics(topic_names: &[&str]) -> ContractRelease {
 fn service_def(release: &ContractRelease, route_name: &str) -> ServiceDefinition {
     ServiceDefinition::new(
         release,
-        release.reference(),
         route_name,
         [
             MethodDefinition {
@@ -448,10 +447,15 @@ fn contract_and_topic_identity_errors_never_overload_701() {
     );
 
     // Wrong contract identity -> 709 ContractMismatch.
-    let wrong_contract = ExpectedRouteContract {
-        abi_hash: "f".repeat(64),
-        ..expected.clone()
-    };
+    let wrong_contract = ExpectedRouteContract::new(
+        expected.route_name(),
+        expected.crm_ns(),
+        expected.crm_name(),
+        expected.crm_ver(),
+        "f".repeat(64),
+        expected.signature_hash(),
+    )
+    .unwrap();
     assert_semantic_code(
         host.subscribe_local(&wrong_contract, "field", SubscribeOptions::default())
             .unwrap_err(),

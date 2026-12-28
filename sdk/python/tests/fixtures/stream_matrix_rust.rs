@@ -243,7 +243,6 @@ fn host(
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let definition = ServiceDefinition::new_stream(
         &release,
-        release.reference(),
         route,
         [
             MethodDefinition {
@@ -542,7 +541,6 @@ mod relay {
         let counts = Arc::new((Mutex::new(Counts::default()), Condvar::new()));
         let definition = ServiceDefinition::new_stream(
             &release,
-            release.reference(),
             route,
             [
                 MethodDefinition {

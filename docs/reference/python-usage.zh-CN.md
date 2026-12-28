@@ -68,7 +68,7 @@ finally:
 
 可移植方法在每个方向携带零个或一个 `Payload` 封套；C-Two 将每个嵌套规格作为不透明 JSON 值嵌入，且不重新解释它。在发送侧（客户端请求、unary 返回值、`@cc.stream` 产出项与 `Publisher.publish(...)`），既可传入已构建的 `Payload`，也可直接传入冻结后的 `fastdb4py.payload.BuildPlan`（资源方法可将返回类型注解为 `BuildPlan`、`Payload | BuildPlan` 或 `Iterator[BuildPlan]`）。经 IPC SHM 传输时，满足直写条件的 `BuildPlan` 会直接写入 C-Two 的 `WritableSlab` 共享内存块，无需中间暂存拷贝。没有明确绑定的方法仍可使用普通 Python 值进行仅限 Python 的原型开发，但可移植描述符导出与代码生成会诊断并拒绝这些方法。
 
-经 IPC 或 relay HTTP 调用时，`cc.hold(echo.echo)(source)` 将解码后的响应保留为 `HeldResult`，它持有一份本地副本：复制完成后传输内存就已释放，所以 hold 不会占住服务端的共享内存。显式 `release()` 让载荷所有者失效一次，再释放本地副本；失效操作不会重放，此后该值不可访问。如果导出被拒绝，先释放额外导出的 memoryview 再重试；拒绝发生在失效操作之前。在同进程直调路径（注册同一 Runtime 且省略 `address`）上，`cc.hold()` 只返回包装原 Python 对象的 `HeldResult(result)`，不经过传输复制，释放包装也不会使原 FastDB 对象失效或计入 `holds`。手工构造的 `HeldResult(release_cb=...)` 回调仍只运行一次。常规作用域使用 `with cc.hold(method)(args) as held`，需要超出作用域存活的值应实体化。
+经 IPC 或 relay HTTP 调用时，`cc.hold(echo.echo)(source)` 将解码后的响应保留为 `HeldResult`，它持有一份本地副本：复制完成后传输内存就已释放，所以 hold 不会占住服务端的共享内存。显式 `release()` 让载荷所有者失效一次，再释放本地副本；失效操作不会重放，此后该值不可访问。如果导出被拒绝，先释放额外导出的 memoryview 再重试；拒绝发生在失效操作之前。在同进程直调路径（注册同一 Runtime 且省略 `address`）上，`cc.hold()` 只返回包装原 Python 对象的 `HeldResult(result)`，不经过传输复制，释放包装也不会使原 FastDB 对象失效或计入 `holds`。常规作用域使用 `with cc.hold(method)(args) as held`，需要超出作用域存活的值应实体化。
 
 `cc.observe.memory_stats()['holds']` 统计经传输解码的本地副本：`active_holds`、`total_held_bytes`（逻辑字节，不是 SHM 容量）、`oldest_hold_seconds` 与 `by_direction`。各角色的内存和文件溢出预算及其核算边界见[内存策略](memory-policy.md#statistics-and-payload-lifetime)。
 

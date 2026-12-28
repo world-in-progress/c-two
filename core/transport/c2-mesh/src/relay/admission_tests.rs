@@ -115,7 +115,7 @@ impl Fixture {
 
         let mut attestor = c2_ipc::IpcClient::with_endpoint(endpoint).unwrap();
         attestor.connect().await.unwrap();
-        let contract = attestor.route_contract("output").unwrap();
+        let contract = attestor.route_contract("output").unwrap().unwrap();
         let binding = attestor
             .attest_route_for_registration(&contract)
             .await

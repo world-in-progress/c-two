@@ -190,14 +190,15 @@ impl From<UpstreamAcquireError> for UpstreamSnapshotError {
 pub(super) fn expected_contract_for_route(
     route: &RouteEntry,
 ) -> c2_contract::ExpectedRouteContract {
-    c2_contract::ExpectedRouteContract {
-        route_name: route.name.clone(),
-        crm_ns: route.crm_ns.clone(),
-        crm_name: route.crm_name.clone(),
-        crm_ver: route.crm_ver.clone(),
-        abi_hash: route.abi_hash.clone(),
-        signature_hash: route.signature_hash.clone(),
-    }
+    c2_contract::ExpectedRouteContract::new(
+        route.name.clone(),
+        route.crm_ns.clone(),
+        route.crm_name.clone(),
+        route.crm_ver.clone(),
+        route.abi_hash.clone(),
+        route.signature_hash.clone(),
+    )
+    .unwrap()
 }
 
 fn is_route_local_acquire_failure(error: &c2_ipc::IpcError) -> bool {
@@ -1360,7 +1361,7 @@ mod tests {
                     .unwrap();
                 acquire_step(probe.connect()).await.unwrap();
                 for name in ["a", "b"] {
-                    let contract = probe.route_contract(name).unwrap();
+                    let contract = probe.route_contract(name).unwrap().unwrap();
                     let binding = acquire_step(probe.attest_route_for_registration(&contract))
                         .await
                         .unwrap();

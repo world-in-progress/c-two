@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 #[test]
 fn unary_artifacts_for_all_three_languages_match_golden_hashes() {
     // The FastDB 0.4.1 manifest advertises Java in the capability flags and target list.
-    // The original Rust, Python and TypeScript sources retain their golden hashes.
+    // The golden rows cover C-Two adapters, FastDB payload modules and canonical metadata.
     let baseline: Value =
         serde_json::from_str(include_str!("fixtures/unary-artifacts.json")).unwrap();
     for row in baseline.as_array().unwrap() {

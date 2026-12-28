@@ -78,3 +78,7 @@ C-Two 为一元调用（unary call）引入**单次注册内存作用域的调�
 - **在 `CallOutcome` 里内嵌完整 `C2Error` 正文：** 合法 `CALL_END` 错误可达近 1 MiB，放进查询控制帧会触发帧限并拖慢轻量查证；错误详情留给 `recover_call`。
 
 依据：[一手来源调研](../research/2026-11-23-post-dispatch-outcome-and-dedup-survey.md)、[ADR 0001](0001-single-owner-release.md)、[ADR 0003](0003-server-streams.md)、[ADR 0004](0004-route-name-identity.md)、[ADR 0005](0005-publish-subscribe.md)。
+
+## 2026-12-28 修订注记
+
+实现按“不为通常规模硬设上限”的原则仅校验 `outcome_max_entries >= 1`（默认 `4096`，不设人为硬上界），保留 `outcome_max_retained_bytes <= server.M` 与默认推导 `min(64 MiB, server.M / 4)`。

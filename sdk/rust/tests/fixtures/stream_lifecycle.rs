@@ -252,6 +252,14 @@ pub fn runtime(root: &Path, client_limits: DomainLimitsOverrides) -> Runtime {
     runtime
 }
 
+#[path = "endpoint_root.rs"]
+mod endpoint_root;
+pub use endpoint_root::EndpointRoot;
+
+pub fn private_root() -> EndpointRoot {
+    EndpointRoot::new(Path::new("/tmp").join(unique("c2-sdk-stream")))
+}
+
 pub struct Fixture {
     pub server: Runtime,
     pub host: Host,
@@ -262,25 +270,17 @@ pub struct Fixture {
     pub step_events: mpsc::Receiver<usize>,
     pub cleanup_events: mpsc::Receiver<()>,
     pub unary_events: mpsc::Receiver<()>,
-    pub root: PathBuf,
     pub route: String,
+    _root: Option<EndpointRoot>,
 }
 
 impl Fixture {
     pub fn new(settings: Settings) -> Self {
-        // Use a private short Unix path, as public_api::test_context does.
-        // Windows uses its native Named Pipe scope and ignores this path.
-        // Do not touch default namespaces or manually delete coordination files.
-        let root = Path::new("/tmp").join(unique("c2-sdk-stream"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&root)
-                .unwrap();
-        }
+        let root = private_root();
+        Self::with_root(settings, root.path().to_owned(), Some(root))
+    }
+
+    pub fn with_root(settings: Settings, root: PathBuf, owner: Option<EndpointRoot>) -> Self {
         let server = runtime(&root, DomainLimitsOverrides::default());
         let client_runtime = runtime(
             &root,
@@ -318,7 +318,6 @@ impl Fixture {
         let release = release();
         let definition = ServiceDefinition::new_stream(
             &release,
-            release.reference(),
             &route,
             [
                 MethodDefinition {
@@ -356,8 +355,8 @@ impl Fixture {
             step_events,
             cleanup_events,
             unary_events,
-            root,
             route,
+            _root: owner,
         }
     }
 
@@ -386,5 +385,14 @@ impl Fixture {
             }
             assert!(entered < index);
         }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.probe.step_gate.release();
+        self.probe.cleanup_gate.release();
+        self.probe.unary_gate.release();
+        self.host.shutdown();
     }
 }

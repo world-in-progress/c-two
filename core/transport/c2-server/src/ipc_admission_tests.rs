@@ -305,26 +305,27 @@ async fn register(
     concurrency_mode: ConcurrencyMode,
 ) -> (RouteCallIdentity, TopicPublisher) {
     let contract = ValidatedContractDescriptor::from_json(DESCRIPTOR).unwrap();
-    let expected = ExpectedRouteContract {
-        route_name: "test".to_owned(),
-        crm_ns: contract.crm_namespace().to_owned(),
-        crm_name: contract.crm_name().to_owned(),
-        crm_ver: contract.crm_version().to_owned(),
-        abi_hash: contract.abi_hash().to_owned(),
-        signature_hash: contract.signature_hash().to_owned(),
-    };
+    let expected = ExpectedRouteContract::new(
+        "test".to_owned(),
+        contract.crm_namespace().to_owned(),
+        contract.crm_name().to_owned(),
+        contract.crm_version().to_owned(),
+        contract.abi_hash().to_owned(),
+        contract.signature_hash().to_owned(),
+    )
+    .unwrap();
     let topics = server.create_route_topics(
         expected.clone(),
         &[("latest".into(), TopicConfig::default())].into(),
     );
     let publisher = topics.publisher("latest").unwrap();
     let spec = RouteBuildSpec {
-        name: expected.route_name.clone(),
-        crm_ns: expected.crm_ns.clone(),
-        crm_name: expected.crm_name.clone(),
-        crm_ver: expected.crm_ver.clone(),
-        abi_hash: expected.abi_hash.clone(),
-        signature_hash: expected.signature_hash.clone(),
+        name: expected.route_name().to_owned(),
+        crm_ns: expected.crm_ns().to_owned(),
+        crm_name: expected.crm_name().to_owned(),
+        crm_ver: expected.crm_ver().to_owned(),
+        abi_hash: expected.abi_hash().to_owned(),
+        signature_hash: expected.signature_hash().to_owned(),
         method_names: vec!["ping".into(), "echo".into()],
         access_map: [(0, AccessLevel::Read), (1, AccessLevel::Write)].into(),
         concurrency_mode,
@@ -338,12 +339,12 @@ async fn register(
     server.commit_reserved_route(reserved).await.unwrap();
     (
         RouteCallIdentity {
-            route_name: expected.route_name,
-            crm_ns: expected.crm_ns,
-            crm_name: expected.crm_name,
-            crm_ver: expected.crm_ver,
-            abi_hash: expected.abi_hash,
-            signature_hash: expected.signature_hash,
+            route_name: expected.route_name().to_owned(),
+            crm_ns: expected.crm_ns().to_owned(),
+            crm_name: expected.crm_name().to_owned(),
+            crm_ver: expected.crm_ver().to_owned(),
+            abi_hash: expected.abi_hash().to_owned(),
+            signature_hash: expected.signature_hash().to_owned(),
         },
         publisher,
     )

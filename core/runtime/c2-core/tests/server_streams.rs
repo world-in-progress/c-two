@@ -102,14 +102,8 @@ fn with_local_route(options: HostOptions, test: impl FnOnce(&Runtime, &RouteConc
         });
     let registration = host
         .register(
-            ServiceDefinition::new_stream(
-                &release,
-                release.reference(),
-                &unique("local"),
-                methods,
-                Arc::new(LocalOnly),
-            )
-            .unwrap(),
+            ServiceDefinition::new_stream(&release, &unique("local"), methods, Arc::new(LocalOnly))
+                .unwrap(),
         )
         .unwrap();
     test(&runtime, &registration.route_concurrency());
@@ -854,7 +848,6 @@ impl Fixture {
             .register(
                 ServiceDefinition::new_stream(
                     &release,
-                    release.reference(),
                     &route_name,
                     [
                         MethodDefinition {
@@ -2155,16 +2148,10 @@ fn metadata_and_extension_survive_each_remote_stream_callback() {
     let (observed, callbacks) = mpsc::channel();
     let registration = host
         .register(
-            ServiceDefinition::new_stream(
-                &release,
-                release.reference(),
-                &route,
-                methods,
-                Arc::new(Service(observed)),
-            )
-            .unwrap()
-            .with_concurrency(ServiceConcurrencyMode::Parallel, None, None)
-            .unwrap(),
+            ServiceDefinition::new_stream(&release, &route, methods, Arc::new(Service(observed)))
+                .unwrap()
+                .with_concurrency(ServiceConcurrencyMode::Parallel, None, None)
+                .unwrap(),
         )
         .unwrap();
     assert_eq!(

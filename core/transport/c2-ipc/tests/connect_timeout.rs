@@ -35,25 +35,26 @@ fn test_pool(peer: &Peer) -> ClientPool {
 }
 
 fn expected() -> ExpectedRouteContract {
-    ExpectedRouteContract {
-        route_name: "grid".into(),
-        crm_ns: "test.connect_timeout".into(),
-        crm_name: "Grid".into(),
-        crm_ver: "0.1.0".into(),
-        abi_hash: ABI_HASH.into(),
-        signature_hash: SIGNATURE_HASH.into(),
-    }
+    ExpectedRouteContract::new(
+        "grid",
+        "test.connect_timeout",
+        "Grid",
+        "0.1.0",
+        ABI_HASH,
+        SIGNATURE_HASH,
+    )
+    .unwrap()
 }
 
 fn handshake() -> Vec<u8> {
     let expected = expected();
     let route = RouteInfo {
-        name: expected.route_name,
-        crm_ns: expected.crm_ns,
-        crm_name: expected.crm_name,
-        crm_ver: expected.crm_ver,
-        abi_hash: expected.abi_hash,
-        signature_hash: expected.signature_hash,
+        name: expected.route_name(),
+        crm_ns: expected.crm_ns(),
+        crm_name: expected.crm_name(),
+        crm_ver: expected.crm_ver(),
+        abi_hash: expected.abi_hash(),
+        signature_hash: expected.signature_hash(),
         max_payload_size: 1024,
         methods: vec![MethodEntry {
             name: "ping".into(),
@@ -77,17 +78,17 @@ fn ready_reply() -> RouteLookupResponse {
     let expected = expected();
     RouteLookupResponse::Ready {
         current: RouteRecordWire {
-            route_name: expected.route_name.clone(),
+            route_name: expected.route_name().to_owned(),
             route_uid: ROUTE_UID.into(),
             owner_server_id: "deadline-server".into(),
             owner_server_instance_id: "deadline-instance".into(),
             contract: RouteContractWire {
-                route_name: expected.route_name,
-                crm_ns: expected.crm_ns,
-                crm_name: expected.crm_name,
-                crm_ver: expected.crm_ver,
-                abi_hash: expected.abi_hash,
-                signature_hash: expected.signature_hash,
+                route_name: expected.route_name().to_owned(),
+                crm_ns: expected.crm_ns().to_owned(),
+                crm_name: expected.crm_name().to_owned(),
+                crm_ver: expected.crm_ver().to_owned(),
+                abi_hash: expected.abi_hash().to_owned(),
+                signature_hash: expected.signature_hash().to_owned(),
             },
             methods: vec![RouteMethodWire {
                 name: "ping".into(),

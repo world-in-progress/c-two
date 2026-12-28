@@ -19,8 +19,13 @@ public final class ServiceDefinition {
 
     public ServiceDefinition(ContractRelease release, String routeName, ServiceCallbacks callbacks) {
         this(Objects.requireNonNull(release), Objects.requireNonNull(routeName),
-                Objects.requireNonNull(callbacks), ServiceConcurrencyMode.READ_PARALLEL,
+                verifiedCallbacks(release, callbacks), ServiceConcurrencyMode.READ_PARALLEL,
                 null, null, Map.of(), Map.of());
+    }
+
+    private static ServiceCallbacks verifiedCallbacks(ContractRelease release, ServiceCallbacks callbacks) {
+        Objects.requireNonNull(callbacks).verifyBindings(release.methods());
+        return callbacks;
     }
 
     private ServiceDefinition(

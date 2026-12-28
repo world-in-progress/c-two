@@ -187,7 +187,6 @@ fn topic_release(topics: &[&str], empty_methods: bool) -> ContractRelease {
 fn echo_definition(release: &ContractRelease, route_name: &str) -> ServiceDefinition {
     ServiceDefinition::new(
         release,
-        release.reference(),
         route_name,
         [
             MethodDefinition {

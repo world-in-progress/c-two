@@ -149,14 +149,15 @@ impl Host {
         json["fingerprints"]["signature_hash"] = hashes.signature_hash().into();
         let descriptor =
             ValidatedContractDescriptor::from_json(json.to_string().as_bytes()).unwrap();
-        let expected = ExpectedRouteContract {
-            route_name: ROUTE.into(),
-            crm_ns: descriptor.crm_namespace().into(),
-            crm_name: descriptor.crm_name().into(),
-            crm_ver: descriptor.crm_version().into(),
-            abi_hash: descriptor.abi_hash().into(),
-            signature_hash: descriptor.signature_hash().into(),
-        };
+        let expected = ExpectedRouteContract::new(
+            ROUTE,
+            descriptor.crm_namespace(),
+            descriptor.crm_name(),
+            descriptor.crm_version(),
+            descriptor.abi_hash(),
+            descriptor.signature_hash(),
+        )
+        .unwrap();
         let observed = Arc::new(Observed::default());
         let hook = {
             let observed = observed.clone();
@@ -192,12 +193,12 @@ impl Host {
         let route = server
             .build_stream_route(
                 RouteBuildSpec {
-                    name: expected.route_name.clone(),
-                    crm_ns: expected.crm_ns.clone(),
-                    crm_name: expected.crm_name.clone(),
-                    crm_ver: expected.crm_ver.clone(),
-                    abi_hash: expected.abi_hash.clone(),
-                    signature_hash: expected.signature_hash.clone(),
+                    name: expected.route_name().to_owned(),
+                    crm_ns: expected.crm_ns().to_owned(),
+                    crm_name: expected.crm_name().to_owned(),
+                    crm_ver: expected.crm_ver().to_owned(),
+                    abi_hash: expected.abi_hash().to_owned(),
+                    signature_hash: expected.signature_hash().to_owned(),
                     method_names: vec!["ping".into(), "echo".into()],
                     access_map: [(0, c2_server::AccessLevel::Read)].into(),
                     concurrency_mode: ConcurrencyMode::Parallel,
@@ -240,13 +241,13 @@ struct AnchorClient {
 impl AnchorClient {
     fn with_contract(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         request
-            .header("x-c2-expected-crm-ns", &self.expected.crm_ns)
-            .header("x-c2-expected-crm-name", &self.expected.crm_name)
-            .header("x-c2-expected-crm-ver", &self.expected.crm_ver)
-            .header("x-c2-expected-abi-hash", &self.expected.abi_hash)
+            .header("x-c2-expected-crm-ns", self.expected.crm_ns())
+            .header("x-c2-expected-crm-name", self.expected.crm_name())
+            .header("x-c2-expected-crm-ver", self.expected.crm_ver())
+            .header("x-c2-expected-abi-hash", self.expected.abi_hash())
             .header(
                 "x-c2-expected-signature-hash",
-                &self.expected.signature_hash,
+                self.expected.signature_hash(),
             )
     }
 
@@ -257,12 +258,12 @@ impl AnchorClient {
                     .http
                     .get(format!("{}/_resolve", self.url))
                     .query(&[
-                        ("route", self.expected.route_name.as_str()),
-                        ("crm_ns", &self.expected.crm_ns),
-                        ("crm_name", &self.expected.crm_name),
-                        ("crm_ver", &self.expected.crm_ver),
-                        ("abi_hash", &self.expected.abi_hash),
-                        ("signature_hash", &self.expected.signature_hash),
+                        ("route", self.expected.route_name()),
+                        ("crm_ns", self.expected.crm_ns()),
+                        ("crm_name", self.expected.crm_name()),
+                        ("crm_ver", self.expected.crm_ver()),
+                        ("abi_hash", self.expected.abi_hash()),
+                        ("signature_hash", self.expected.signature_hash()),
                     ])
                     .send()
                     .await

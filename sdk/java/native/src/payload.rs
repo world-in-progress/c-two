@@ -1,6 +1,8 @@
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "test-support")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use c2_core::memory::LocalCopyGuard;
 use c2_core::{
@@ -17,16 +19,21 @@ use crate::bridge::{Failure, class, get, put, run};
 
 const PAYLOAD_BRIDGE: &str = "io/ctwo/internal/PayloadBridge";
 
+#[cfg(feature = "test-support")]
 static REQUEST_SLABS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-support")]
 static RESPONSE_SLABS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-support")]
 static PUBLISHER_SLABS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "test-support")]
 pub(crate) enum SlabPath {
     Request,
     Response,
     Publisher,
 }
 
+#[cfg(feature = "test-support")]
 pub(crate) fn record_slab(path: SlabPath) {
     let counter = match path {
         SlabPath::Request => &REQUEST_SLABS,
@@ -128,8 +135,9 @@ pub extern "system" fn Java_io_ctwo_internal_NativeCalls_backing(
     })
 }
 
+#[cfg(feature = "test-support")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_ctwo_internal_NativeCalls_directSlabCounts(
+pub extern "system" fn Java_io_ctwo_internal_NativeTestProbes_directSlabCounts(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jlongArray {
@@ -405,6 +413,7 @@ pub(crate) fn encode_response(
         && let Some(slab) = direct(env, input, slab)?
     {
         let response = sink.finish_slab(slab).map_err(Failure::argument)?;
+        #[cfg(feature = "test-support")]
         record_slab(SlabPath::Response);
         return Ok(response);
     }

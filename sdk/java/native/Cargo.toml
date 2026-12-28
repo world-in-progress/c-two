@@ -11,6 +11,9 @@ description = "JNI projection of the C-Two runtime"
 name = "c2_java"
 crate-type = ["cdylib", "lib"]
 
+[features]
+test-support = []
+
 [dependencies]
 c2-core = { path = "../../../core/runtime/c2-core" }
 c2-config = { path = "../../../core/foundation/c2-config" }

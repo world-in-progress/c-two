@@ -354,7 +354,7 @@ def test_prepared_close_keeps_native_dispatch_failure_as_primary(stream):
     close_calls = []
 
     class PreparedCall:
-        def call(self, _method, _data):
+        def call(self, _data):
             raise dispatched
 
         def stream(self, _data):
@@ -365,16 +365,14 @@ def test_prepared_close_keeps_native_dispatch_failure_as_primary(stream):
             raise RuntimeError('close failed')
 
     class Client:
-        supports_direct_call = False
-
-        def prepare_call(self, _method):
+        def begin_call(self, _method):
             return PreparedCall()
 
-        begin_stream = prepare_call
+        begin_stream = begin_call
 
     class Contract:
         direction = '->'
-        client = Client()
+        client = CRMProxy.ipc(Client(), 'dispatch-error')
 
     def fetch(self) -> object: ...
     def steps(self) -> Iterator[object]: ...
@@ -464,3 +462,44 @@ def test_metadata_limits_apply_to_the_final_overlay():
     cc.with_call_options(full, metadata={'a': '', 'extra': 'x' * 4091})
     with pytest.raises(ValueError):
         cc.with_call_options(full, metadata={'d': 'x' * 4093})
+
+
+def test_call_options_copy_slotted_crm_state():
+    class Base:
+        __slots__ = ('__label', 'unset')
+
+        def __init__(self):
+            self.__label = object()
+
+        @property
+        def label(self):
+            return self.__label
+
+    @cc.crm(namespace='test.slotted_options', version='0.1.0')
+    class Slotted(Base):
+        __slots__ = {'state': 'Shared application state'}
+
+        def __init__(self):
+            super().__init__()
+            self.state = []
+
+        def ping(self) -> str: ...
+
+    class Resource:
+        def ping(self) -> str:
+            return cc.current_call_context().metadata.get('trace', 'original')
+
+    original = Slotted()
+    original.client = CRMProxy.thread_local(Resource())
+    try:
+        with cc.with_call_options(original, metadata={'trace': 'view'}) as view:
+            assert type(view) is Slotted
+            assert not hasattr(view, '__dict__')
+            assert not hasattr(view, 'unset')
+            assert view.label is original.label
+            assert view.state is original.state
+            assert view.client is not original.client
+            assert view.ping() == 'view'
+        assert original.ping() == 'original'
+    finally:
+        cc.close(original)

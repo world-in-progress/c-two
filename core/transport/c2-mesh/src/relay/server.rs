@@ -1987,7 +1987,7 @@ mod tests {
             let mut attestor =
                 IpcClient::with_endpoint(endpoint_context.endpoint(&address).unwrap()).unwrap();
             attestor.connect().await.unwrap();
-            let manager_contract = attestor.route_contract("manager").unwrap();
+            let manager_contract = attestor.route_contract("manager").unwrap().unwrap();
             let manager_binding = attestor
                 .attest_route_for_registration(&manager_contract)
                 .await
@@ -2048,10 +2048,7 @@ mod tests {
             // The authored contract is known independently of watch delivery.
             // Live acquisition must discover the newly published route even
             // when the connection's handshake/directory has not caught up.
-            let builder_contract = c2_contract::ExpectedRouteContract {
-                route_name: "builder".into(),
-                ..manager_contract.clone()
-            };
+            let builder_contract = manager_contract.with_route_name("builder").unwrap();
             let builder_binding = manager_client
                 .attest_route_for_registration(&builder_contract)
                 .await

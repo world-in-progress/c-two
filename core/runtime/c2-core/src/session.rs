@@ -2027,14 +2027,7 @@ impl Runtime {
         };
         let effective_relay_anchor_address =
             self.effective_relay_anchor_address_arg(relay_anchor_address)?;
-        let expected = ExpectedRouteContract {
-            route_name: route_name.clone(),
-            crm_ns: route.crm_ns().to_string(),
-            crm_name: route.crm_name().to_string(),
-            crm_ver: route.crm_ver().to_string(),
-            abi_hash: route.abi_hash().to_string(),
-            signature_hash: route.signature_hash().to_string(),
-        };
+        let expected = route.expected_contract().clone();
 
         let rt = Self::server_runtime()?;
         let reservation = rt.block_on(server.reserve_route(route)).map_err(|e| {

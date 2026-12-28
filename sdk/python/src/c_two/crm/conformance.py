@@ -15,7 +15,12 @@ def validate_resource_conformance(
     resource: object,
 ) -> None:
     crm_contract_identity(crm_class)
-    methods = rpc_method_names(crm_class)
+    _validate_resource_methods(crm_class, resource, rpc_method_names(crm_class))
+
+
+def _validate_resource_methods(
+    crm_class: type, resource: object, methods: list[str],
+) -> None:
     for method_name in methods:
         _validate_method(
             crm_class,

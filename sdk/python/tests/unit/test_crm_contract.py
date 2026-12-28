@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import c_two as cc
-from c_two.crm.contract import crm_contract, crm_contract_methods
+from c_two.crm.contract import crm_contract
+from c_two.crm.methods import rpc_method_names
 
 
 def _contract_with_run_annotation(annotation: object):
@@ -40,5 +41,5 @@ def test_contract_abi_hash_excludes_shutdown_callback():
         def stop(self) -> None:
             ...
 
-    assert crm_contract_methods(WithoutShutdown) == ['run']
-    assert crm_contract_methods(WithShutdown) == ['run']
+    assert rpc_method_names(WithoutShutdown) == ['run']
+    assert rpc_method_names(WithShutdown) == ['run']

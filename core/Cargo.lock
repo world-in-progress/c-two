@@ -347,6 +347,7 @@ dependencies = [
  "c2-error",
  "fastdb",
  "rustix",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

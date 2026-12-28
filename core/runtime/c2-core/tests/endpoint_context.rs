@@ -403,7 +403,6 @@ mod unix {
         let release = release();
         ServiceDefinition::new(
             &release,
-            release.reference(),
             "same-route",
             [
                 MethodDefinition {
@@ -495,8 +494,16 @@ mod unix {
             connect(&runtime_b).call_owned("echo", b"cached").unwrap(),
             b"Bcached"
         );
-        let mut wrong = release().expected_route("same-route").unwrap();
-        wrong.signature_hash = "0".repeat(64);
+        let expected = release().expected_route("same-route").unwrap();
+        let wrong = c2_contract::ExpectedRouteContract::new(
+            expected.route_name(),
+            expected.crm_ns(),
+            expected.crm_name(),
+            expected.crm_ver(),
+            expected.abi_hash(),
+            "0".repeat(64),
+        )
+        .unwrap();
         assert!(matches!(runtime_a.connect(wrong, Connect::DirectIpc {
             address: "ipc://same-server".into(),
         }), Err(Error::Semantic(error)) if error.code == ErrorCode::ContractMismatch));

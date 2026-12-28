@@ -143,33 +143,35 @@ fn unique_name(prefix: &str) -> String {
     )
 }
 
-fn test_context() -> &'static c_two::endpoint::LocalEndpointContext {
-    static CONTEXT: std::sync::OnceLock<c_two::endpoint::LocalEndpointContext> =
-        std::sync::OnceLock::new();
-    CONTEXT.get_or_init(|| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let root = Path::new("/tmp").join(unique_name("c2-sdk"));
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&root)
-                .expect("private SDK test endpoint root");
-            c_two::endpoint::LocalEndpointContext::with_unix_root(&root).unwrap()
-        }
-        #[cfg(windows)]
-        c_two::endpoint::LocalEndpointContext::default_for_platform().unwrap()
-    })
+#[path = "fixtures/endpoint_root.rs"]
+mod endpoint_root;
+
+fn endpoint_root() -> endpoint_root::EndpointRoot {
+    endpoint_root::EndpointRoot::new(Path::new("/tmp").join(unique_name("c2-sdk")))
 }
 
-fn test_runtime(options: RuntimeOptions) -> Result<Runtime, c_two::LifecycleError> {
+fn test_context(root: &endpoint_root::EndpointRoot) -> c_two::endpoint::LocalEndpointContext {
+    #[cfg(unix)]
+    return c_two::endpoint::LocalEndpointContext::with_unix_root(root.path()).unwrap();
+    #[cfg(windows)]
+    {
+        let _ = root.path();
+        c_two::endpoint::LocalEndpointContext::default_for_platform().unwrap()
+    }
+}
+
+fn test_runtime(
+    root: &endpoint_root::EndpointRoot,
+    options: RuntimeOptions,
+) -> Result<Runtime, c_two::LifecycleError> {
     let runtime = Runtime::new(options)?;
     let endpoint_options = c_two::endpoint::LocalEndpointOptions {
         #[cfg(unix)]
-        unix_root: test_context().unix_root().map(Path::to_path_buf),
+        unix_root: Some(root.path().to_path_buf()),
         ..Default::default()
     };
+    #[cfg(windows)]
+    let _ = root;
     runtime.set_local_endpoint_with_sources(endpoint_options, c_two::ConfigSources::empty())?;
     Ok(runtime)
 }
@@ -182,7 +184,6 @@ fn definition(route_name: &str) -> ServiceDefinition {
     let release = release();
     ServiceDefinition::new(
         &release,
-        release.reference(),
         route_name,
         [
             MethodDefinition {
@@ -198,17 +199,17 @@ fn definition(route_name: &str) -> ServiceDefinition {
         ],
         Arc::new(Echo),
     )
-    .expect("release-verified service definition")
+    .expect("service definition")
 }
 
-fn relay() -> (RelayServer, String) {
+fn relay(root: &endpoint_root::EndpointRoot) -> (RelayServer, String) {
     let relay = RelayServer::start_resolved(
         RelayConfig {
             bind: "127.0.0.1:0".into(),
             heartbeat_interval: std::time::Duration::ZERO,
             ..RelayConfig::default()
         },
-        test_context().clone(),
+        test_context(root),
     )
     .expect("relay starts");
     let relay_url = format!("http://{}", relay.local_addr());
@@ -217,12 +218,13 @@ fn relay() -> (RelayServer, String) {
 
 #[test]
 fn package_identity_and_root_imports_are_exact() {
+    let root = endpoint_root();
     fn accepts_release_ref(_: &ContractReleaseRef) {}
     fn accepts_error(_: &Error) {}
 
     let release = release();
     accepts_release_ref(&release.reference());
-    let _runtime = test_runtime(RuntimeOptions::default()).expect("runtime");
+    let _runtime = test_runtime(&root, RuntimeOptions::default()).expect("runtime");
     let _host_options = HostOptions::default();
     let _connect = Connect::RelayAware;
 
@@ -258,14 +260,18 @@ fn package_identity_and_root_imports_are_exact() {
 
 #[test]
 fn one_client_type_covers_direct_explicit_relay_and_relay_aware_calls() {
+    let root = endpoint_root();
     fn accepts_client(_: &c_two::Client) {}
 
-    let (mut relay, relay_url) = relay();
-    let runtime = test_runtime(RuntimeOptions {
-        relay_anchor_address: Some(relay_url.clone()),
-        use_process_relay_anchor: false,
-        ..RuntimeOptions::default()
-    })
+    let (mut relay, relay_url) = relay(&root);
+    let runtime = test_runtime(
+        &root,
+        RuntimeOptions {
+            relay_anchor_address: Some(relay_url.clone()),
+            use_process_relay_anchor: false,
+            ..RuntimeOptions::default()
+        },
+    )
     .expect("runtime");
     let host = runtime
         .host(HostOptions::default().with_server_id(unique_name("rust-sdk")))
@@ -338,10 +344,14 @@ fn one_client_type_covers_direct_explicit_relay_and_relay_aware_calls() {
 
 #[test]
 fn registration_projects_the_core_owned_route_concurrency() {
-    let runtime = test_runtime(RuntimeOptions {
-        use_process_relay_anchor: false,
-        ..RuntimeOptions::default()
-    })
+    let root = endpoint_root();
+    let runtime = test_runtime(
+        &root,
+        RuntimeOptions {
+            use_process_relay_anchor: false,
+            ..RuntimeOptions::default()
+        },
+    )
     .expect("runtime");
     let host = runtime
         .host(
@@ -376,10 +386,14 @@ fn registration_projects_the_core_owned_route_concurrency() {
 
 #[test]
 fn semantic_error_fields_match_the_cross_language_fixture_shape() {
-    let runtime = test_runtime(RuntimeOptions {
-        use_process_relay_anchor: false,
-        ..RuntimeOptions::default()
-    })
+    let root = endpoint_root();
+    let runtime = test_runtime(
+        &root,
+        RuntimeOptions {
+            use_process_relay_anchor: false,
+            ..RuntimeOptions::default()
+        },
+    )
     .expect("runtime");
     let host = runtime
         .host(
@@ -560,6 +574,7 @@ fn assert_external_crate_rejected(name: &str, source: &str, expected_stderr: &st
 
 #[test]
 fn native_endpoint_and_admin_probes_are_thin_facade_reexports() {
+    let root = endpoint_root();
     assert_eq!(
         std::any::TypeId::of::<c_two::endpoint::DirectIpcShutdownOutcome>(),
         std::any::TypeId::of::<c2_ipc::DirectIpcShutdownOutcome>(),
@@ -584,17 +599,29 @@ fn native_endpoint_and_admin_probes_are_thin_facade_reexports() {
             "managed-v2"
         }
     );
-    assert!(!ping_direct_ipc(&address, Some(test_context()), Duration::from_millis(20)).unwrap());
-    let outcome =
-        shutdown_direct_ipc(&address, Some(test_context()), Duration::from_millis(20)).unwrap();
+    assert!(
+        !ping_direct_ipc(
+            &address,
+            Some(&test_context(&root)),
+            Duration::from_millis(20)
+        )
+        .unwrap()
+    );
+    let outcome = shutdown_direct_ipc(
+        &address,
+        Some(&test_context(&root)),
+        Duration::from_millis(20),
+    )
+    .unwrap();
     assert_eq!(outcome, c_two::endpoint::DirectIpcShutdownOutcome::Absent);
 }
 
 #[test]
 fn direct_shutdown_receipt_finishes_while_held_checked_view_stays_live() {
+    let root = endpoint_root();
     use c_two::generated::open_held;
 
-    let (runtime, host, _registration, client, _calls) = preparation_fixture(1, 4096);
+    let (runtime, host, _registration, client, _calls) = preparation_fixture(&root, 1, 4096);
     let spec = CompiledSpec::compile(FASTDB_RECORD_U8_SPEC).unwrap();
     let mut builder = Builder::create(&spec).unwrap();
     builder.entry_begin(0, 1).unwrap().value_u8(23).unwrap();
@@ -634,20 +661,27 @@ fn direct_shutdown_receipt_finishes_while_held_checked_view_stays_live() {
 
 #[test]
 fn client_and_host_freeze_only_their_own_role() {
+    let root = endpoint_root();
     use c_two::observe::{RuntimeCallExecutionStats, RuntimeMemoryStats};
     use c_two::{
         ClientConfigPatch, ConfigField, DomainLimitsPatch, LifecycleError, ServerConfigPatch,
     };
 
-    let host_runtime = test_runtime(RuntimeOptions {
-        use_process_relay_anchor: false,
-        ..Default::default()
-    })
+    let host_runtime = test_runtime(
+        &root,
+        RuntimeOptions {
+            use_process_relay_anchor: false,
+            ..Default::default()
+        },
+    )
     .unwrap();
-    let client_runtime = test_runtime(RuntimeOptions {
-        use_process_relay_anchor: false,
-        ..Default::default()
-    })
+    let client_runtime = test_runtime(
+        &root,
+        RuntimeOptions {
+            use_process_relay_anchor: false,
+            ..Default::default()
+        },
+    )
     .unwrap();
     let limits = |memory_budget_bytes, max_outstanding_calls| DomainLimitsPatch {
         memory_budget_bytes,
@@ -733,7 +767,7 @@ fn client_and_host_freeze_only_their_own_role() {
         Err(LifecycleError::ConfigFrozen)
     );
 
-    let unfrozen = test_runtime(RuntimeOptions::default()).unwrap();
+    let unfrozen = test_runtime(&root, RuntimeOptions::default()).unwrap();
     unfrozen
         .update_client_config(client_patch(Set(1024), Set(3)))
         .unwrap();
@@ -773,26 +807,31 @@ fn sdk_call_options_hold_metadata_and_resolve_the_caller_deadline() {
 #[cfg(unix)]
 #[test]
 fn runtime_roots_and_admin_contexts_share_the_core_freeze_authority() {
+    let root = endpoint_root();
     use c_two::endpoint::{
         LocalEndpointContext, LocalEndpointNamespace, LocalEndpointOptions, direct_ipc_endpoint,
         ping_direct_ipc, shutdown_direct_ipc,
     };
     use c_two::{ConfigSources, LifecycleError};
 
-    let first = test_runtime(RuntimeOptions::default()).unwrap();
-    let second = test_runtime(RuntimeOptions::default()).unwrap();
+    let first = test_runtime(&root, RuntimeOptions::default()).unwrap();
+    let second = test_runtime(&root, RuntimeOptions::default()).unwrap();
     // Pure projection uses deliberately absent roots: no fixture directory or endpoint is created.
     // Darwin's sun_path is only 104 bytes, including Core's endpoint suffix.
     let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
     let roots = [
-        std::path::PathBuf::from(format!("/tmp/r{:x}{id:x}a", std::process::id())),
-        std::path::PathBuf::from(format!("/tmp/r{:x}{id:x}b", std::process::id())),
+        endpoint_root::EndpointRoot::absent(
+            format!("/tmp/r{:x}{id:x}a", std::process::id()).into(),
+        ),
+        endpoint_root::EndpointRoot::absent(
+            format!("/tmp/r{:x}{id:x}b", std::process::id()).into(),
+        ),
     ];
     for (runtime, root) in [(&first, &roots[0]), (&second, &roots[1])] {
         runtime
             .set_local_endpoint_with_sources(
                 LocalEndpointOptions {
-                    unix_root: Some(root.clone()),
+                    unix_root: Some(root.path().to_owned()),
                 },
                 ConfigSources::empty(),
             )
@@ -824,7 +863,7 @@ fn runtime_roots_and_admin_contexts_share_the_core_freeze_authority() {
     assert_eq!(
         first.set_local_endpoint_with_sources(
             LocalEndpointOptions {
-                unix_root: Some(roots[1].clone())
+                unix_root: Some(roots[1].path().to_owned())
             },
             ConfigSources::empty(),
         ),
@@ -833,23 +872,24 @@ fn runtime_roots_and_admin_contexts_share_the_core_freeze_authority() {
     first
         .set_local_endpoint_with_sources(
             LocalEndpointOptions {
-                unix_root: Some(roots[0].clone()),
+                unix_root: Some(roots[0].path().to_owned()),
             },
             ConfigSources::empty(),
         )
         .unwrap();
     assert_eq!(first.local_endpoint_context().unwrap(), first_context);
-    assert!(roots.iter().all(|root| !root.exists()));
+    assert!(roots.iter().all(|root| !root.path().exists()));
 }
 
 #[cfg(windows)]
 #[test]
 fn runtime_admin_context_uses_the_windows_namespace_without_unix_overrides() {
+    let root = endpoint_root();
     use c_two::ConfigSources;
     use c_two::endpoint::{
         LocalEndpointContext, LocalEndpointNamespace, LocalEndpointOptions, direct_ipc_endpoint,
     };
-    let runtime = test_runtime(RuntimeOptions::default()).unwrap();
+    let runtime = test_runtime(&root, RuntimeOptions::default()).unwrap();
     runtime
         .set_local_endpoint_with_sources(LocalEndpointOptions::default(), ConfigSources::empty())
         .unwrap();
@@ -877,6 +917,7 @@ impl EncodedService for CountedEcho {
 }
 
 fn preparation_fixture(
+    root: &endpoint_root::EndpointRoot,
     slots: u64,
     bytes: u64,
 ) -> (
@@ -886,15 +927,18 @@ fn preparation_fixture(
     c_two::Client,
     Arc<AtomicU64>,
 ) {
-    let runtime = test_runtime(RuntimeOptions {
-        use_process_relay_anchor: false,
-        client_limits: c_two::DomainLimitsOverrides {
-            max_outstanding_calls: Some(slots),
-            memory_budget_bytes: Some(bytes),
-            ..Default::default()
+    let runtime = test_runtime(
+        root,
+        RuntimeOptions {
+            use_process_relay_anchor: false,
+            client_limits: c_two::DomainLimitsOverrides {
+                max_outstanding_calls: Some(slots),
+                memory_budget_bytes: Some(bytes),
+                ..Default::default()
+            },
+            ..RuntimeOptions::default()
         },
-        ..RuntimeOptions::default()
-    })
+    )
     .unwrap();
     let host = runtime
         .host(HostOptions::default().without_relay())
@@ -904,7 +948,6 @@ fn preparation_fixture(
     let calls = Arc::new(AtomicU64::new(0));
     let service = ServiceDefinition::new(
         &release,
-        release.reference(),
         &route,
         [
             MethodDefinition {
@@ -942,8 +985,9 @@ fn assert_call_error(error: Error, code: ErrorCode) {
 
 #[test]
 fn sdk_preparation_rejects_zero_deadline_and_capacity_before_factories_and_business() {
+    let root = endpoint_root();
     use c_two::{CallOptions, CallTimeout};
-    let (runtime, _host, mut registration, client, calls) = preparation_fixture(0, 0);
+    let (runtime, _host, mut registration, client, calls) = preparation_fixture(&root, 0, 0);
     let factories = Arc::new(AtomicU64::new(0));
     for (timeout, expected) in [
         (
@@ -993,10 +1037,11 @@ fn sdk_preparation_rejects_zero_deadline_and_capacity_before_factories_and_busin
 
 #[test]
 fn sdk_preparation_charges_before_copy_and_keeps_the_original_serialization_deadline() {
+    let root = endpoint_root();
     use c_two::{
         CallOptions, CallTimeout, ClientConfigPatch, ConfigField, DomainLimitsPatch, LifecycleError,
     };
-    let (runtime, _host, mut registration, client, calls) = preparation_fixture(1, 8);
+    let (runtime, _host, mut registration, client, calls) = preparation_fixture(&root, 1, 8);
     let finite = client.with_call_options(CallOptions::with_timeout(CallTimeout::After(
         Duration::from_secs(1),
     )));

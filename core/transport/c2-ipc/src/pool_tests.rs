@@ -895,25 +895,26 @@ impl CrmCallback for Echo {
 fn registration_attestation_accepts_committed_closed_route() {
     let mut serving = Serving::new();
     let address = "ipc://closed_route";
-    let expected = c2_contract::ExpectedRouteContract {
-        route_name: "grid".into(),
-        crm_ns: "test.pool".into(),
-        crm_name: "Grid".into(),
-        crm_ver: "0.1.0".into(),
-        abi_hash: "01".repeat(32),
-        signature_hash: "02".repeat(32),
-    };
+    let expected = c2_contract::ExpectedRouteContract::new(
+        "grid",
+        "test.pool",
+        "Grid",
+        "0.1.0",
+        "01".repeat(32),
+        "02".repeat(32),
+    )
+    .unwrap();
     let endpoint = serving.context.endpoint(address).unwrap();
     let server = Arc::new(Server::new_with_endpoint(endpoint, ServerIpcConfig::default()).unwrap());
     let built = server
         .build_route(
             RouteBuildSpec {
-                name: expected.route_name.clone(),
-                crm_ns: expected.crm_ns.clone(),
-                crm_name: expected.crm_name.clone(),
-                crm_ver: expected.crm_ver.clone(),
-                abi_hash: expected.abi_hash.clone(),
-                signature_hash: expected.signature_hash.clone(),
+                name: expected.route_name().to_owned(),
+                crm_ns: expected.crm_ns().to_owned(),
+                crm_name: expected.crm_name().to_owned(),
+                crm_ver: expected.crm_ver().to_owned(),
+                abi_hash: expected.abi_hash().to_owned(),
+                signature_hash: expected.signature_hash().to_owned(),
                 method_names: vec!["ping".into()],
                 access_map: HashMap::new(),
                 concurrency_mode: ConcurrencyMode::ReadParallel,
@@ -990,14 +991,15 @@ fn retired_pool_client_preserves_sent_reply(discard: bool, force_close: bool) {
     } else {
         "ipc://pool_retirement_sent_reply"
     };
-    let expected = c2_contract::ExpectedRouteContract {
-        route_name: "grid".into(),
-        crm_ns: "test.pool".into(),
-        crm_name: "Grid".into(),
-        crm_ver: "0.1.0".into(),
-        abi_hash: "01".repeat(32),
-        signature_hash: "02".repeat(32),
-    };
+    let expected = c2_contract::ExpectedRouteContract::new(
+        "grid",
+        "test.pool",
+        "Grid",
+        "0.1.0",
+        "01".repeat(32),
+        "02".repeat(32),
+    )
+    .unwrap();
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (resume_tx, resume_rx) = std::sync::mpsc::channel();
     let endpoint = serving.context.endpoint(address).unwrap();
@@ -1005,12 +1007,12 @@ fn retired_pool_client_preserves_sent_reply(discard: bool, force_close: bool) {
     let built = server
         .build_route(
             RouteBuildSpec {
-                name: expected.route_name.clone(),
-                crm_ns: expected.crm_ns.clone(),
-                crm_name: expected.crm_name.clone(),
-                crm_ver: expected.crm_ver.clone(),
-                abi_hash: expected.abi_hash.clone(),
-                signature_hash: expected.signature_hash.clone(),
+                name: expected.route_name().to_owned(),
+                crm_ns: expected.crm_ns().to_owned(),
+                crm_name: expected.crm_name().to_owned(),
+                crm_ver: expected.crm_ver().to_owned(),
+                abi_hash: expected.abi_hash().to_owned(),
+                signature_hash: expected.signature_hash().to_owned(),
                 method_names: vec!["ping".into()],
                 access_map: HashMap::new(),
                 concurrency_mode: ConcurrencyMode::Parallel,

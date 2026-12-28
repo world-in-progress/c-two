@@ -171,22 +171,21 @@ def mesh(monkeypatch, request, tmp_path):
                 relay.close()
             except Exception as error:
                 cleanup_errors.append(error)
-        scenario.http.close()
-        assert not cleanup_errors, cleanup_errors
-        if root is not None:
-            assert not list(Path(root).glob("*.lease"))
-            assert not any(path.is_socket() for path in Path(root).iterdir())
-            shutil.rmtree(root)
-        new_variant = (request.node.name.endswith(("[relay_aware_local_ipc]", "[force_leave]"))
-                       or request.node.path.name == "test_typescript_route_identity_mesh.py")
-        if new_variant:
-            request.node.user_properties.append(("route_identity_mesh_cleanup", json.dumps({
-                "host_process_count": len(hosts), "relay_process_count": len(relays),
-                "hosts_closed": all(host.process.poll() is not None for host in hosts),
-                "relays_closed": all(relay.process.poll() is not None for relay in relays),
-                "ipc_root_removed": root is None or not Path(root).exists(),
-                "errors": [repr(error) for error in cleanup_errors],
-            })))
+        try:
+            scenario.http.close()
+            if root is not None and not cleanup_errors:
+                assert not list(Path(root).glob("*.lease"))
+                assert not any(path.is_socket() for path in Path(root).iterdir())
+                shutil.rmtree(root)
+        except Exception as error:
+            cleanup_errors.append(error)
+        request.node.user_properties.append(("route_identity_mesh_cleanup", json.dumps({
+            "host_process_count": len(hosts), "relay_process_count": len(relays),
+            "hosts_closed": all(host.process.poll() is not None for host in hosts),
+            "relays_closed": all(relay.process.poll() is not None for relay in relays),
+            "ipc_root_removed": root is None or not Path(root).exists(),
+            "errors": [repr(error) for error in cleanup_errors],
+        })))
         assert not cleanup_errors, cleanup_errors
 
 
@@ -305,10 +304,18 @@ def test_unreachable_owner_keeps_name_until_host_withdraws(mesh, release, record
         assert response.status_code == 200, response.text
     wait_state(lambda: mesh.routes(b, name), lambda rows: not rows)
     _registered(host_b)
+    early_path = None
     if release == "force_leave":
-        # The registration succeeded while A still had its original route:
-        # force-leave, rather than A's withdrawal, freed B's authority.
+        # Both advertised relay endpoints are still blocked. Resolve at B
+        # and call its new registration over local IPC while A still owns its copy.
         assert len(mesh.routes(a, name)) == 1
+        with client.connect(Lifecycle, name=name, address=None, timeout=5) as proxy:
+            early_path = proxy.client.observed_path
+            assert early_path == "relay_aware_local_ipc"
+            reply = proxy.call("force_leave")
+            assert reply["resource"] == host_b.identity["server_id"]
+            assert reply["server_instance_id"] == host_b.identity["server_instance_id"]
+        assert [row["method"] for row in host_b.records()] == ["call"]
         assert host_a.command("unregister")["unregistered"]
         a.gate.restore()
         b.gate.restore()
@@ -328,11 +335,13 @@ def test_unreachable_owner_keeps_name_until_host_withdraws(mesh, release, record
         assert reply["server_instance_id"] == host_b.identity["server_instance_id"]
         paths.append(proxy.client.observed_path)
     assert host_a.records() == []
-    assert [row["method"] for row in host_b.records()] == ["call", "call"]
+    expected_calls = 3 if release == "force_leave" else 2
+    assert [row["method"] for row in host_b.records()] == ["call"] * expected_calls
     if release == "force_leave":
         record_property("route_identity_g8", json.dumps({
             "release": release, "holder": host_a.identity, "new_owner": host_b.identity,
             "failed_acquisitions": acquisition_failures,
+            "before_owner_recovery_path": early_path,
             "paths": paths, "callbacks": host_b.records(),
         }))
 

@@ -57,14 +57,6 @@ fn consume_generated(execute: bool) {
         &ContractCodegenOptions::default(),
     )
     .unwrap();
-    let source = std::str::from_utf8(tree.get("rust/c_two_contract.rs").unwrap().bytes()).unwrap();
-    assert_eq!(
-        source
-            .matches("c_two::generated::release_held_after_error(&mut held)")
-            .count(),
-        2
-    );
-    assert!(!source.contains("let _ = held.release()"));
     let temp = tempfile::tempdir().unwrap();
     tree.publish_new_tree(&temp.path().join("generated"))
         .unwrap();

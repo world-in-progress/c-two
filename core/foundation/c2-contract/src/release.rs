@@ -2,8 +2,9 @@ use crate::descriptor::canonical_json;
 use crate::{
     ContractError, ExpectedRouteContract, ValidatedContractDescriptor,
     admission::{JsonDocumentKind, parse_bounded_json},
-    validate_contract_hash, validate_contract_text_field, validate_expected_route_contract,
+    validate_contract_hash, validate_contract_text_field,
 };
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 use serde_json::Value;
 use std::fmt;
 use std::str::FromStr;
@@ -98,16 +99,15 @@ impl ContractRelease {
         &self,
         route_name: impl Into<String>,
     ) -> Result<ExpectedRouteContract, ContractError> {
-        let expected = ExpectedRouteContract {
-            route_name: route_name.into(),
-            crm_ns: self.descriptor.crm_namespace().to_string(),
-            crm_name: self.descriptor.crm_name().to_string(),
-            crm_ver: self.descriptor.crm_version().to_string(),
-            abi_hash: self.descriptor.abi_hash().to_string(),
-            signature_hash: self.descriptor.signature_hash().to_string(),
-        };
-        validate_expected_route_contract(&expected)?;
-        Ok(expected)
+        let descriptor = self.descriptor();
+        ExpectedRouteContract::new(
+            route_name,
+            descriptor.crm_namespace(),
+            descriptor.crm_name(),
+            descriptor.crm_version(),
+            descriptor.abi_hash(),
+            descriptor.signature_hash(),
+        )
     }
 }
 
@@ -118,6 +118,24 @@ pub struct ContractReleaseRef {
     crm_name: String,
     crm_version: String,
     descriptor_sha256: ContractDescriptorDigest,
+}
+
+impl Serialize for ContractReleaseRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut release = serializer.serialize_struct("ContractReleaseRef", 4)?;
+        release.serialize_field("schema", self.schema())?;
+        release.serialize_field("contract_schema", self.contract_schema())?;
+        release.serialize_field(
+            "crm",
+            &std::collections::BTreeMap::from([
+                ("namespace", self.crm_namespace()),
+                ("name", self.crm_name()),
+                ("version", self.crm_version()),
+            ]),
+        )?;
+        release.serialize_field("descriptor_sha256", self.descriptor_sha256.as_str())?;
+        release.end()
+    }
 }
 
 impl ContractReleaseRef {
@@ -195,16 +213,9 @@ impl ContractReleaseRef {
     }
 
     pub fn to_canonical_json(&self) -> Result<String, ContractError> {
-        Ok(canonical_json(&serde_json::json!({
-            "schema": CONTRACT_RELEASE_REF_SCHEMA,
-            "contract_schema": self.contract_schema,
-            "crm": {
-                "namespace": self.crm_namespace,
-                "name": self.crm_name,
-                "version": self.crm_version,
-            },
-            "descriptor_sha256": self.descriptor_sha256.as_str(),
-        })))
+        let value = serde_json::to_value(self)
+            .map_err(|error| ContractError::InvalidReleaseRefJson(error.to_string()))?;
+        Ok(canonical_json(&value))
     }
 
     pub fn verify_release(&self, release: &ContractRelease) -> Result<(), ContractError> {

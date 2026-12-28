@@ -63,7 +63,6 @@ fn runtime_shutdown_preserves_dispatched_ipc_call_past_observation_budget() {
             .register(
                 ServiceDefinition::new(
                     &release,
-                    release.reference(),
                     "echo",
                     [
                         MethodDefinition {

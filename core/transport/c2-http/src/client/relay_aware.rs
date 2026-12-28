@@ -173,8 +173,6 @@ impl RelayAwareHttpClient {
         budget: DomainBudget,
     ) -> Result<Self, HttpError> {
         c2_config::ensure_owner_process()?;
-        c2_contract::validate_expected_route_contract(&expected)
-            .map_err(|err| HttpError::InvalidInput(err.to_string()))?;
         // HTTP construction must not require a local logon SID or resolve an IPC
         // root. Local selection derives the platform default lazily.
         Ok(Self {
@@ -233,7 +231,7 @@ impl RelayAwareHttpClient {
     }
 
     pub fn route_name(&self) -> &str {
-        &self.expected.route_name
+        &self.expected.route_name()
     }
 
     pub fn call(
@@ -980,12 +978,12 @@ fn route_matches_expected_contract(
     route: &RelayRouteInfo,
     expected: &ExpectedRouteContract,
 ) -> bool {
-    route.name == expected.route_name
-        && route.crm_ns == expected.crm_ns
-        && route.crm_name == expected.crm_name
-        && route.crm_ver == expected.crm_ver
-        && route.abi_hash == expected.abi_hash
-        && route.signature_hash == expected.signature_hash
+    route.name == expected.route_name()
+        && route.crm_ns == expected.crm_ns()
+        && route.crm_name == expected.crm_name()
+        && route.crm_ver == expected.crm_ver()
+        && route.abi_hash == expected.abi_hash()
+        && route.signature_hash == expected.signature_hash()
 }
 
 fn relay_anchor_allows_local_ipc(anchor_url: &str) -> bool {
@@ -1056,14 +1054,15 @@ mod tests {
         "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
     fn expected_contract() -> ExpectedRouteContract {
-        ExpectedRouteContract {
-            route_name: "grid".to_string(),
-            crm_ns: "test.grid".to_string(),
-            crm_name: "Grid".to_string(),
-            crm_ver: "0.1.0".to_string(),
-            abi_hash: TEST_ABI_HASH.to_string(),
-            signature_hash: TEST_SIGNATURE_HASH.to_string(),
-        }
+        ExpectedRouteContract::new(
+            "grid".to_string(),
+            "test.grid".to_string(),
+            "Grid".to_string(),
+            "0.1.0".to_string(),
+            TEST_ABI_HASH.to_string(),
+            TEST_SIGNATURE_HASH.to_string(),
+        )
+        .unwrap()
     }
 
     fn route_info(name: String, relay_url: String) -> RelayRouteInfo {

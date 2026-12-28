@@ -334,8 +334,15 @@ fn run_client(address: &str, route_name: &str, label: &str) -> Result<(), Box<dy
         use_process_relay_anchor: false,
         ..RuntimeOptions::default()
     })?;
-    let mut wrong = contract::expected_route(route_name)?;
-    wrong.abi_hash = "0".repeat(64);
+    let expected = contract::expected_route(route_name)?;
+    let wrong = c_two::contract::ExpectedRouteContract::new(
+        expected.route_name(),
+        expected.crm_ns(),
+        expected.crm_name(),
+        expected.crm_ver(),
+        "0".repeat(64),
+        expected.signature_hash(),
+    )?;
     match runtime.connect(
         wrong,
         Connect::DirectIpc {

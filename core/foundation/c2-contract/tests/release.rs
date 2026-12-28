@@ -138,16 +138,16 @@ fn release_projects_runtime_contract_only_after_route_is_supplied() {
     let release = ContractRelease::from_descriptor_json(DESCRIPTOR.as_bytes()).unwrap();
     let expected = release.expected_route("catalog/grid").unwrap();
 
-    assert_eq!(expected.route_name, "catalog/grid");
-    assert_eq!(expected.crm_ns, "test.contract-release");
-    assert_eq!(expected.crm_name, "Portable");
-    assert_eq!(expected.crm_ver, "0.1.0");
+    assert_eq!(expected.route_name(), "catalog/grid");
+    assert_eq!(expected.crm_ns(), "test.contract-release");
+    assert_eq!(expected.crm_name(), "Portable");
+    assert_eq!(expected.crm_ver(), "0.1.0");
     assert_eq!(
-        expected.abi_hash,
+        expected.abi_hash(),
         "bec2fee73f9a2476c311de20e40e584d0c7ff6bcadd38c0b4fe3e683ec2540fe"
     );
     assert_eq!(
-        expected.signature_hash,
+        expected.signature_hash(),
         "c4cd2cf04caa63f12f702868524787c95c4f5bc00a7c7212bd1f807b32647940"
     );
 }
@@ -255,4 +255,75 @@ fn fastdb_nested_value_remains_opaque_but_digest_covered() {
     let changed = ContractRelease::from_descriptor_json(changed.as_bytes()).unwrap();
 
     assert_ne!(original.descriptor_sha256(), changed.descriptor_sha256());
+}
+
+#[test]
+fn expected_route_constructor_rejects_each_invalid_identity_field() {
+    use c2_contract::{ContractError, ExpectedRouteContract};
+
+    let valid = [
+        "catalog/grid",
+        "test.contract-release",
+        "Portable",
+        "0.1.0",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    ];
+    let new = |[route, ns, name, version, abi, signature]: [&str; 6]| {
+        ExpectedRouteContract::new(route, ns, name, version, abi, signature)
+    };
+    for (index, malformed, expected) in [
+        (
+            0,
+            " catalog/grid",
+            ContractError::SurroundingWhitespace {
+                field: "route name",
+            },
+        ),
+        (
+            1,
+            "test/namespace",
+            ContractError::Separator {
+                field: "crm namespace",
+            },
+        ),
+        (2, "", ContractError::Empty { field: "crm name" }),
+        (
+            3,
+            "0.1\n.0",
+            ContractError::ControlCharacter {
+                field: "crm version",
+            },
+        ),
+        (
+            4,
+            "not-a-sha256",
+            ContractError::InvalidHash { field: "abi_hash" },
+        ),
+        (
+            5,
+            "",
+            ContractError::InvalidHash {
+                field: "signature_hash",
+            },
+        ),
+    ] {
+        let mut fields = valid;
+        fields[index] = malformed;
+        assert_eq!(new(fields).unwrap_err(), expected);
+    }
+    let expected = new(valid).unwrap();
+    assert_eq!(
+        expected
+            .with_route_name("catalog/other")
+            .unwrap()
+            .route_name(),
+        "catalog/other"
+    );
+    assert_eq!(
+        expected.with_route_name("").unwrap_err(),
+        ContractError::Empty {
+            field: "route name"
+        }
+    );
 }

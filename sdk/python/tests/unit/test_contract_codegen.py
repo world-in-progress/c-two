@@ -166,7 +166,7 @@ def test_generated_python_project_imports_with_installed_fastdb_projection(
     assert completed.returncode == 0, completed.stderr
 
 
-def test_generated_python_decoder_closes_owner_and_preserves_digest_error(
+def test_generated_python_codec_error_and_release_boundaries(
     tmp_path: Path,
 ) -> None:
     generated = cc.contract.compile_artifacts(FIXTURE.read_bytes(), target="python")
@@ -195,17 +195,15 @@ class CompiledSpec:
 
 class Payload:
     @classmethod
-    def open_copy(cls, _spec, _data):
-        events.append("open")
+    def open_copy(cls, _spec, data):
+        events.append(("open", data))
+        if data == b"bad":
+            raise RuntimeError("open failed")
         return cls()
 
     def require_spec_sha256(self, _expected):
         events.append("require")
         raise RuntimeError("digest guard failed")
-
-    def close(self):
-        events.append("close")
-        raise RuntimeError("close also failed")
 
 
 class Builder:
@@ -235,18 +233,31 @@ class View:
             sys.executable,
             "-c",
             (
-                "from fastdb4py.payload import events; "
+                "from fastdb4py.payload import Payload, events; "
                 "from c_two.error import ErrorCode, SerializationError; "
                 "import c_two_contract as contract; "
-                "\ntry:\n"
-                "    contract.decode_method_1_echo_output(b'x')\n"
+                "\ndecoded = contract.decode_method_1_echo_output(b'ok')\n"
+                "assert isinstance(decoded, Payload)\n"
+                "assert events == [('open', b'ok')], events\n"
+                "events.clear()\n"
+                "try:\n"
+                "    contract.decode_method_1_echo_output(b'bad')\n"
                 "except SerializationError as error:\n"
-                "    assert error.code == ErrorCode.ClientOutputDeserializing, error.code\n"
-                "    assert 'digest guard failed' in error.message, error.message\n"
-                "    assert not error.details, error.details\n"
+                "    assert error.code == ErrorCode.ClientOutputFromBuffer, error.code\n"
+                "    assert 'open failed' in error.message, error.message\n"
                 "else:\n"
-                "    raise AssertionError('digest guard unexpectedly succeeded')\n"
-                "assert events == ['open', 'require', 'close'], events\n"
+                "    raise AssertionError('open_copy unexpectedly succeeded')\n"
+                "assert events == [('open', b'bad')], events\n"
+                "events.clear()\n"
+                "try:\n"
+                "    contract.encode_method_1_echo_input(Payload())\n"
+                "except SerializationError as error:\n"
+                "    assert error.code == ErrorCode.ClientInputSerializing, error.code\n"
+                "    assert error.transport_phase == 'pre_dispatch', error.transport_phase\n"
+                "    assert 'digest guard failed' in error.message, error.message\n"
+                "else:\n"
+                "    raise AssertionError('encode digest guard unexpectedly succeeded')\n"
+                "assert events == ['require'], events\n"
                 "events.clear()\n"
                 "class CopyAndReleaseFail:\n"
                 "    def __bytes__(self):\n"

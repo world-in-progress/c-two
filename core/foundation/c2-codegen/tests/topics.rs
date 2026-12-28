@@ -180,14 +180,7 @@ fn python_target_generates_typed_subscription_client_methods() {
              \x20   except BaseException as exc:\n\
              \x20       raise _serialization_error(ErrorCode.ClientOutputFromBuffer, exc) from exc\n"
         ),
-        &format!(
-            "\x20   try:\n\
-             \x20       payload.require_spec_sha256(_PAYLOAD_{state_digest}.PAYLOAD_SHA256_BYTES)\n\
-             \x20   except BaseException as exc:\n\
-             \x20       _release_failed_payload(payload)\n\
-             \x20       raise _serialization_error(ErrorCode.ClientOutputDeserializing, exc) from exc\n\
-             \x20   return payload\n"
-        ),
+        "return Payload.open_copy(spec, data)",
         // The unary client surface stays intact next to the topic surface.
         "    def method_1_echo(self, payload: Payload, *, call_id: str | None = None) -> Payload:",
     ] {

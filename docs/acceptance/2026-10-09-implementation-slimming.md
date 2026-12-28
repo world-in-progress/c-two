@@ -36,7 +36,7 @@ Python `transport/protocol.py` 在 SDK 生产代码中没有导入者；`transpo
 
 建议清理完整调用链和已失去产品意义的测试，保留 Rust 协议边界测试、真实 SDK/IPC 互操作及异常输入覆盖。删除 Python 导出会改变低层内部表面，实施时应扫描项目内生成代码和公开文档，不保留仅为旧实验入口服务的别名。
 
-依据：旧控制编解码、Python wire 投影、Python 协议门面、[MethodTable 与旧包装](../../sdk/python/src/c_two/transport/wire.py)、[ResponseData](../../core/transport/c2-ipc/src/response.rs)。
+依据：旧控制编解码、Python wire 投影、Python 协议门面、`sdk/python/src/c_two/transport/wire.py`（已退役的 `MethodTable` 与旧包装）、[ResponseData](../../core/transport/c2-ipc/src/response.rs)。
 
 ### 2. 清理 Python 分发链中的空参数和重复结果转换
 

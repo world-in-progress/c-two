@@ -407,15 +407,15 @@ mod endpoint_context_transport_tests {
     }
 
     fn contract() -> c2_contract::ExpectedRouteContract {
-        c2_contract::ExpectedRouteContract {
-            route_name: "grid".into(),
-            crm_ns: "test.context".into(),
-            crm_name: "Grid".into(),
-            crm_ver: "0.1.0".into(),
-            abi_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
-            signature_hash: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-                .into(),
-        }
+        c2_contract::ExpectedRouteContract::new(
+            "grid",
+            "test.context",
+            "Grid",
+            "0.1.0",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+        .unwrap()
     }
 
     async fn register(server: &Server, tag: u8) {
@@ -423,12 +423,12 @@ mod endpoint_context_transport_tests {
         let built = server
             .build_route(
                 RouteBuildSpec {
-                    name: expected.route_name,
-                    crm_ns: expected.crm_ns,
-                    crm_name: expected.crm_name,
-                    crm_ver: expected.crm_ver,
-                    abi_hash: expected.abi_hash,
-                    signature_hash: expected.signature_hash,
+                    name: expected.route_name().to_owned(),
+                    crm_ns: expected.crm_ns().to_owned(),
+                    crm_name: expected.crm_name().to_owned(),
+                    crm_ver: expected.crm_ver().to_owned(),
+                    abi_hash: expected.abi_hash().to_owned(),
+                    signature_hash: expected.signature_hash().to_owned(),
                     method_names: vec!["tag".into()],
                     access_map: HashMap::new(),
                     concurrency_mode: ConcurrencyMode::ReadParallel,

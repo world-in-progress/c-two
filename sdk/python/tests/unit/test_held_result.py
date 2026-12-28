@@ -11,32 +11,28 @@ class TestHeldResultBasic:
 
     def test_access_value(self):
         from c_two.crm.transferable import HeldResult
-        hr = HeldResult(42, release_cb=None)
+        hr = HeldResult(42)
         assert hr.value == 42
 
     def test_release_clears_value(self):
         from c_two.crm.transferable import HeldResult
-        released = []
-        hr = HeldResult('data', release_cb=lambda: released.append(True))
+        hr = HeldResult('data')
         hr.release()
-        assert released == [True]
         with pytest.raises(Exception):
             _ = hr.value
 
     def test_double_release_is_noop(self):
         from c_two.crm.transferable import HeldResult
         count = []
-        hr = HeldResult(99, release_cb=lambda: count.append(1))
+        hr = HeldResult(99, invalidate_cb=count.append)
         hr.release()
         hr.release()
-        assert len(count) == 1
+        assert count == [99]
 
     def test_context_manager(self):
         from c_two.crm.transferable import HeldResult
-        released = []
-        with HeldResult('ctx', release_cb=lambda: released.append(True)) as held:
+        with HeldResult('ctx') as held:
             assert held.value == 'ctx'
-        assert released == [True]
         with pytest.raises(Exception):
             _ = held.value
 
@@ -47,11 +43,11 @@ class TestHeldResultBasic:
         prior = KeyError('body context')
         explicit_cause = LookupError('body cause')
 
-        def release():
+        def invalidate(_):
             raise RuntimeError('cleanup failed')
 
         with pytest.raises(ValueError, match='body failed') as raised:
-            with HeldResult('value', release_cb=release):
+            with HeldResult('value', invalidate_cb=invalidate):
                 try:
                     raise prior
                 except KeyError:
@@ -59,22 +55,19 @@ class TestHeldResultBasic:
 
         assert raised.value is body_error
         assert body_error.__cause__ is explicit_cause
-        assert isinstance(body_error.__context__, RuntimeError)
-        assert str(body_error.__context__) == 'cleanup failed'
-        assert body_error.__context__.__context__ is prior
+        from c_two.error import SerializationError
+
+        cleanup = body_error.__context__
+        assert isinstance(cleanup, SerializationError)
+        assert isinstance(cleanup.__cause__, RuntimeError)
+        assert str(cleanup.__cause__) == 'cleanup failed'
+        assert cleanup.__context__ is prior
         if sys.version_info >= (3, 11):
             assert 'cleanup failed' in ''.join(traceback.format_exception(body_error))
 
-    def test_none_release_cb(self):
-        from c_two.crm.transferable import HeldResult
-        hr = HeldResult('no-shm', release_cb=None)
-        hr.release()
-        with pytest.raises(Exception):
-            _ = hr.value
-
     def test_del_warns_if_not_released(self):
         from c_two.crm.transferable import HeldResult
-        hr = HeldResult('leak', release_cb=lambda: None)
+        hr = HeldResult('leak')
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter('always')
             hr.__del__()
@@ -107,27 +100,23 @@ class TestHeldResultBasic:
         monkeypatch.setattr(sys, 'unraisablehook', report)
         cycle = []
 
-        def release(cycle=cycle):
-            events.append('release')
+        def invalidate(value, cycle=cycle):
+            events.append(('invalidate', value))
             cycle.clear()
 
-        held = HeldResult(
-            'value',
-            release_cb=release,
-            invalidate_cb=lambda value: events.append(('invalidate', value)),
-        )
+        held = HeldResult('value', invalidate_cb=invalidate)
         cycle.append(held)
         with warnings.catch_warnings():
             warnings.simplefilter('error', ResourceWarning)
-            del held, cycle, release
+            del held, cycle, invalidate
             gc.collect()
 
-        assert events == [('invalidate', 'value'), 'release']
+        assert events == [('invalidate', 'value')]
         assert reported == [ResourceWarning]
 
     def test_del_no_warn_if_already_released(self):
         from c_two.crm.transferable import HeldResult
-        hr = HeldResult('ok', release_cb=lambda: None)
+        hr = HeldResult('ok')
         hr.release()
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter('always')
@@ -160,21 +149,11 @@ class TestHeldResultBasic:
         assert 'release() did not complete' in str(caught[0].message)
         assert 'without release()' not in str(caught[0].message)
 
-    def test_release_cb_exception_is_propagated_after_owner_is_closed(self):
-        from c_two.crm.transferable import HeldResult
-        def bad_cb():
-            raise RuntimeError('boom')
-        hr = HeldResult('err', release_cb=bad_cb)
-        with pytest.raises(RuntimeError, match='boom'):
-            hr.release()
-        with pytest.raises(Exception):
-            _ = hr.value
-
     def test_unsafe_buffer_exposes_held_memoryview_until_release(self):
         from c_two.crm.transferable import HeldResult
 
         raw = memoryview(b'abc')
-        hr = HeldResult('value', release_cb=raw.release, buffer=raw)
+        hr = HeldResult('value', buffer=raw)
 
         assert bytes(hr.unsafe_buffer) == b'abc'
         assert not hasattr(type(hr), 'buffer')
@@ -182,8 +161,10 @@ class TestHeldResultBasic:
 
         hr.release()
 
-        with pytest.raises(Exception):
+        with pytest.raises(RuntimeError, match='buffer no longer accessible'):
             _ = hr.unsafe_buffer
+        with pytest.raises(ValueError, match='released memoryview'):
+            bytes(raw)
 
     def test_release_does_not_invalidate_external_owner_by_default(self):
         from c_two.crm.transferable import HeldResult
@@ -195,7 +176,7 @@ class TestHeldResultBasic:
                 self.invalidated = True
 
         owner = Owner()
-        HeldResult(owner, release_cb=None).release()
+        HeldResult(owner).release()
         assert owner.invalidated is False
 
     def test_invalidation_failure_does_not_skip_local_release(self):
@@ -207,14 +188,13 @@ class TestHeldResultBasic:
             events.append('invalidate')
             raise RuntimeError('invalidate failed')
 
-        def release():
-            events.append('release')
+        class Source:
+            def release(self):
+                events.append('release')
 
-        held = HeldResult(
-            'value',
-            release_cb=release,
-            invalidate_cb=invalidate,
-        )
+        view = memoryview(b'data')
+        held = HeldResult('value', buffer=view, invalidate_cb=invalidate)
+        held._source_buffer = Source()
 
         from c_two.error import ErrorCode, SerializationError
 
@@ -224,10 +204,12 @@ class TestHeldResultBasic:
         assert failure.value.transport_phase is None
 
         assert events == ['invalidate', 'release']
+        with pytest.raises(ValueError, match='released memoryview'):
+            bytes(view)
         with pytest.raises(RuntimeError, match='no longer accessible'):
             _ = held.value
 
-    def test_manual_callback_errors_keep_primary_chain_and_run_once(self):
+    def test_invalidation_and_source_release_errors_keep_primary_chain_and_run_once(self):
         from c_two.crm.transferable import HeldResult
 
         original = LookupError('original cause')
@@ -241,14 +223,16 @@ class TestHeldResultBasic:
             except KeyError:
                 raise ValueError('invalidator failed') from original
 
-        def release():
-            calls.append('release')
-            try:
-                raise OSError('cleanup context')
-            except OSError:
-                raise RuntimeError('cleanup failed')
+        class Source:
+            def release(self):
+                calls.append('release')
+                try:
+                    raise OSError('cleanup context')
+                except OSError:
+                    raise RuntimeError('cleanup failed')
 
-        held = HeldResult('value', release_cb=release, invalidate_cb=invalidate)
+        held = HeldResult('value', invalidate_cb=invalidate)
+        held._source_buffer = Source()
         from c_two.error import SerializationError
 
         with pytest.raises(SerializationError, match='invalidator failed') as raised:
@@ -266,20 +250,16 @@ class TestHeldResultBasic:
         assert calls == ['invalidate', 'release']
 
 
+def test_held_result_constructor_exposes_buffer_and_invalidator():
+    from inspect import signature
+
+    from c_two import HeldResult
+
+    assert tuple(signature(HeldResult).parameters) == ('value', 'buffer', 'invalidate_cb')
+
+
 class TestHoldFunction:
-    """cc.hold() wraps a bound CRM method to inject _c2_buffer='hold'."""
-
-    def test_hold_injects_c2_buffer(self):
-        from c_two.crm.transferable import hold
-
-        class FakeProxy:
-            def compute(self, x, **kwargs):
-                return kwargs
-
-        proxy = FakeProxy()
-        wrapped = hold(proxy.compute)
-        result = wrapped(42)
-        assert result['_c2_buffer'] == 'hold'
+    """cc.hold() retains the result of a bound CRM call."""
 
     def test_hold_rejects_unbound_function(self):
         from c_two.crm.transferable import hold
@@ -296,14 +276,22 @@ class TestHoldFunction:
         with pytest.raises(TypeError):
             hold(42)
 
-    def test_hold_preserves_args(self):
-        from c_two.crm.transferable import hold
+    def test_hold_preserves_args_and_direct_result_identity(self):
+        import c_two as cc
+        from c_two.transport.client.proxy import CRMProxy
 
-        class FakeProxy:
-            def compute(self, a, b, **kwargs):
-                return (a, b, kwargs.get('_c2_buffer'))
+        @cc.crm(namespace='test.hold', version='0.1.0')
+        class Compute:
+            def compute(self, first: object, second: object) -> object: ...
 
-        proxy = FakeProxy()
-        wrapped = hold(proxy.compute)
-        result = wrapped(1, 2)
-        assert result == (1, 2, 'hold')
+        class Resource:
+            def compute(self, first, second):
+                assert first is one
+                assert second is two
+                return result
+
+        one, two, result = object(), object(), object()
+        proxy = Compute()
+        proxy.client = CRMProxy.thread_local(Resource())
+        with proxy, cc.hold(proxy.compute)(one, two) as held:
+            assert held.value is result

@@ -45,9 +45,9 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, TypeVar
 
 from c_two._call_context import AdmissionContext, AdmissionDecision, _UNSET, _Unset
-from c_two.crm.contract import CRMContract, crm_contract, crm_contract_identity
-from c_two.crm.conformance import validate_resource_conformance
-from c_two.crm.meta import _SHUTDOWN_ATTR, get_shutdown_method
+from c_two.crm.contract import CRMContract, _CRMDefinition, crm_contract
+from c_two.crm.conformance import _validate_resource_methods
+from c_two.crm.meta import _SHUTDOWN_ATTR
 from c_two.crm.topic import topic_members
 from c_two.mem import MemoryStats
 from c_two.error import (
@@ -350,12 +350,13 @@ class Runtime:
             dropping the returned object never unregisters it.
         """
         _native.ensure_owner_process()
-        crm_contract_identity(crm_class)
-        validate_resource_conformance(
+        definition = _CRMDefinition.from_class(crm_class)
+        _validate_resource_methods(
             crm_class,
             crm_instance,
+            definition.methods,
         )
-        topics = topic_members(crm_class)
+        topics = definition.topics
         if topic_capacity is not None:
             unknown = sorted(set(topic_capacity) - set(topics))
             if unknown:
@@ -377,7 +378,7 @@ class Runtime:
                 serialized_initial[topic_name] = encode_topic_initial_value(
                     topics[topic_name].binding, value,
                 )
-        shutdown_method = get_shutdown_method(crm_class)
+        shutdown_method = definition.shutdown_method
         resource_type = type(crm_instance)
         resource_members = {
             name for base in resource_type.__mro__ for name in vars(base)
@@ -406,8 +407,8 @@ class Runtime:
                     server = self._ensure_server_bridge()
                     created_server = True
 
-                native_registration = server.register_crm(
-                    crm_class,
+                native_registration = server._register_crm(
+                    definition,
                     crm_instance,
                     concurrency,
                     name=name,
@@ -603,7 +604,7 @@ class Runtime:
                 if status is not None:
                     raise ResourceUnavailable(f"Relay error: {status}") from exc
                 raise
-            mode = getattr(client, 'mode', 'http')
+            mode = client.mode
             if mode == 'ipc':
                 proxy = CRMProxy.ipc(
                     client,

@@ -317,7 +317,7 @@ def test_remote_ipc_scheduler_max_workers_shares_with_local_thread_calls():
     direct_address = cc.server_address()
     assert direct_address is not None
 
-    resource = _get_default_runtime()._server._slots['mixed_limit_workers'].crm_instance.resource  # noqa: SLF001
+    resource = _get_default_runtime()._server._slots['mixed_limit_workers'].direct_instance  # noqa: SLF001
     local = cc.connect(SharedLimitProbe, name='mixed_limit_workers')
     remote = cc.connect(
         SharedLimitProbe,
@@ -375,7 +375,7 @@ def test_remote_ipc_scheduler_max_pending_shares_with_local_thread_calls():
     direct_address = cc.server_address()
     assert direct_address is not None
 
-    resource = _get_default_runtime()._server._slots['mixed_limit_pending'].crm_instance.resource  # noqa: SLF001
+    resource = _get_default_runtime()._server._slots['mixed_limit_pending'].direct_instance  # noqa: SLF001
     local = cc.connect(SharedLimitProbe, name='mixed_limit_pending')
     remote = cc.connect(
         SharedLimitProbe,

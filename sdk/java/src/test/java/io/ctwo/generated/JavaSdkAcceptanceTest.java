@@ -27,7 +27,8 @@ import io.ctwo.error.ErrorCategory;
 import io.ctwo.error.ErrorCode;
 import io.ctwo.error.ResourceExecutionException;
 import io.ctwo.error.TransportPhase;
-import io.ctwo.internal.NativeCalls;
+import io.ctwo.internal.NativeTestProbes;
+import io.ctwo.internal.ServiceCallbacks;
 import io.fastdb.payload.Access;
 import io.fastdb.payload.BuildPlan;
 import io.fastdb.payload.BuildPolicy;
@@ -141,15 +142,15 @@ final class JavaSdkAcceptanceTest {
                 Client client = connect(runtime, host)) {
             assertFalse(registration.isClosed());
             var stub = new AcceptanceContract.Stub(client);
-            long[] before = NativeCalls.directSlabCounts();
+            long[] before = NativeTestProbes.directSlabCounts();
             try (Payload output = stub.echo(smallPlan)) {
                 assertArrayEquals(small, bytes(output));
             }
-            assertArrayEquals(before, NativeCalls.directSlabCounts());
+            assertArrayEquals(before, NativeTestProbes.directSlabCounts());
             try (Payload output = stub.echo(largePlan)) {
                 assertArrayEquals(large, bytes(output));
             }
-            long[] after = NativeCalls.directSlabCounts();
+            long[] after = NativeTestProbes.directSlabCounts();
             assertEquals(before[0] + 1, after[0], "large request committed into a Core slab");
             assertEquals(before[1] + 1, after[1], "large response committed into a Core slab");
             assertEquals(before[2], after[2]);
@@ -558,6 +559,13 @@ final class JavaSdkAcceptanceTest {
     }
 
     @Test
+    void serviceConstructorChecksBindings() {
+        var incomplete = new ServiceCallbacks(Map.of(), Map.of());
+        assertThrows(IllegalArgumentException.class, () -> new ServiceDefinition(
+                RELEASE, ROUTE, incomplete));
+    }
+
+    @Test
     void topicsPublishPayloadsAndPlansAndKeepHoldsAfterSubscriberClose() {
         byte[] initial = utf8("initial");
         byte[] second = randomBytes(64 * 1024);
@@ -571,15 +579,16 @@ final class JavaSdkAcceptanceTest {
                 Publisher<Payload> publisher = AcceptanceContract.state(registration);
                 Client client = connect(runtime, host)) {
             var stub = new AcceptanceContract.Stub(client);
+            assertThrows(NullPointerException.class, () -> registration.publisher("state", null));
             assertEquals(1, publisher.headSeq(), "initial state exists before subscription");
             try (Subscription<Payload> latest = stub.state(SubscribeOptions.defaults().withStart(TopicStart.LATEST));
                     Subscription<Payload> next = stub.state(SubscribeOptions.defaults().withStart(TopicStart.NEXT))) {
                 assertEquals(1, latest.startSeq());
                 assertEquals(2, next.startSeq());
                 assertDelivery(latest.nextDelivery(), 1, 0, initial);
-                long[] before = NativeCalls.directSlabCounts();
+                long[] before = NativeTestProbes.directSlabCounts();
                 assertEquals(2, publisher.publish(secondPlan));
-                assertEquals(before[2] + 1, NativeCalls.directSlabCounts()[2]);
+                assertEquals(before[2] + 1, NativeTestProbes.directSlabCounts()[2]);
                 assertDelivery(next.nextDelivery(), 2, 0, second);
 
                 assertHeldDeliveryAfterClose(latest, second);

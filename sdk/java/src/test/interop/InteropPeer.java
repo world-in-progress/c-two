@@ -15,7 +15,7 @@ import io.ctwo.error.ErrorCode;
 import io.ctwo.error.ResourceExecutionException;
 import io.ctwo.error.TransportPhase;
 import io.ctwo.generated.test.interop.InteropContract;
-import io.ctwo.internal.NativeCalls;
+import io.ctwo.internal.NativeTestProbes;
 import io.fastdb.payload.BuildPlan;
 import io.fastdb.payload.BuildPolicy;
 import io.fastdb.payload.Builder;
@@ -184,7 +184,7 @@ public final class InteropPeer {
                         .initial_topic_0_events(initial).build());
                 var publisher = InteropContract.registrationTopics(registration).topic_0_events()) {
             resource.publisher = publisher;
-            long before = NativeCalls.directSlabCounts()[1];
+            long before = NativeTestProbes.directSlabCounts()[1];
             System.out.println("READY " + host.address());
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120);
             while (!Files.exists(stop)) {
@@ -194,7 +194,7 @@ public final class InteropPeer {
             check(host.shutdown(TIMEOUT).completed(), "host shutdown completed");
             check(resource.pings.get() == 2 && resource.applies.get() == 1, "Host dispatch counts");
             if (direct) {
-                check(NativeCalls.directSlabCounts()[1] == before + 1, "direct response slab");
+                check(NativeTestProbes.directSlabCounts()[1] == before + 1, "direct response slab");
                 System.out.println("PASS Java direct response slab");
             }
         }
@@ -209,12 +209,12 @@ public final class InteropPeer {
                 var client = new InteropContract.ContractClient(runtime.connect(
                         InteropContract.expectedRoute(ROUTE), mode, TIMEOUT, options))) {
             client.method_0_ping();
-            long before = NativeCalls.directSlabCounts()[0];
+            long before = NativeTestProbes.directSlabCounts()[0];
             try (var plan = echoPlan(echoSpec, DATA); var held = client.hold_method_1_echo(plan)) {
                 verifyEcho(held.value());
             }
             if (direct) {
-                check(NativeCalls.directSlabCounts()[0] == before + 1, "direct request slab");
+                check(NativeTestProbes.directSlabCounts()[0] == before + 1, "direct request slab");
                 System.out.println("PASS Java direct request slab and held response");
             }
 

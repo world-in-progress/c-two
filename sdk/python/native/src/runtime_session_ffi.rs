@@ -690,7 +690,7 @@ impl SessionRegistration {
         match guard.as_ref() {
             Some(registration) => registration.publisher(topic_name),
             None => Err(crate::topic_ffi::registration_closed_error(
-                &self.expected.route_name,
+                self.expected.route_name(),
             )),
         }
     }
@@ -715,7 +715,7 @@ impl SessionRegistration {
     fn close(&self) -> Result<UnregisterOutcome, c2_core::Error> {
         let Some(mut registration) = self.registration.lock().take() else {
             return Err(crate::topic_ffi::registration_closed_error(
-                &self.expected.route_name,
+                self.expected.route_name(),
             ));
         };
         registration.close()
@@ -739,7 +739,7 @@ pub(crate) struct PyNativeRegistration {
 impl PyNativeRegistration {
     #[getter]
     fn route_name(&self) -> &str {
-        &self.shared.expected.route_name
+        self.shared.expected.route_name()
     }
 
     /// Mint a publisher bound to this registration instance. Fails with
@@ -804,17 +804,17 @@ impl PyNativeRegistration {
         let result = py.detach(|| {
             if registration.is_closed() {
                 return Err(crate::topic_ffi::registration_closed_error(
-                    &expected.route_name,
+                    expected.route_name(),
                 ));
             }
             let Some(hook) = registration.admission_hook.as_ref() else {
                 return Ok(None);
             };
             let context = AdmissionContext::new(
-                &expected.route_name,
-                &expected.crm_ns,
-                &expected.crm_name,
-                &expected.crm_ver,
+                expected.route_name(),
+                expected.crm_ns(),
+                expected.crm_name(),
+                expected.crm_ver(),
                 Some(target),
                 access,
                 operation,
@@ -826,7 +826,7 @@ impl PyNativeRegistration {
                 evaluate_admission_hook(hook.as_ref(), &context).map_err(c2_core::Error::from);
             if registration.is_closed() {
                 return Err(crate::topic_ffi::registration_closed_error(
-                    &expected.route_name,
+                    expected.route_name(),
                 ));
             }
             decision
@@ -839,7 +839,7 @@ impl PyNativeRegistration {
             return Ok(None);
         }
         let context = CallContext::new(
-            &expected.route_name,
+            expected.route_name(),
             target,
             operation,
             None,
@@ -2024,7 +2024,7 @@ fn service_definition(
         let release = ContractRelease::from_descriptor_json(descriptor_json)
             .map_err(|error| core_error_to_py(c2_core::Error::from(error)))?;
         let release_expected = release
-            .expected_route(expected.route_name.clone())
+            .expected_route(expected.route_name())
             .map_err(|error| core_error_to_py(c2_core::Error::from(error)))?;
         if release_expected != expected {
             return Err(core_error_to_py(
@@ -2044,23 +2044,16 @@ fn service_definition(
         {
             return ServiceDefinition::new_stream(
                 &release,
-                release.reference(),
-                expected.route_name,
+                expected.route_name(),
                 methods,
                 service,
             )
             .map_err(core_error_to_py)
             .map(|definition| (definition, true));
         }
-        return ServiceDefinition::new(
-            &release,
-            release.reference(),
-            expected.route_name,
-            methods,
-            service,
-        )
-        .map_err(core_error_to_py)
-        .map(|definition| (definition, true));
+        return ServiceDefinition::new(&release, expected.route_name(), methods, service)
+            .map_err(core_error_to_py)
+            .map(|definition| (definition, true));
     }
 
     let digest = contract_descriptor_sha256_hex(descriptor_json)
@@ -2069,9 +2062,9 @@ fn service_definition(
         "schema": "c-two.contract-release-ref.v1",
         "contract_schema": schema,
         "crm": {
-            "namespace": expected.crm_ns,
-            "name": expected.crm_name,
-            "version": expected.crm_ver,
+            "namespace": expected.crm_ns(),
+            "name": expected.crm_name(),
+            "version": expected.crm_ver(),
         },
         "descriptor_sha256": digest,
     }))
@@ -2171,17 +2164,15 @@ fn expected_route_contract(
     abi_hash: &str,
     signature_hash: &str,
 ) -> PyResult<ExpectedRouteContract> {
-    let expected = ExpectedRouteContract {
-        route_name: route_name.to_string(),
-        crm_ns: crm_ns.to_string(),
-        crm_name: crm_name.to_string(),
-        crm_ver: crm_ver.to_string(),
-        abi_hash: abi_hash.to_string(),
-        signature_hash: signature_hash.to_string(),
-    };
-    c2_contract::validate_expected_route_contract(&expected)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    Ok(expected)
+    ExpectedRouteContract::new(
+        route_name,
+        crm_ns,
+        crm_name,
+        crm_ver,
+        abi_hash,
+        signature_hash,
+    )
+    .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
 fn register_outcome_to_dict<'py>(

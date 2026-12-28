@@ -4,13 +4,14 @@ use crate::{
     targets::{TargetMethod, TargetTopic, render_target_artifacts},
 };
 use c2_contract::{
-    BindingDirection, ContractRelease, MethodAccess, MethodMode, NestedFastDbSpec, canonical_json,
-    lower_hex,
+    BindingDirection, ContractRelease, ContractReleaseRef, MethodAccess, MethodMode,
+    NestedFastDbSpec, canonical_json, lower_hex,
 };
 use fastdb::{
     ArtifactKind as FastDbArtifactKind, Capabilities, CodegenOptions as FastDbCodegenOptions,
     CodegenTarget as FastDbCodegenTarget, CompiledSpec,
 };
+use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -91,10 +92,12 @@ pub fn compile_contract_artifacts(
     options: &ContractCodegenOptions,
 ) -> Result<ContractArtifactSet, CodegenError> {
     let descriptor = release.descriptor();
-    let release_ref_json = release.reference().to_canonical_json()?;
+    let release_ref = release.reference();
+    let release_ref_json = release_ref.to_canonical_json()?;
     let mut bindings = Vec::new();
     let mut methods = Vec::new();
     let mut topics = Vec::new();
+    let mut compiled_digests = BTreeMap::new();
     let mut payloads = BTreeMap::<String, PayloadFact>::new();
     let mut payload_artifacts = Vec::new();
 
@@ -106,6 +109,7 @@ pub fn compile_contract_artifacts(
                     nested,
                     target,
                     options,
+                    &mut compiled_digests,
                     &mut payloads,
                     &mut payload_artifacts,
                 )
@@ -126,6 +130,7 @@ pub fn compile_contract_artifacts(
                     nested,
                     target,
                     options,
+                    &mut compiled_digests,
                     &mut payloads,
                     &mut payload_artifacts,
                 )
@@ -166,6 +171,7 @@ pub fn compile_contract_artifacts(
             topic.output(),
             target,
             options,
+            &mut compiled_digests,
             &mut payloads,
             &mut payload_artifacts,
         )?;
@@ -202,7 +208,7 @@ pub fn compile_contract_artifacts(
         release_ref_json.as_bytes().to_vec(),
         ArtifactProvenance::new("c-two", "contract-release-ref")?,
     )?;
-    let manifest_bytes = composition_manifest(target, &release_ref_json, &bindings, &payloads)?;
+    let manifest_bytes = composition_manifest(target, &release_ref, &bindings, &payloads)?;
     let manifest_artifact = ContractArtifact::new(
         "metadata/composition-manifest.json",
         ArtifactKind::Metadata,
@@ -219,13 +225,18 @@ pub fn compile_contract_artifacts(
     composer.finish()
 }
 
-fn compile_binding(
-    nested: &NestedFastDbSpec,
+fn compile_binding<'a>(
+    nested: &'a NestedFastDbSpec,
     target: ContractCodegenTarget,
     options: &ContractCodegenOptions,
+    compiled_digests: &mut BTreeMap<&'a str, String>,
     payloads: &mut BTreeMap<String, PayloadFact>,
     payload_artifacts: &mut Vec<ContractArtifact>,
 ) -> Result<String, CodegenError> {
+    let json = nested.canonical_json();
+    if let Some(digest) = compiled_digests.get(json) {
+        return Ok(digest.clone());
+    }
     let compiled = compile_nested(nested)?;
     let digest = compiled
         .sha256()
@@ -260,6 +271,7 @@ fn compile_binding(
                 second_binding_path: nested.outer_path().to_string(),
             });
         }
+        compiled_digests.insert(json, digest_hex.clone());
         return Ok(digest_hex);
     }
 
@@ -317,6 +329,7 @@ fn compile_binding(
             artifacts: artifact_facts,
         },
     );
+    compiled_digests.insert(json, digest_hex.clone());
     Ok(digest_hex)
 }
 
@@ -325,76 +338,105 @@ fn compile_nested(nested: &NestedFastDbSpec) -> Result<CompiledSpec, CodegenErro
         .map_err(|error| fastdb_error(nested.outer_path(), error))
 }
 
+#[derive(Serialize)]
+struct CompositionManifest<'a> {
+    schema: &'static str,
+    target: &'static str,
+    contract_release: &'a ContractReleaseRef,
+    bindings: Vec<ManifestBinding<'a>>,
+    payloads: Vec<ManifestPayload<'a>>,
+}
+
+#[derive(Serialize)]
+struct ManifestBinding<'a> {
+    outer_path: &'a str,
+    direction: &'static str,
+    fastdb_sha256: &'a str,
+}
+
+#[derive(Serialize)]
+struct ManifestPayload<'a> {
+    fastdb_sha256: &'a str,
+    canonical_spec: Value,
+    manifest: Value,
+    capabilities: ManifestCapabilities,
+    artifacts: Vec<ManifestArtifact<'a>>,
+}
+
+#[derive(Serialize)]
+struct ManifestCapabilities {
+    semantic_flags: u64,
+    operation_flags: u64,
+    codegen_target_flags: u64,
+    direct_build_status: u32,
+}
+
+#[derive(Serialize)]
+struct ManifestArtifact<'a> {
+    path: &'a str,
+    core_path: &'a str,
+    kind: &'static str,
+    sha256: &'a str,
+}
+
 fn composition_manifest(
     target: ContractCodegenTarget,
-    release_ref_json: &str,
+    release_ref: &ContractReleaseRef,
     bindings: &[BindingFact],
     payloads: &BTreeMap<String, PayloadFact>,
 ) -> Result<Vec<u8>, CodegenError> {
-    let release_ref: Value = serde_json::from_str(release_ref_json)
-        .map_err(|error| CodegenError::MetadataSerialization(error.to_string()))?;
-    let binding_values = bindings
+    let bindings = bindings
         .iter()
-        .map(|binding| {
-            serde_json::json!({
-                "outer_path": binding.outer_path,
-                "direction": direction_name(binding.direction),
-                "fastdb_sha256": binding.fastdb_sha256,
-            })
+        .map(|binding| ManifestBinding {
+            outer_path: &binding.outer_path,
+            direction: direction_name(binding.direction),
+            fastdb_sha256: &binding.fastdb_sha256,
         })
-        .collect::<Vec<_>>();
-    let payload_values =
-        payloads
-            .iter()
-            .map(|(sha256, payload)| {
-                let canonical_spec = serde_json::from_slice::<Value>(&payload.canonical_json)
-                    .map_err(|error| CodegenError::FastDbInvalidJson {
-                        binding_path: payload.first_binding_path.clone(),
-                        fact: "canonical specification",
-                        message: error.to_string(),
-                    })?;
-                let manifest =
-                    serde_json::from_slice::<Value>(&payload.manifest_json).map_err(|error| {
-                        CodegenError::FastDbInvalidJson {
-                            binding_path: payload.first_binding_path.clone(),
-                            fact: "manifest",
-                            message: error.to_string(),
-                        }
-                    })?;
-                let artifact_values = payload
+        .collect();
+    let payloads = payloads
+        .iter()
+        .map(|(sha256, payload)| {
+            let parse = |bytes: &[u8], fact| {
+                serde_json::from_slice(bytes).map_err(|error| CodegenError::FastDbInvalidJson {
+                    binding_path: payload.first_binding_path.clone(),
+                    fact,
+                    message: error.to_string(),
+                })
+            };
+            let caps = payload.capabilities;
+            Ok(ManifestPayload {
+                fastdb_sha256: sha256,
+                canonical_spec: parse(&payload.canonical_json, "canonical specification")?,
+                manifest: parse(&payload.manifest_json, "manifest")?,
+                capabilities: ManifestCapabilities {
+                    semantic_flags: caps.semantic_flags,
+                    operation_flags: caps.operation_flags,
+                    codegen_target_flags: caps.codegen_target_flags,
+                    direct_build_status: caps.direct_build_status,
+                },
+                artifacts: payload
                     .artifacts
                     .iter()
-                    .map(|artifact| {
-                        serde_json::json!({
-                            "path": artifact.final_path,
-                            "core_path": artifact.core_path,
-                            "kind": artifact.kind.as_str(),
-                            "sha256": artifact.sha256,
-                        })
+                    .map(|artifact| ManifestArtifact {
+                        path: &artifact.final_path,
+                        core_path: &artifact.core_path,
+                        kind: artifact.kind.as_str(),
+                        sha256: &artifact.sha256,
                     })
-                    .collect::<Vec<_>>();
-                Ok(serde_json::json!({
-                    "fastdb_sha256": sha256,
-                    "canonical_spec": canonical_spec,
-                    "manifest": manifest,
-                    "capabilities": {
-                        "semantic_flags": payload.capabilities.semantic_flags,
-                        "operation_flags": payload.capabilities.operation_flags,
-                        "codegen_target_flags": payload.capabilities.codegen_target_flags,
-                        "direct_build_status": payload.capabilities.direct_build_status,
-                    },
-                    "artifacts": artifact_values,
-                }))
+                    .collect(),
             })
-            .collect::<Result<Vec<_>, CodegenError>>()?;
-    let manifest = serde_json::json!({
-        "schema": "c-two.artifact-composition.v1",
-        "target": target.as_str(),
-        "contract_release": release_ref,
-        "bindings": binding_values,
-        "payloads": payload_values,
-    });
-    Ok(canonical_json(&manifest).into_bytes())
+        })
+        .collect::<Result<_, CodegenError>>()?;
+    let manifest = CompositionManifest {
+        schema: "c-two.artifact-composition.v1",
+        target: target.as_str(),
+        contract_release: release_ref,
+        bindings,
+        payloads,
+    };
+    let value = serde_json::to_value(manifest)
+        .map_err(|error| CodegenError::MetadataSerialization(error.to_string()))?;
+    Ok(canonical_json(&value).into_bytes())
 }
 
 fn direction_name(direction: BindingDirection) -> &'static str {

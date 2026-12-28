@@ -258,9 +258,7 @@ def local_registry(monkeypatch):
     server = object.__new__(NativeServerBridge)
     server._slots_lock = threading.Lock()
     server._slots = {'connect-timeout': SimpleNamespace(
-        direct_instance=resource, scheduler=None,
-        crm_ns=contract.crm_ns, crm_name=contract.crm_name, crm_ver=contract.crm_ver,
-        abi_hash=contract.abi_hash, signature_hash=contract.signature_hash,
+        direct_instance=resource, scheduler=None, contract=contract,
     )}
     registry._server = server
     monkeypatch.setattr(registry_module, '_default_runtime', registry)

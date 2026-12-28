@@ -6,6 +6,7 @@ same exception types and messages.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 import inspect
 import pickle
 
@@ -19,12 +20,14 @@ from c_two.crm.payload_plan import (
 )
 from c_two.crm.stream import _build_stream_wrapper
 from c_two.crm.transferable import _build_transfer_wrapper
+from c_two.transport.client.proxy import CRMProxy
+from tests.fixtures import UnaryClientStub
 
 
-class RecordingClient:
-    supports_direct_call = False
+class RecordingClient(UnaryClientStub):
 
     def __init__(self):
+        super().__init__(self.call)
         self.calls: list[tuple[str, object]] = []
 
     def call(self, method_name: str, payload: object) -> object:
@@ -37,15 +40,19 @@ class FakeNativeStream:
         pass
 
 
-class DirectStreamClient:
-    supports_direct_call = True
+class StreamClient:
 
     def __init__(self):
         self.opened: list[tuple[str, tuple]] = []
 
-    def open_direct_stream(self, method_name: str, values: tuple, *, output):
-        self.opened.append((method_name, values))
-        return FakeNativeStream()
+    def begin_stream(self, method_name):
+        from types import SimpleNamespace
+
+        def stream(data):
+            self.opened.append((method_name, pickle.loads(data)))
+            return FakeNativeStream()
+
+        return SimpleNamespace(stream=stream, close=lambda: None)
 
 
 def build_transfer_wrapper(func):
@@ -73,7 +80,7 @@ def test_exact_positional_call_skips_signature_bind(monkeypatch):
 
     wrapped = build_transfer_wrapper(compute)
     client = RecordingClient()
-    contract = type("Contract", (), {"direction": "->", "client": client})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(client, "binding")})()
     forbid_signature_bind(monkeypatch)
 
     assert wrapped(contract, 1, 2) == (1, 2)
@@ -89,13 +96,13 @@ def test_zero_argument_method_takes_the_fast_path(monkeypatch):
 
     wrapped = build_transfer_wrapper(ping)
     client = RecordingClient()
-    contract = type("Contract", (), {"direction": "->", "client": client})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(client, "binding")})()
     forbid_signature_bind(monkeypatch)
 
     assert wrapped(contract) is None
     method_name, payload = client.calls[0]
     assert method_name == "ping"
-    assert payload is None
+    assert payload == b""
 
 
 def test_hold_through_bound_method_takes_the_fast_path(monkeypatch):
@@ -104,7 +111,7 @@ def test_hold_through_bound_method_takes_the_fast_path(monkeypatch):
 
     wrapped = build_transfer_wrapper(compute)
     client = RecordingClient()
-    crm = type("Crm", (), {"direction": "->", "client": client, "compute": wrapped})()
+    crm = type("Crm", (), {"direction": "->", "client": CRMProxy.ipc(client, "binding"), "compute": wrapped})()
     forbid_signature_bind(monkeypatch)
 
     held = cc.hold(crm.compute)(1, 2)
@@ -122,7 +129,7 @@ def test_hold_kwarg_alone_still_takes_the_fast_path(monkeypatch):
 
     wrapped = build_transfer_wrapper(compute)
     client = RecordingClient()
-    contract = type("Contract", (), {"direction": "->", "client": client})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(client, "binding")})()
     forbid_signature_bind(monkeypatch)
 
     held = wrapped(contract, 1, 2, _c2_buffer="hold")
@@ -142,7 +149,7 @@ def test_missing_default_is_applied_by_the_bind_fallback():
 
     wrapped = build_transfer_wrapper(scale)
     client = RecordingClient()
-    contract = type("Contract", (), {"direction": "->", "client": client})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(client, "binding")})()
 
     assert wrapped(contract, 5) == (5, 10)
     assert pickle.loads(client.calls[0][1]) == (5, 10)
@@ -154,7 +161,7 @@ def test_keyword_argument_binds_through_the_fallback():
 
     wrapped = build_transfer_wrapper(scale)
     client = RecordingClient()
-    contract = type("Contract", (), {"direction": "->", "client": client})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(client, "binding")})()
 
     assert wrapped(contract, 5, factor=2) == (5, 2)
 
@@ -164,7 +171,7 @@ def test_too_many_positional_arguments_keeps_the_bind_error():
         ...
 
     wrapped = build_transfer_wrapper(compute)
-    contract = type("Contract", (), {"direction": "->", "client": RecordingClient()})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(RecordingClient(), "binding")})()
 
     with pytest.raises(TypeError, match="too many positional arguments"):
         wrapped(contract, 1, 2, 3)
@@ -175,7 +182,7 @@ def test_missing_required_argument_keeps_the_bind_error():
         ...
 
     wrapped = build_transfer_wrapper(compute)
-    contract = type("Contract", (), {"direction": "->", "client": RecordingClient()})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(RecordingClient(), "binding")})()
 
     with pytest.raises(TypeError, match="missing a required argument: 'a'"):
         wrapped(contract)
@@ -186,7 +193,7 @@ def test_keyword_only_argument_is_rejected_with_the_original_message():
         ...
 
     wrapped = build_transfer_wrapper(kwonly)
-    contract = type("Contract", (), {"direction": "->", "client": RecordingClient()})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(RecordingClient(), "binding")})()
 
     with pytest.raises(
         TypeError,
@@ -200,7 +207,7 @@ def test_defaulted_keyword_only_parameter_is_still_rejected():
         ...
 
     wrapped = build_transfer_wrapper(kwonly)
-    contract = type("Contract", (), {"direction": "->", "client": RecordingClient()})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(RecordingClient(), "binding")})()
 
     with pytest.raises(TypeError, match="keyword-only arguments: flag"):
         wrapped(contract, 1)
@@ -212,7 +219,7 @@ def test_var_positional_signature_always_uses_the_bind_fallback():
 
     wrapped = build_transfer_wrapper(collect)
     client = RecordingClient()
-    contract = type("Contract", (), {"direction": "->", "client": client})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(client, "binding")})()
 
     # BoundArguments.args flattens VAR_POSITIONAL values into the tuple the
     # client serializes; the fast path is disabled for such signatures.
@@ -225,7 +232,7 @@ def test_positional_only_parameters_take_the_fast_path(monkeypatch):
 
     wrapped = build_transfer_wrapper(compute)
     client = RecordingClient()
-    contract = type("Contract", (), {"direction": "->", "client": client})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(client, "binding")})()
     forbid_signature_bind(monkeypatch)
 
     assert wrapped(contract, 1, 2) == (1, 2)
@@ -288,8 +295,8 @@ def test_stream_exact_positional_call_skips_signature_bind(monkeypatch):
         ...
 
     wrapped = build_stream_wrapper(items)
-    client = DirectStreamClient()
-    contract = type("Contract", (), {"direction": "->", "client": client})()
+    client = StreamClient()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(client, "binding")})()
     forbid_signature_bind(monkeypatch)
 
     stream = wrapped(contract, 5, 0)
@@ -302,8 +309,8 @@ def test_stream_missing_default_is_applied_by_the_bind_fallback():
         ...
 
     wrapped = build_stream_wrapper(items)
-    client = DirectStreamClient()
-    contract = type("Contract", (), {"direction": "->", "client": client})()
+    client = StreamClient()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(client, "binding")})()
 
     wrapped(contract, 5)
     assert client.opened == [("items", (5, 0))]
@@ -314,8 +321,8 @@ def test_stream_keyword_call_binds_through_the_fallback():
         ...
 
     wrapped = build_stream_wrapper(items)
-    client = DirectStreamClient()
-    contract = type("Contract", (), {"direction": "->", "client": client})()
+    client = StreamClient()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(client, "binding")})()
 
     wrapped(contract, 5, offset=2)
     assert client.opened == [("items", (5, 2))]
@@ -326,7 +333,7 @@ def test_stream_argument_count_error_keeps_the_bind_error():
         ...
 
     wrapped = build_stream_wrapper(items)
-    contract = type("Contract", (), {"direction": "->", "client": DirectStreamClient()})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(StreamClient(), "binding")})()
 
     with pytest.raises(TypeError, match="missing a required argument: 'offset'"):
         wrapped(contract, 5)
@@ -337,7 +344,7 @@ def test_stream_keyword_only_argument_is_rejected_with_the_original_message():
         ...
 
     wrapped = build_stream_wrapper(items)
-    contract = type("Contract", (), {"direction": "->", "client": DirectStreamClient()})()
+    contract = type("Contract", (), {"direction": "->", "client": CRMProxy.ipc(StreamClient(), "binding")})()
 
     with pytest.raises(
         TypeError,
@@ -367,3 +374,30 @@ def test_stream_resource_direction_uses_the_frozen_arity():
     assert resource_stream.step() == (True, pickle.dumps(1, protocol=DEFAULT_PICKLE_PROTOCOL))
     assert resource_stream.step() == (True, pickle.dumps(2, protocol=DEFAULT_PICKLE_PROTOCOL))
     assert resource_stream.step() == (False, None)
+
+
+@pytest.mark.parametrize('method_name', ['fetch', 'steps', 'events'])
+def test_crm_calls_refuse_a_duck_typed_client(method_name):
+    class Client:
+        @property
+        def supports_direct_call(self):
+            pytest.fail('CRM wrapper inspected an unsupported client')
+
+        def subscribe(self, *args, **kwargs):
+            pytest.fail('CRM topic wrapper called an unsupported client')
+
+    @cc.crm(namespace='test.call_binding', version='0.1.0')
+    class Contract:
+        def fetch(self) -> int: ...
+
+        @cc.stream
+        def steps(self) -> Iterator[int]: ...
+
+        @cc.topic
+        def events(self) -> int: ...
+
+    contract = Contract()
+    contract.client = Client()
+    method = getattr(contract, method_name)
+    with pytest.raises(TypeError, match='require a connected CRM instance'):
+        cc.hold(method)()

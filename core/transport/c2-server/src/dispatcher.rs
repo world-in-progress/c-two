@@ -381,13 +381,21 @@ pub struct RouteBuildSpec {
 
 pub struct BuiltRoute {
     route: CrmRoute,
+    contract: c2_contract::ExpectedRouteContract,
     route_handle: RouteConcurrencyHandle,
 }
 
 impl BuiltRoute {
     pub(crate) fn new(route: CrmRoute) -> Result<Self, ServerError> {
-        c2_contract::validate_call_route_key("route name", &route.name)
-            .map_err(|e| ServerError::Protocol(e.to_string()))?;
+        let contract = c2_contract::ExpectedRouteContract::new(
+            &route.name,
+            &route.crm_ns,
+            &route.crm_name,
+            &route.crm_ver,
+            &route.abi_hash,
+            &route.signature_hash,
+        )
+        .map_err(|e| ServerError::Protocol(e.to_string()))?;
         if route.method_names.len() > MAX_METHODS {
             return Err(ServerError::Protocol(format!(
                 "method count exceeds wire limit: {} > {}",
@@ -399,21 +407,20 @@ impl BuiltRoute {
             c2_contract::validate_contract_text_field("method name", method_name)
                 .map_err(|e| ServerError::Protocol(e.to_string()))?;
         }
-        c2_contract::validate_crm_tag(&route.crm_ns, &route.crm_name, &route.crm_ver)
-            .map_err(|e| ServerError::Protocol(e.to_string()))?;
-        c2_contract::validate_contract_hash("abi_hash", &route.abi_hash)
-            .map_err(|e| ServerError::Protocol(e.to_string()))?;
-        c2_contract::validate_contract_hash("signature_hash", &route.signature_hash)
-            .map_err(|e| ServerError::Protocol(e.to_string()))?;
         let route_handle = RouteConcurrencyHandle::new(route.scheduler.as_ref().clone());
         Ok(Self {
             route,
+            contract,
             route_handle,
         })
     }
 
-    pub(crate) fn into_route(self) -> CrmRoute {
-        self.route
+    pub(crate) fn into_parts(self) -> (CrmRoute, c2_contract::ExpectedRouteContract) {
+        (self.route, self.contract)
+    }
+
+    pub fn expected_contract(&self) -> &c2_contract::ExpectedRouteContract {
+        &self.contract
     }
 
     pub fn with_topics(mut self, topics: Arc<crate::topic::RouteTopics>) -> Self {

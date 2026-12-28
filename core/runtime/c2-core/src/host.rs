@@ -9,7 +9,7 @@ use c2_config::{ConfigField, ensure_owner_process, is_forked_child};
 use c2_contract::{
     ContractError, ContractRelease, ContractReleaseRef, ExpectedRouteContract,
     MAX_CONTRACT_METHODS, MAX_CONTRACT_TOPICS, MethodAccess, MethodMode, PORTABLE_CONTRACT_SCHEMA,
-    ValidatedContractDescriptor, validate_contract_text_field, validate_expected_route_contract,
+    ValidatedContractDescriptor, validate_contract_text_field,
 };
 use c2_error::{C2Error, ErrorCode};
 use c2_mem::{RecycledBytes, WritableSlab};
@@ -430,7 +430,6 @@ impl fmt::Debug for ServiceDefinition {
 impl ServiceDefinition {
     pub fn new<I>(
         release: &ContractRelease,
-        release_ref: ContractReleaseRef,
         route_name: impl Into<String>,
         methods: I,
         service: Arc<dyn EncodedService>,
@@ -438,19 +437,11 @@ impl ServiceDefinition {
     where
         I: IntoIterator<Item = MethodDefinition>,
     {
-        Self::from_release(
-            release,
-            release_ref,
-            route_name.into(),
-            methods,
-            service,
-            None,
-        )
+        Self::from_release(release, route_name.into(), methods, service, None)
     }
 
     pub fn new_stream<I>(
         release: &ContractRelease,
-        release_ref: ContractReleaseRef,
         route_name: impl Into<String>,
         methods: I,
         service: Arc<dyn EncodedStreamService>,
@@ -460,7 +451,6 @@ impl ServiceDefinition {
     {
         Self::from_release(
             release,
-            release_ref,
             route_name.into(),
             methods,
             service.clone(),
@@ -470,7 +460,6 @@ impl ServiceDefinition {
 
     fn from_release<I>(
         release: &ContractRelease,
-        release_ref: ContractReleaseRef,
         route_name: String,
         methods: I,
         service: Arc<dyn EncodedService>,
@@ -479,7 +468,6 @@ impl ServiceDefinition {
     where
         I: IntoIterator<Item = MethodDefinition>,
     {
-        release_ref.verify_release(release)?;
         let expected = release.expected_route(route_name)?;
         let methods = methods.into_iter().collect::<Vec<_>>();
         let descriptor_methods = release.descriptor().methods();
@@ -549,7 +537,7 @@ impl ServiceDefinition {
         }
 
         Ok(Self {
-            release_ref,
+            release_ref: release.reference(),
             expected,
             methods: methods.into(),
             topics,
@@ -590,7 +578,6 @@ impl ServiceDefinition {
     where
         I: IntoIterator<Item = MethodDefinition>,
     {
-        validate_expected_route_contract(&expected)?;
         if release_ref.contract_schema() == PORTABLE_CONTRACT_SCHEMA {
             return Err(method_contract_error(
                 "$.contract_schema",
@@ -602,17 +589,13 @@ impl ServiceDefinition {
             (
                 "$.crm.namespace",
                 release_ref.crm_namespace(),
-                expected.crm_ns.as_str(),
+                expected.crm_ns(),
             ),
-            (
-                "$.crm.name",
-                release_ref.crm_name(),
-                expected.crm_name.as_str(),
-            ),
+            ("$.crm.name", release_ref.crm_name(), expected.crm_name()),
             (
                 "$.crm.version",
                 release_ref.crm_version(),
-                expected.crm_ver.as_str(),
+                expected.crm_ver(),
             ),
         ] {
             if reference != route {
@@ -1344,7 +1327,7 @@ impl Host {
     pub fn register(&self, definition: ServiceDefinition) -> Result<Registration, Error> {
         ensure_owner_process()?;
         self.inner.runtime.ensure_active()?;
-        let route_name = definition.expected.route_name.clone();
+        let route_name = definition.expected.route_name().to_owned();
         let route_spec = route_spec(&definition)?;
         let route_topics = self
             .inner
@@ -1447,23 +1430,25 @@ impl Host {
         options: SubscribeOptions,
     ) -> Result<LocalTopicSubscription, Error> {
         ensure_owner_process()?;
-        validate_expected_route_contract(expected)?;
         let route_topics = self
             .inner
             .route_topics
             .lock()
-            .get(&expected.route_name)
+            .get(expected.route_name())
             .cloned()
             .ok_or_else(|| {
                 Error::Semantic(C2Error::new(
                     ErrorCode::ResourceNotFound,
-                    format!("route not found: {}", expected.route_name),
+                    format!("route not found: {}", expected.route_name()),
                 ))
             })?;
         if route_topics.expected() != expected {
             return Err(Error::Semantic(C2Error::new(
                 ErrorCode::ContractMismatch,
-                format!("route {:?} contract identity mismatch", expected.route_name),
+                format!(
+                    "route {:?} contract identity mismatch",
+                    expected.route_name()
+                ),
             )));
         }
         route_topics
@@ -1905,12 +1890,12 @@ fn route_spec(definition: &ServiceDefinition) -> Result<RouteBuildSpec, Error> {
     let limits = SchedulerLimits::try_from_usize(definition.max_pending, definition.max_workers)
         .map_err(|message| method_contract_error("$.concurrency", message))?;
     Ok(RouteBuildSpec {
-        name: route.route_name.clone(),
-        crm_ns: route.crm_ns.clone(),
-        crm_name: route.crm_name.clone(),
-        crm_ver: route.crm_ver.clone(),
-        abi_hash: route.abi_hash.clone(),
-        signature_hash: route.signature_hash.clone(),
+        name: route.route_name().to_owned(),
+        crm_ns: route.crm_ns().to_owned(),
+        crm_name: route.crm_name().to_owned(),
+        crm_ver: route.crm_ver().to_owned(),
+        abi_hash: route.abi_hash().to_owned(),
+        signature_hash: route.signature_hash().to_owned(),
         method_names,
         access_map,
         concurrency_mode: definition.concurrency_mode.into(),
@@ -2047,7 +2032,6 @@ mod lifecycle_tests {
             .register(
                 ServiceDefinition::new_stream(
                     &release,
-                    release.reference(),
                     "before-commit",
                     methods,
                     Arc::new(NeverInvoked),
@@ -2158,14 +2142,7 @@ mod lifecycle_tests {
                 access: method.access(),
             })
             .collect::<Vec<_>>();
-        ServiceDefinition::new(
-            &release,
-            release.reference(),
-            "echo",
-            methods,
-            Arc::new(LocalEcho),
-        )
-        .unwrap()
+        ServiceDefinition::new(&release, "echo", methods, Arc::new(LocalEcho)).unwrap()
     }
 
     fn small_shm_host(runtime: &Runtime) -> Host {
@@ -2477,12 +2454,12 @@ mod lifecycle_tests {
             let handshake = decode_handshake(payload, true).unwrap();
             assert_ne!(handshake.capability_flags & CAP_SHM_RESPONSE, 0);
             let identity = RouteCallIdentity {
-                route_name: expected.route_name.clone(),
-                crm_ns: expected.crm_ns.clone(),
-                crm_name: expected.crm_name.clone(),
-                crm_ver: expected.crm_ver.clone(),
-                abi_hash: expected.abi_hash.clone(),
-                signature_hash: expected.signature_hash.clone(),
+                route_name: expected.route_name().to_owned(),
+                crm_ns: expected.crm_ns().to_owned(),
+                crm_name: expected.crm_name().to_owned(),
+                crm_ver: expected.crm_ver().to_owned(),
+                abi_hash: expected.abi_hash().to_owned(),
+                signature_hash: expected.signature_hash().to_owned(),
             };
             let call = rpc::encode_open_frame(
                 1,
@@ -3335,16 +3312,7 @@ mod lifecycle_tests {
             })
             .collect::<Vec<_>>();
         let _registration = host
-            .register(
-                ServiceDefinition::new(
-                    &release,
-                    release.reference(),
-                    &route,
-                    methods,
-                    Arc::new(Echo),
-                )
-                .unwrap(),
-            )
+            .register(ServiceDefinition::new(&release, &route, methods, Arc::new(Echo)).unwrap())
             .unwrap();
         let client_runtime = Runtime::new(crate::RuntimeOptions {
             use_process_relay_anchor: false,
@@ -3434,14 +3402,7 @@ mod lifecycle_tests {
             .collect::<Vec<_>>();
         let registration = host
             .register(
-                ServiceDefinition::new(
-                    &release,
-                    release.reference(),
-                    &route,
-                    methods.clone(),
-                    Arc::new(Echo),
-                )
-                .unwrap(),
+                ServiceDefinition::new(&release, &route, methods.clone(), Arc::new(Echo)).unwrap(),
             )
             .unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3513,16 +3474,7 @@ mod lifecycle_tests {
         drop(host);
         let next = runtime.host(options).unwrap();
         let _next_registration = next
-            .register(
-                ServiceDefinition::new(
-                    &release,
-                    release.reference(),
-                    &route,
-                    methods,
-                    Arc::new(Echo),
-                )
-                .unwrap(),
-            )
+            .register(ServiceDefinition::new(&release, &route, methods, Arc::new(Echo)).unwrap())
             .unwrap();
         assert!(next.is_running());
         assert!(next.shutdown_outcome().is_none());

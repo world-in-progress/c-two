@@ -13,6 +13,8 @@ import c_two as cc
 import c_two.contract
 from c_two.crm.payload_plan import fastdb_payload_binding, python_pickle_output_binding
 from c_two.crm.stream import Stream
+from c_two.transport.client.proxy import CRMProxy
+from tests.fixtures import UnaryClientStub
 from c_two.error import (
     CCBaseError, CCError, CallCapacityExceeded, CallDeadlineExceeded, CoreError,
     ErrorCode, ResourceClosed, ResourceNotFound, SerializationError,
@@ -724,15 +726,9 @@ def test_unprintable_output_decode_error_cannot_leak_inner_pre_dispatch():
 
     wrapped_unary = _build_transfer_wrapper(unary_op, output=binding)
 
-    class FakeClient:
-        supports_direct_call = False
-
-        def call(self, _method, _args):
-            return b'payload'
-
     class FakeCrm:
         direction = '->'
-        client = FakeClient()
+        client = CRMProxy.ipc(UnaryClientStub(lambda _method, _args: b'payload'), 'decode')
 
     with pytest.raises(SerializationError) as unary_caught:
         wrapped_unary(FakeCrm())
@@ -841,7 +837,7 @@ def test_generated_python_stream_client_real_sdk_fastdb_errors_not_double_wrappe
                 assert expected_fastdb_keys <= corrupt_err.value.details.keys()
                 assert corrupt_err.value.details['cause_owner'] == 'fastdb'
 
-            # 2a. Wrong-spec binary rejected in Payload.open_copy -> code 8 + all 6 FastDB keys.
+            # 2. Wrong-spec binary rejected in Payload.open_copy -> code 8 + all 6 FastDB keys.
             next_items[:] = [wrong_bytes]
             stream = client.method_1_echo(request_payload)
             with pytest.raises(SerializationError) as wrong_open_err:
@@ -850,20 +846,6 @@ def test_generated_python_stream_client_real_sdk_fastdb_errors_not_double_wrappe
             assert wrong_open_err.value.transport_phase is None
             assert isinstance(wrong_open_err.value.__cause__, PayloadError)
             assert expected_fastdb_keys <= wrong_open_err.value.details.keys()
-
-            # 2b. require_spec_sha256 mismatch after open_copy -> code 6 + all 6 FastDB keys.
-            payload_mod_name = next(name for name in vars(module) if name.startswith('_PAYLOAD_'))
-            payload_mod = getattr(module, payload_mod_name)
-            next_items[:] = [valid_bytes]
-            stream = client.method_1_echo(request_payload)
-            monkeypatch.setattr(payload_mod, 'PAYLOAD_SHA256_BYTES', b'\x00' * 32)
-            with pytest.raises(SerializationError) as mismatch_err:
-                next(stream)
-            assert mismatch_err.value.code == ErrorCode.ClientOutputDeserializing
-            assert mismatch_err.value.transport_phase is None
-            assert isinstance(mismatch_err.value.__cause__, PayloadError)
-            assert expected_fastdb_keys <= mismatch_err.value.details.keys()
-            monkeypatch.undo()
 
             # 3. HeldResult.release() with real PayloadError from Payload.invalidate -> code 8 + all 6 FastDB keys.
             closed_sample, _ = echo_payload('closed')
@@ -920,21 +902,19 @@ def test_post_dispatch_prepared_close_failure_strips_pre_dispatch_markers():
     )
 
     class PreparedUnary:
-        def call(self, _method, _data):
+        def call(self, _data):
             return pickle.dumps('ok')
 
         def close(self):
             raise cleanup_cause
 
     class UnaryClient:
-        supports_direct_call = False
-
-        def prepare_call(self, _method):
+        def begin_call(self, _method):
             return PreparedUnary()
 
     class UnaryCrm:
         direction = '->'
-        client = UnaryClient()
+        client = CRMProxy.ipc(UnaryClient(), 'post-dispatch-unary')
 
     def unary_fn(self) -> str: ...
 
@@ -958,16 +938,12 @@ def test_post_dispatch_prepared_close_failure_strips_pre_dispatch_markers():
             raise cleanup_cause
 
     class StreamClient:
-        supports_direct_call = False
-        local_copy_tracker = None
-        route_name = 'post-dispatch-stream'
-
         def begin_stream(self, _method):
             return PreparedStream()
 
     class StreamCrm:
         direction = '->'
-        client = StreamClient()
+        client = CRMProxy.ipc(StreamClient(), 'post-dispatch-stream')
 
     def stream_fn(self) -> Iterator[str]: ...
     stream_fn.__cc_stream__ = True
@@ -1114,21 +1090,19 @@ def test_production_error_paths_release_without_cyclic_gc():
         resource = ServerResource()
 
     class DualFailingPrepared:
-        def call(self, _method, _args):
+        def call(self, _args):
             raise ResourceNotFound('dispatch failed', transport_phase='pre_dispatch')
 
         def close(self):
             raise RuntimeError('close also failed')
 
     class DualFailingClient:
-        supports_direct_call = False
-
-        def prepare_call(self, _method):
+        def begin_call(self, _method):
             return DualFailingPrepared()
 
     class ClientContract:
         direction = '->'
-        client = DualFailingClient()
+        client = CRMProxy.ipc(DualFailingClient(), 'dual-failure')
 
     was_enabled = gc.isenabled()
     gc.collect()
@@ -1239,16 +1213,12 @@ def test_held_memoryview_stream_and_undelivered_stream_cancel(tmp_path):
             )
 
             class CrmClient:
-                supports_direct_call = False
-                local_copy_tracker = None
-                route_name = 'crm-cancel-route'
-
                 def begin_stream(self, _method: str):
                     return Prepared()
 
             class CrmInstance:
                 direction = '->'
-                client = CrmClient()
+                client = CRMProxy.ipc(CrmClient(), 'crm-cancel-route')
 
             with pytest.raises(ResourceClosed) as crm_close_err:
                 wrapped_crm_stream(CrmInstance())
@@ -1352,7 +1322,7 @@ def test_http_probe_conflict_without_wire_phase_and_corrupt_utf8_on_acquire():
         assert not worker.is_alive()
 
 
-def test_stream_wrap_failure_cancels_once_and_clears_phase(tmp_path):
+def test_stream_wrap_failure_cancels_once_and_clears_phase(tmp_path, monkeypatch):
     from c_two.crm.payload_plan import no_payload_binding, python_pickle_output_binding
     from c_two.crm.transferable import _build_transfer_wrapper
 
@@ -1428,10 +1398,12 @@ def test_stream_wrap_failure_cancels_once_and_clears_phase(tmp_path):
 
         class CrmInstance:
             direction = '->'
-            client = BrokenTrackerClient()
+            client = CRMProxy.ipc(BrokenTrackerClient(), 'wrap-cancel-route')
 
-        with pytest.raises(ResourceClosed) as crm_wrap_err:
-            wrapped_crm(CrmInstance())
+        with monkeypatch.context() as patch:
+            patch.setattr(CRMProxy, 'local_copy_tracker', BrokenTrackerClient.local_copy_tracker)
+            with pytest.raises(ResourceClosed) as crm_wrap_err:
+                wrapped_crm(CrmInstance())
         assert crm_wrap_err.value.transport_phase is None
         assert crm_wrap_err.value.details == {'biz': 'kept'}
         assert holder['last'].cancel_calls == 1
@@ -1817,7 +1789,7 @@ def test_bare_ccbase_and_post_dispatch_prepared_close_isolation(tmp_path):
         def charge_input(self, _n: int) -> None:
             return None
 
-        def call(self, _method: str, _data: bytes | None) -> bytes:
+        def call(self, _data: bytes | None) -> bytes:
             return pickle.dumps('ok')
 
         def close(self) -> None:
@@ -1834,11 +1806,7 @@ def test_bare_ccbase_and_post_dispatch_prepared_close_isolation(tmp_path):
             raise orig_close
 
     class CloseClient:
-        supports_direct_call = False
-        local_copy_tracker = None
-        route_name = 'close-route'
-
-        def prepare_call(self, _method: str):
+        def begin_call(self, _method: str):
             return UnaryPrepared()
 
         def begin_stream(self, _method: str):
@@ -1850,7 +1818,7 @@ def test_bare_ccbase_and_post_dispatch_prepared_close_isolation(tmp_path):
 
     class CrmObj:
         direction = '->'
-        client = CloseClient()
+        client = CRMProxy.ipc(CloseClient(), 'close-route')
 
     wrapped_unary = _build_transfer_wrapper(hw_unary, input=no_payload_binding(), output=python_pickle_output_binding(hw_unary))
     with pytest.raises(ResourceClosed) as u_caught:

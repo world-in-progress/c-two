@@ -406,19 +406,23 @@ fn assert_dispatch_uncertain(error: Error) {
 #[test]
 fn typed_peer_end_preserves_delivered_hold_and_never_replays_the_stream() {
     const CHILD: &str = "C2_TEST_TYPED_STREAM_PEER_END_CHILD";
-    if std::env::var_os(CHILD).is_some() {
+    if let Some(root) = std::env::var_os(CHILD) {
         use std::io::Write;
-        let fixture = Fixture::new(Settings {
-            gated_step: Some(2),
-            process_events: true,
-            ..Default::default()
-        });
+        let fixture = Fixture::with_root(
+            Settings {
+                gated_step: Some(2),
+                process_events: true,
+                ..Default::default()
+            },
+            root.into(),
+            None,
+        );
         println!(
             "\nC2_STREAM_READY {}",
             serde_json::json!({
                 "address": fixture.host.local_endpoint().address(),
                 "route": fixture.route,
-                "root": fixture.root,
+                "credential": fixture.host.endpoint_credential().map(|value| value.to_json().unwrap()),
             })
         );
         std::io::stdout().flush().unwrap();
@@ -426,13 +430,14 @@ fn typed_peer_end_preserves_delivered_hold_and_never_replays_the_stream() {
         std::io::stdin().read_line(&mut control).unwrap();
         panic!("resource must be killed while its second step is gated");
     }
+    let root = fixture::private_root();
     let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "typed_peer_end_preserves_delivered_hold_and_never_replays_the_stream",
             "--nocapture",
         ])
-        .env(CHILD, "1")
+        .env(CHILD, root.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -455,10 +460,7 @@ fn typed_peer_end_preserves_delivered_hold_and_never_replays_the_stream() {
             break serde_json::from_str::<serde_json::Value>(&ready).unwrap();
         }
     };
-    let client_runtime = fixture::runtime(
-        std::path::Path::new(ready["root"].as_str().unwrap()),
-        Default::default(),
-    );
+    let client_runtime = fixture::runtime(root.path(), Default::default());
     let client = client_runtime
         .connect(
             fixture::release()
@@ -481,6 +483,16 @@ fn typed_peer_end_preserves_delivered_hold_and_never_replays_the_stream() {
     }
     child.0.kill().unwrap();
     assert!(!child.0.wait().unwrap().success());
+    #[cfg(unix)]
+    {
+        use c_two::endpoint::{EndpointCredential, EndpointReapResult, reap_endpoint};
+        let credential =
+            EndpointCredential::from_json(ready["credential"].as_str().unwrap()).unwrap();
+        assert!(matches!(
+            reap_endpoint(credential.endpoint(), &credential),
+            EndpointReapResult::Reaped
+        ));
+    }
     assert_dispatch_uncertain(stream.next().expect("uncertain terminal").unwrap_err());
     assert!(stream.next().is_none());
     let terminal = stream.close_with_timeout(Some(WAIT));

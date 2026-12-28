@@ -81,17 +81,17 @@ impl<'a> RelayRegistration<'a> {
         prepare_only: bool,
     ) -> RegisterRequest<'b> {
         RegisterRequest {
-            name: &self.expected.route_name,
+            name: &self.expected.route_name(),
             server_id: self.server_id,
             server_instance_id: self.server_instance_id,
             address: self.address,
             registration_token,
             prepare_only,
-            crm_ns: &self.expected.crm_ns,
-            crm_name: &self.expected.crm_name,
-            crm_ver: &self.expected.crm_ver,
-            abi_hash: &self.expected.abi_hash,
-            signature_hash: &self.expected.signature_hash,
+            crm_ns: &self.expected.crm_ns(),
+            crm_name: &self.expected.crm_name(),
+            crm_ver: &self.expected.crm_ver(),
+            abi_hash: &self.expected.abi_hash(),
+            signature_hash: &self.expected.signature_hash(),
             max_payload_size: self.max_payload_size,
         }
     }
@@ -312,22 +312,20 @@ impl RelayControlClient {
         context: Option<&LocalEndpointContext>,
         deadline: ConnectDeadline,
     ) -> Result<RelayResolvedRoutes, HttpError> {
-        c2_contract::validate_expected_route_contract(expected)
-            .map_err(|err| HttpError::InvalidInput(err.to_string()))?;
-        let route = encode_segment(&expected.route_name);
+        let route = encode_segment(expected.route_name());
         // The URL parser normalizes dot segments even when percent-encoded.
-        let prefix = if matches!(expected.route_name.as_str(), "." | "..") {
+        let prefix = if matches!(expected.route_name(), "." | "..") {
             format!("/_resolve?route={route}&")
         } else {
             format!("/_resolve/{route}?")
         };
         let path = format!(
             "{prefix}crm_ns={}&crm_name={}&crm_ver={}&abi_hash={}&signature_hash={}",
-            encode_segment(&expected.crm_ns),
-            encode_segment(&expected.crm_name),
-            encode_segment(&expected.crm_ver),
-            encode_segment(&expected.abi_hash),
-            encode_segment(&expected.signature_hash),
+            encode_segment(expected.crm_ns()),
+            encode_segment(expected.crm_name()),
+            encode_segment(expected.crm_ver()),
+            encode_segment(expected.abi_hash()),
+            encode_segment(expected.signature_hash()),
         );
         let request = self.client.get(format!("{}{}", self.base_url, path));
         let mut request = match context {
@@ -517,16 +515,15 @@ mod tests {
     use super::*;
 
     fn expected_contract() -> c2_contract::ExpectedRouteContract {
-        c2_contract::ExpectedRouteContract {
-            route_name: "grid".to_string(),
-            crm_ns: "test.ns".to_string(),
-            crm_name: "Grid".to_string(),
-            crm_ver: "0.1.0".to_string(),
-            abi_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                .to_string(),
-            signature_hash: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-                .to_string(),
-        }
+        c2_contract::ExpectedRouteContract::new(
+            "grid",
+            "test.ns",
+            "Grid",
+            "0.1.0",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+        .unwrap()
     }
 
     #[test]
@@ -571,34 +568,6 @@ mod tests {
                 !production.contains(forbidden),
                 "RelayControlClient must not keep name-only runtime resolve surface: {forbidden}",
             );
-        }
-    }
-
-    #[test]
-    fn resolve_matching_rejects_malformed_expected_contract_before_request() {
-        let client = RelayControlClient::new_with_config(
-            "http://127.0.0.1:9",
-            &Default::default(),
-            RelayControlClientConfig {
-                timeout: Duration::from_millis(50),
-                retry_attempts: 1,
-                retry_delay: Duration::from_millis(0),
-                ..RelayControlClientConfig::default()
-            },
-        )
-        .unwrap();
-        let mut malformed = expected_contract();
-        malformed.abi_hash = "not-a-sha256".to_string();
-
-        let err = runtime()
-            .unwrap()
-            .handle()
-            .block_on(client.resolve_matching_async(&malformed))
-            .expect_err("malformed expected contract must be rejected locally");
-
-        match err {
-            HttpError::InvalidInput(message) => assert!(message.contains("abi_hash"), "{message}"),
-            other => panic!("unexpected error: {other}"),
         }
     }
 

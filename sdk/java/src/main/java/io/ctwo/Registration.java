@@ -31,11 +31,8 @@ public final class Registration implements AutoCloseable {
         return handle.isClosed() ? 0 : nativeActiveSubscribers(handle.id());
     }
 
-    public Publisher<Payload> publisher(String topicName) {
-        return publisher(topicName, null);
-    }
-
     public Publisher<Payload> publisher(String topicName, CompiledSpec spec) {
+        Objects.requireNonNull(spec);
         return new Publisher<>(nativePublisher(handle.id(), Objects.requireNonNull(topicName)), topicName, spec);
     }
 

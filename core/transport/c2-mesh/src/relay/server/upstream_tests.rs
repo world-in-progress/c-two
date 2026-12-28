@@ -543,7 +543,7 @@ async fn anchor_registration_during_backoff_records_contract_and_rejects_v2_rest
             .relay
             .state
             .with_route_table(|table| table.intent_expected_contract(NAME))
-            .is_some_and(|contract| contract.crm_ver == "0.1.0")
+            .is_some_and(|contract| contract.crm_ver() == "0.1.0")
     })
     .await;
 
