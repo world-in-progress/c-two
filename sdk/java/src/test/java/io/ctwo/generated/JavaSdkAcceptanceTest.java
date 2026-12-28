@@ -50,6 +50,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -406,6 +407,104 @@ final class JavaSdkAcceptanceTest {
                 assertArrayEquals(utf8("stream item"), bytes(item.value()));
             }
             assertEquals(0L, runtime.memoryStats().holds().activeHolds());
+        }
+    }
+
+    @Test
+    void streamDecodeFailureCancelsBeforeReceiptObservation() {
+        var cleaned = new CountDownLatch(1);
+        var service = AcceptanceContract.service(ROUTE, input -> input,
+                input -> sequence(input, Integer.MAX_VALUE, cleaned));
+        String otherSpec = """
+                {"schema":"fastdb.payload.v1","profile":"record.v1",
+                 "entries":[{"id":"other","cardinality":"one","type":{"kind":"bytes"}}],"components":[]}
+                """;
+        try (Runtime runtime = runtime(); Host host = host(runtime, HOST_OPTIONS);
+                Registration registration = host.register(service); Client client = connect(runtime, host);
+                Payload input = payload(utf8("stream item")); CompiledSpec mismatched = CompiledSpec.compile(otherSpec)) {
+            assertFalse(registration.isClosed());
+            var method = new GeneratedMethod("scan", AcceptanceContract.VALUE_SPEC, mismatched);
+            try (ResponseStream<Payload> stream = client.stream(method, input)) {
+                fails(ErrorCode.CLIENT_OUTPUT_FROM_BUFFER, stream::nextItem);
+                await(cleaned);
+                var receipt = stream.closeReceipt(WAIT);
+                assertTrue(receipt.completed());
+                assertEquals(ErrorCode.CALL_CANCELLED, receipt.error().errorCode());
+            }
+        }
+    }
+
+    @Test
+    void streamCloseReceiptsAndConcurrentCloseObserveOneCleanup() throws Exception {
+        var entered = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        var cleaned = new AtomicInteger();
+        var service = AcceptanceContract.service(ROUTE, input -> input, input -> new ServerStream<>() {
+            @Override
+            public Payload next() {
+                entered.countDown();
+                await(finish);
+                return input.retain();
+            }
+
+            @Override
+            public void close() {
+                cleaned.incrementAndGet();
+            }
+        });
+        var workers = Executors.newFixedThreadPool(2);
+        try (Runtime runtime = runtime(); Host host = host(runtime, HOST_OPTIONS);
+                Registration registration = host.register(service); Client client = connect(runtime, host);
+                Payload input = payload(utf8("blocked step"));
+                ResponseStream<Payload> stream = new AcceptanceContract.Stub(client).scan(input)) {
+            assertFalse(registration.isClosed());
+            try {
+                await(entered);
+                assertThrows(NullPointerException.class, () -> stream.closeReceipt(null));
+                assertThrows(IllegalArgumentException.class, () -> stream.closeReceipt(Duration.ofNanos(-1)));
+                assertFalse(stream.closeReceipt(Duration.ZERO).completed());
+                var ready = new CountDownLatch(2);
+                var start = new CountDownLatch(1);
+                Runnable closeStream = stream::close;
+                Runnable close = () -> {
+                    ready.countDown();
+                    await(start);
+                    closeStream.run();
+                };
+                var first = CompletableFuture.runAsync(close, workers);
+                var second = CompletableFuture.runAsync(close, workers);
+                await(ready);
+                start.countDown();
+                CompletableFuture.anyOf(first, second).get(WAIT.toSeconds(), TimeUnit.SECONDS);
+                assertEquals(0, cleaned.get());
+                finish.countDown();
+                first.get(WAIT.toSeconds(), TimeUnit.SECONDS);
+                second.get(WAIT.toSeconds(), TimeUnit.SECONDS);
+                assertEquals(1, cleaned.get());
+            } finally {
+                finish.countDown();
+            }
+            try (ResponseStream<Payload> other = new AcceptanceContract.Stub(client).scan(input)) {
+                assertTrue(other.closeReceiptUnbounded().completed());
+                assertTrue(other.closeReceipt().completed());
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void topicCloseReceiptsSupportDefaultBoundedAndUnboundedObservation() {
+        try (Runtime runtime = runtime(); Host host = host(runtime, HOST_OPTIONS);
+                Registration registration = host.register(echoService(input -> input));
+                Client client = connect(runtime, host);
+                Subscription<Payload> subscription = new AcceptanceContract.Stub(client).ticks(SubscribeOptions.defaults())) {
+            assertFalse(registration.isClosed());
+            assertThrows(NullPointerException.class, () -> subscription.closeReceipt(null));
+            assertThrows(IllegalArgumentException.class, () -> subscription.closeReceipt(Duration.ofNanos(-1)));
+            assertTrue(subscription.closeReceipt(WAIT).completed());
+            assertTrue(subscription.closeReceiptUnbounded().completed());
+            assertTrue(subscription.closeReceipt().completed());
         }
     }
 

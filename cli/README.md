@@ -75,6 +75,8 @@ The output contains C-Two contract/release/composition metadata, the target-spec
 
 `c3 contract export` and `c3 contract diagnose` accept `--python` (resolved in order `--python` → process environment `C2_PYTHON` → `python3`), repeatable `--method` filters, `--out` (default stdout) and `--pretty`; `release-ref` also accepts `--pretty`, and `validate`, `release-ref` and `codegen` accept `-` as the descriptor path to read JSON from stdin.
 
+`validate`, `release-ref` and `codegen` read at most 16 MiB plus one byte from a descriptor file or stdin. An oversized source reports the contract `SourceBytes` admission limit before JSON parsing or code generation.
+
 `c3 contract diagnose` reports methods that remain Python-only. Portable payload structure is authored explicitly with `@cc.transfer(...)`.
 
 ## Configuration

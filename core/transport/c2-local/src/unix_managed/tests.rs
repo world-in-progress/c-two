@@ -57,6 +57,102 @@ fn managed_endpoint_at(root: &Path, label: &str) -> LocalEndpoint {
         .unwrap()
 }
 
+fn assert_flock_reacquirable_with_duplicate_open(path: &Path, duplicate: File) {
+    let contender = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0,
+        "a retained duplicate kept the lock on {}",
+        path.display()
+    );
+    assert_eq!(
+        unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_UN) },
+        0
+    );
+    drop(duplicate);
+}
+
+#[test]
+fn failed_gate_validation_releases_lock_with_live_duplicate() {
+    use crate::unix_common::fault::{self, Failure};
+
+    let namespace = TestNamespace::new();
+    let root = namespace.path();
+    drop(ManagedNamespace::open_root(root, true, true).unwrap());
+    std::fs::write(root.join(MARKER_NAME), b"damaged marker").unwrap();
+    fault::inject(Failure::GateAfterLock);
+    assert!(matches!(
+        ManagedNamespace::open_root(root, false, false),
+        Err(NamespaceError::Unverified(_))
+    ));
+    assert_flock_reacquirable_with_duplicate_open(&root.join(GATE_NAME), fault::take_duplicate());
+}
+
+#[test]
+fn failed_reap_validation_releases_lease_lock_with_live_duplicate() {
+    use crate::unix_common::fault::{self, Failure};
+
+    let namespace = TestNamespace::new();
+    let root = namespace.path();
+    let endpoint = managed_endpoint_at(root, "reap-dup-early-return");
+    drop(ManagedNamespace::open_root(root, true, true).unwrap());
+    let lease_path = lease_path_at(root, &endpoint);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lease_path)
+        .unwrap()
+        .write_all(b"damaged record")
+        .unwrap();
+    let credential = EndpointCredential::unix_managed(
+        endpoint.clone(),
+        SocketIdentity {
+            inode: 2,
+            changed_secs: 3,
+            changed_nanos: 4,
+        },
+        [7; 16],
+    );
+    fault::inject(Failure::ReapAfterLeaseLock);
+    let outcome = reap_managed_at(&endpoint, &credential, root);
+    assert!(
+        matches!(
+            outcome,
+            EndpointReapResult::Unverified(EndpointUnverifiedReason::InvalidRecord)
+        ),
+        "{outcome:?}"
+    );
+    assert_flock_reacquirable_with_duplicate_open(&lease_path, fault::take_duplicate());
+}
+
+#[tokio::test]
+async fn failed_reap_final_stat_releases_lease_lock_with_live_duplicate() {
+    use crate::unix_common::fault::{self, Failure};
+
+    let namespace = TestNamespace::new();
+    let root = namespace.path();
+    let endpoint = managed_endpoint_at(root, "reap-dup-stat-error");
+    let listener = bind_managed_at(&endpoint, root).unwrap();
+    let credential = listener.credential();
+    listener.abandon_for_test();
+    let lease_path = lease_path_at(root, &endpoint);
+    fault::inject(Failure::ReapAfterLeaseLockThenFinalStat);
+    assert!(matches!(
+        reap_managed_at(&endpoint, &credential, root),
+        EndpointReapResult::IoError(ref error) if error.raw_os_error() == Some(libc::EIO)
+    ));
+    assert_flock_reacquirable_with_duplicate_open(&lease_path, fault::take_duplicate());
+    assert!(matches!(
+        reap_managed_at(&endpoint, &credential, root),
+        EndpointReapResult::Reaped
+    ));
+}
+
 fn assert_unverified_bind(error: &io::Error, reason: EndpointUnverifiedReason) {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     let cause = crate::EndpointBindCause::from(error);

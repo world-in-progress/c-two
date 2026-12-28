@@ -61,19 +61,13 @@ impl HttpTopicSubscription {
         let (outcome_tx, outcome) = watch::channel(None);
         let (local_tx, local_error) = watch::channel(None);
         let (ready_tx, ready_rx) = oneshot::channel();
-        let cancel_for_delete = cancellation.clone();
-        let mut delete_stop = outcome.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel_for_delete.wait() => {},
-                _ = delete_stop.changed() => return,
-            }
-            let _ = client
-                .delete(format!("{base_url}/_calls/{token}"))
-                .timeout(super::http_client::CONTROL_REQUEST_TIMEOUT)
-                .send()
-                .await;
-        });
+        super::stream::spawn_cancel_delete(
+            client,
+            base_url,
+            token,
+            cancellation.clone(),
+            outcome.clone(),
+        );
         let actor_cancel = cancellation.clone();
         tokio::spawn(async move {
             let result = drive(
@@ -454,5 +448,122 @@ async fn drive_records(
                 return Outcome::Terminal(terminal);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn topic_cancellation_retries_service_unavailable_until_post_ends() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::{Semaphore, oneshot};
+
+        async fn expect_request(socket: &mut TcpStream, request_line: &str) {
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, request_line);
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+        }
+
+        const TOKEN: &str = "fedcba9876543210fedcba9876543210";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (first_delete, first_delete_seen) = oneshot::channel();
+        let (acknowledge, acknowledged) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut post, _) = listener.accept().await.unwrap();
+            expect_request(&mut post, "POST /topic HTTP/1.1\r\n").await;
+            post.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            let ready = topic_wire::ready(1).unwrap();
+            post.write_all(format!("{:x}\r\n", ready.len()).as_bytes())
+                .await
+                .unwrap();
+            post.write_all(&ready).await.unwrap();
+            post.write_all(b"\r\n").await.unwrap();
+
+            let request = format!("DELETE /_calls/{TOKEN} HTTP/1.1\r\n");
+            let (mut first, _) = listener.accept().await.unwrap();
+            expect_request(&mut first, &request).await;
+            first
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            drop(first);
+            first_delete.send(()).unwrap();
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            expect_request(&mut second, &request).await;
+            acknowledged.await.unwrap();
+            second
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+
+            let terminal = topic_wire::terminal(&Terminal {
+                status: Status::Failed,
+                complete_items: 0,
+                error: C2Error::new(ErrorCode::CallCancelled, "topic closed"),
+            });
+            post.write_all(format!("{:x}\r\n", terminal.len()).as_bytes())
+                .await
+                .unwrap();
+            post.write_all(&terminal).await.unwrap();
+            post.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let client = crate::tls::relay_client_builder(&Default::default())
+                .unwrap()
+                .build()
+                .unwrap();
+            let response = client
+                .post(format!("{base_url}/topic"))
+                .send()
+                .await
+                .unwrap();
+            let slots = Arc::new(Semaphore::new(1));
+            let slot = slots.clone().try_acquire_owned().unwrap();
+            let mut sub = HttpTopicSubscription::start(
+                response,
+                client,
+                base_url,
+                TOKEN.into(),
+                crate::payload::memory_only_budget(8),
+                WireLagPolicy::Skip,
+                Box::new(slot),
+                HttpStreamCancellation::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sub.start_seq(), 1);
+            sub.cancel();
+            first_delete_seen.await.unwrap();
+            assert!(sub.try_completion().is_none());
+            assert!(slots.try_acquire().is_err());
+            acknowledge.send(()).unwrap();
+            let outcome = sub.completion_after_cancel().await.unwrap();
+            assert_eq!(outcome.status, Status::Failed);
+            assert_eq!(outcome.error.code, ErrorCode::CallCancelled);
+            assert!(slots.try_acquire().is_ok());
+            server.await.unwrap();
+        })
+        .await
+        .expect("idle topic subscription stalled after first DELETE failed");
     }
 }

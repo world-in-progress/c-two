@@ -1031,6 +1031,27 @@ impl RelayState {
         }
     }
 
+    pub(crate) fn clear_upstream_control_if_idle_and_matches(
+        &self,
+        key: &UpstreamOwnerKey,
+        token: &Arc<()>,
+    ) -> bool {
+        let routes = self.route_table.read();
+        if routes.has_local_route_for_endpoint(key) {
+            return false;
+        }
+        let mut controls = self.upstream_controls.write();
+        if controls
+            .tasks
+            .get(key)
+            .is_some_and(|task| task.token_matches(token))
+        {
+            controls.tasks.remove(key);
+            controls.upstream_watch_unavailable.remove(key);
+        }
+        true
+    }
+
     pub(crate) fn stop_upstream_control_if_owner_idle_for_route(&self, entry: &RouteEntry) {
         let Some(key) = upstream_control::owner_key_for_route(entry) else {
             return;

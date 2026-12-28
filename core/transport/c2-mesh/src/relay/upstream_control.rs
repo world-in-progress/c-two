@@ -52,8 +52,7 @@ pub(crate) fn spawn(state: Arc<RelayState>, key: UpstreamOwnerKey) -> UpstreamCo
 
 async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token: Arc<()>) {
     loop {
-        if state.local_routes_for_owner(&key).is_empty() {
-            state.clear_upstream_control_if_matches(&key, &token);
+        if state.clear_upstream_control_if_idle_and_matches(&key, &token) {
             return;
         }
 
@@ -117,15 +116,17 @@ async fn run_control_watch(state: Arc<RelayState>, key: UpstreamOwnerKey, token:
             );
             remove_owner_routes(&state, &key, "identity_mismatch").await;
             drop(client);
-            state.clear_upstream_control_if_matches(&key, &token);
-            return;
+            if state.clear_upstream_control_if_idle_and_matches(&key, &token) {
+                return;
+            }
+            tokio::time::sleep(CONTROL_RETRY_DELAY).await;
+            continue;
         }
         state.set_upstream_watch_status(&key, &token, None);
 
         loop {
-            if state.local_routes_for_owner(&key).is_empty() {
+            if state.clear_upstream_control_if_idle_and_matches(&key, &token) {
                 drop(client);
-                state.clear_upstream_control_if_matches(&key, &token);
                 return;
             }
 
@@ -166,13 +167,16 @@ async fn route_is_semantically_gone(client: &IpcClient, route: &RouteEntry) -> b
     // still exists, so use the same control-plane attestation as registration.
     // Other closed states and contract errors remain semantic withdrawal;
     // transport errors still do not authorize withdrawal.
-    matches!(
-        client.attest_route_for_registration(&expected).await,
+    match client.attest_route_for_registration(&expected).await {
+        Ok(binding) => route.route_uid.as_deref().is_some_and(|advertised_uid| {
+            !advertised_uid.is_empty() && advertised_uid != binding.route_uid.as_str()
+        }),
         Err(c2_ipc::IpcError::RouteNotFound(_))
-            | Err(c2_ipc::IpcError::RouteRemoved { .. })
-            | Err(c2_ipc::IpcError::RouteClosed { .. })
-            | Err(c2_ipc::IpcError::ContractMismatch(_))
-    )
+        | Err(c2_ipc::IpcError::RouteRemoved { .. })
+        | Err(c2_ipc::IpcError::RouteClosed { .. })
+        | Err(c2_ipc::IpcError::ContractMismatch(_)) => true,
+        Err(_) => false,
+    }
 }
 
 async fn remove_owner_routes(state: &Arc<RelayState>, key: &UpstreamOwnerKey, reason: &str) {
@@ -707,5 +711,87 @@ mod tests {
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[tokio::test]
+    async fn watch_withdraws_old_uid_after_same_server_reregistration() {
+        let mut fixture = WatchFixture::new().await;
+        fixture.start_server().await;
+        let old_uid = fixture.entry.route_uid.clone().unwrap();
+        let mut observer = IpcClient::with_endpoint(fixture.endpoint.clone()).unwrap();
+        observer.connect().await.unwrap();
+        assert!(!route_is_semantically_gone(&observer, &fixture.entry).await);
+        assert!(fixture.server.unregister_route(ROUTE_NAME).await);
+        crate::relay::test_support::register_echo_route(&fixture.server, ROUTE_NAME).await;
+        let new_uid = fixture
+            .server
+            .registered_route_identity(ROUTE_NAME)
+            .await
+            .unwrap();
+        assert_ne!(old_uid, new_uid);
+
+        assert_eq!(
+            observer
+                .attest_route_for_registration(&expected_contract_for_route(&fixture.entry))
+                .await
+                .unwrap()
+                .route_uid,
+            new_uid
+        );
+        assert!(route_is_semantically_gone(&observer, &fixture.entry).await);
+        fixture.state.start_upstream_control(&fixture.entry);
+        wait_for_watch(|| fixture.state.local_route(ROUTE_NAME).is_none()).await;
+        assert_eq!(
+            fixture
+                .state
+                .with_route_table(|rt| rt.list_tombstones().len()),
+            1
+        );
+        assert!(observer.close_shared_bounded(STEP).await);
+        fixture.finish().await;
+    }
+
+    #[tokio::test]
+    async fn clear_upstream_control_if_idle_retains_watch_when_new_uid_registers() {
+        let mut fixture = WatchFixture::new().await;
+        fixture.start_server().await;
+        let key = owner_key_for_route(&fixture.entry).unwrap();
+        fixture.state.start_upstream_control(&fixture.entry);
+        let token = Arc::new(());
+        assert!(
+            !fixture
+                .state
+                .clear_upstream_control_if_idle_and_matches(&key, &token)
+        );
+        assert_eq!(fixture.state.controls_snapshot_for_test().1, 1);
+
+        // Simulate withdrawing the old UID and immediately re-registering a new UID
+        // for the same owner endpoint before the watch task decides to exit.
+        assert!(fixture.server.unregister_route(ROUTE_NAME).await);
+        wait_for_watch(|| fixture.state.local_route(ROUTE_NAME).is_none()).await;
+        crate::relay::test_support::register_echo_route(&fixture.server, ROUTE_NAME).await;
+        let new_uid = fixture
+            .server
+            .registered_route_identity(ROUTE_NAME)
+            .await
+            .unwrap();
+        let mut fresh = fixture.entry.clone();
+        fresh.route_uid = Some(new_uid);
+        fixture.state.with_route_table_mut(|table| {
+            fresh.registered_at = table.next_local_timestamp();
+            assert!(table.register_route(fresh.clone()));
+        });
+        fixture.state.start_upstream_control(&fresh);
+        assert_eq!(fixture.state.controls_snapshot_for_test().1, 1);
+        assert!(
+            !fixture
+                .state
+                .clear_upstream_control_if_idle_and_matches(&key, &token)
+        );
+
+        // Removing the new route on the server must still be observed and withdrawn.
+        assert!(fixture.server.unregister_route(ROUTE_NAME).await);
+        wait_for_watch(|| fixture.state.local_route(ROUTE_NAME).is_none()).await;
+        fixture.finish().await;
     }
 }

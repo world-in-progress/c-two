@@ -11,7 +11,7 @@ use c2_core::{
 use c2_error::{C2Error, ErrorCode};
 use c2_ipc::IpcStreamCancellation;
 use futures_util::FutureExt;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -36,7 +36,15 @@ struct Endpoint {
     active: AtomicUsize,
     changed: Notify,
     bindings: Mutex<Bindings>,
-    connection: Mutex<Option<Arc<c2_core::NativeEndpointContext>>>,
+    connection: Mutex<EndpointConnection>,
+    connection_changed: Condvar,
+    #[cfg(test)]
+    context_gate: Mutex<Option<tests::Gate>>,
+}
+#[derive(Default)]
+struct EndpointConnection {
+    context: Option<Arc<c2_core::NativeEndpointContext>>,
+    initializing: bool,
 }
 #[derive(Default)]
 struct Bindings {
@@ -54,6 +62,8 @@ struct Call {
     cancelled: AtomicBool,
     next_active: AtomicBool,
     changed: Notify,
+    #[cfg(test)]
+    publication_gate: Mutex<Option<tests::Gate>>,
 }
 struct CallData {
     prepared: Option<PreparedCall>,
@@ -484,6 +494,16 @@ impl Drop for EndpointOperation {
         self.0.changed.notify_waiters();
     }
 }
+
+struct ContextInitialization<'a>(&'a Endpoint);
+impl Drop for ContextInitialization<'_> {
+    fn drop(&mut self) {
+        let mut connection = self.0.connection.lock();
+        connection.initializing = false;
+        self.0.connection_changed.notify_all();
+    }
+}
+
 impl Endpoint {
     fn deactivate(&self) {
         if is_forked_child() {
@@ -493,11 +513,12 @@ impl Endpoint {
             let _bindings = self.bindings.lock();
             self.closed.store(true, Ordering::Release);
         }
-        if let Some(connection) = self
-            .connection
-            .try_lock()
-            .and_then(|connection| connection.clone())
-        {
+        let connection = {
+            let connection = self.connection.lock();
+            self.connection_changed.notify_all();
+            connection.context.clone()
+        };
+        if let Some(connection) = connection {
             connection.deactivate();
         }
     }
@@ -518,18 +539,53 @@ impl Endpoint {
         Ok(EndpointOperation(self.clone()))
     }
 
+    fn ipc_context(
+        &self,
+        address: &str,
+        attempt: &c2_core::ConnectAttempt,
+    ) -> Result<Arc<c2_core::NativeEndpointContext>, Error> {
+        const STAGE: &str = "endpoint_context_wait";
+        let mut connection = attempt.lock(&self.connection, STAGE)?;
+        loop {
+            self.require_open()?;
+            let remaining = attempt.remaining(STAGE)?;
+            if let Some(context) = &connection.context {
+                return Ok(context.clone());
+            }
+            if !connection.initializing {
+                connection.initializing = true;
+                break;
+            }
+            match remaining {
+                Some(remaining) => {
+                    self.connection_changed.wait_for(&mut connection, remaining);
+                }
+                None => self.connection_changed.wait(&mut connection),
+            }
+        }
+        drop(connection);
+        let _initialization = ContextInitialization(self);
+        #[cfg(test)]
+        if let Some((entered, resume)) = self.context_gate.lock().take() {
+            entered.send(()).unwrap();
+            resume.blocking_recv().unwrap();
+        }
+        let context = Arc::new(self.domain.runtime.native_endpoint_context(
+            address,
+            self.expected_identity.clone(),
+            attempt,
+        )?);
+        self.connection.lock().context = Some(context.clone());
+        Ok(context)
+    }
+
     fn prepare(
         &self,
         route: String,
         contract: Value,
         attempt: c2_core::ConnectAttempt,
     ) -> Result<Value, Error> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(refused(
-                ErrorCode::ResourceClosed,
-                "endpoint is deactivated",
-            ));
-        }
+        self.require_open()?;
         let runtime = &self.domain.runtime;
         let expected = ExpectedRouteContract {
             route_name: route.clone(),
@@ -540,23 +596,10 @@ impl Endpoint {
             signature_hash: field(&contract, "signatureHash")?,
         };
         let client = if let Connect::DirectIpc { address } = &self.mode {
-            let connection = {
-                let mut connection = self.connection.lock();
-                if connection.is_none() {
-                    *connection = Some(Arc::new(runtime.native_endpoint_context(
-                        address,
-                        self.expected_identity.clone(),
-                        &attempt,
-                    )?));
-                }
-                connection.as_ref().unwrap().clone()
-            };
-            if self.closed.load(Ordering::Acquire) {
+            let connection = self.ipc_context(address, &attempt)?;
+            if let Err(error) = self.require_open() {
                 connection.deactivate();
-                return Err(refused(
-                    ErrorCode::ResourceClosed,
-                    "endpoint is deactivated",
-                ));
+                return Err(error);
             }
             connection.prepare(expected, &attempt)?
         } else {
@@ -622,7 +665,7 @@ impl Endpoint {
             }
             changed.await;
         }
-        let connection = self.connection.lock().clone();
+        let connection = self.connection.lock().context.clone();
         if let Some(connection) = connection {
             connection.close().await;
         }
@@ -686,6 +729,8 @@ impl Call {
                     .is_err()
                 {
                     self.check_deadline()?;
+                    // Core settled before expiry. Wait for publication to the ABI caller.
+                    self.ready().await;
                 }
             }
             None => self.ready().await,
@@ -913,7 +958,10 @@ pub unsafe extern "C" fn c2_mem_ffi_endpoint_context_new(
                 active: AtomicUsize::new(0),
                 changed: Notify::new(),
                 bindings: Mutex::new(Bindings::default()),
-                connection: Mutex::new(None),
+                connection: Mutex::new(EndpointConnection::default()),
+                connection_changed: Condvar::new(),
+                #[cfg(test)]
+                context_gate: Mutex::new(None),
             })))
         })
     } {
@@ -1126,6 +1174,8 @@ pub unsafe extern "C" fn c2_mem_ffi_call_begin(
                 cancelled: AtomicBool::new(false),
                 next_active: AtomicBool::new(false),
                 changed: Notify::new(),
+                #[cfg(test)]
+                publication_gate: Mutex::new(None),
             })))
         })
     } {
@@ -1410,6 +1460,14 @@ pub unsafe extern "C" fn c2_mem_ffi_call_dispatch(
                 result: Err(invalid("native dispatch panicked")),
                 dispatch_target: None,
             });
+            #[cfg(test)]
+            {
+                let gate = original.publication_gate.lock().take();
+                if let Some((entered, resume)) = gate {
+                    entered.send(()).unwrap();
+                    resume.await.unwrap();
+                }
+            }
             let mut state = original.state.lock();
             state.dispatch_target = outcome.dispatch_target;
             match outcome.result {

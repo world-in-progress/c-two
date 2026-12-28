@@ -189,28 +189,31 @@ class HeldResult(Generic[R]):
         response = getattr(self, "_native_response", None)
         if getattr(self, "_released", True) and response is None:
             return
-        if not _is_finalizing():
-            if not getattr(self, "_release_attempted", False):
-                message = (
-                    "HeldResult was garbage-collected without release() — "
-                    "retained local copy. Use 'with cc.hold(...)' or call .release()."
-                )
-            else:
-                message = "HeldResult release() did not complete before garbage collection"
-            _warn(
-                message,
-                ResourceWarning,
-                stacklevel=2,
-            )
         try:
-            self.release()
-        except BaseException as cleanup_error:
             if not _is_finalizing():
+                if not getattr(self, "_release_attempted", False):
+                    message = (
+                        "HeldResult was garbage-collected without release() — "
+                        "retained local copy. Use 'with cc.hold(...)' or call .release()."
+                    )
+                else:
+                    message = "HeldResult release() did not complete before garbage collection"
                 _warn(
-                    f"HeldResult final release failed: {_safe_error_message(cleanup_error)}",
+                    message,
                     ResourceWarning,
                     stacklevel=2,
                 )
+        finally:
+            # A warning promoted to an exception must still release the local copy.
+            try:
+                self.release()
+            except BaseException as cleanup_error:
+                if not _is_finalizing():
+                    _warn(
+                        f"HeldResult final release failed: {_safe_error_message(cleanup_error)}",
+                        ResourceWarning,
+                        stacklevel=2,
+                    )
 
 
 

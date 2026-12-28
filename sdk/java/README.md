@@ -12,6 +12,10 @@ Compile the sources under `generated/java/src/main/java` against the Java SDK an
 
 Close client payloads and holds after use. A resource borrows a unary input until the callback returns, and a stream may borrow its input through `ServerStream.close()`. A resource transfers ownership of each returned payload or unary build plan to the SDK and may return its original borrowed input. Close FastDB Access pins before releasing a hold or returning from a callback. Hold release waits for remaining pins and invalidates checked views before returning the native backing.
 
+The deadline for a `ResponseStream` or `Subscription` covers the whole iteration, including FastDB decoding. If decoding crosses the deadline, the SDK releases the decoded payload or hold and throws `CallDeadlineExceededException` without submitting cancellation. If a stream item fails to decode within the deadline, the SDK submits cancellation and throws the decoding error.
+
+For `ResponseStream` and `Subscription`, `closeReceipt()` submits cancellation and observes Core's terminal receipt for up to 30 seconds. `closeReceipt(Duration)` uses a non-null, non-negative observation budget, with zero performing a single observation. `closeReceiptUnbounded()` waits indefinitely for the terminal receipt. An incomplete receipt leaves cleanup running and can be observed again. `close()` uses the same 30-second default and then releases the Java handle.
+
 ## Build and verify
 
 Build from the repository root with Rust 1.95 or newer, Maven and JDK 17. The native library is `libc2_java.dylib` on macOS, `libc2_java.so` on Linux and `c2_java.dll` on Windows. Provide its path through the `c2.java.library.path` Java property or the `C2_JAVA_LIBRARY_PATH` environment variable. The loader can also use a packaged classpath resource or the Java library search path.

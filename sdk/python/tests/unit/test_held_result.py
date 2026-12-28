@@ -1,4 +1,5 @@
 # tests/unit/test_held_result.py
+import gc
 import sys
 import traceback
 import warnings
@@ -80,6 +81,49 @@ class TestHeldResultBasic:
             assert len(w) == 1
             assert 'HeldResult' in str(w[0].message)
             assert issubclass(w[0].category, ResourceWarning)
+
+    def test_gc_releases_hold_when_resource_warning_is_an_error(self, monkeypatch):
+        from c_two.crm.transferable import HeldResult
+
+        events = []
+        reported = []
+        orig_hook = sys.unraisablehook
+
+        def report(error):
+            from_del = error.object is HeldResult.__del__ or (
+                error.object is None
+                and isinstance(error.err_msg, str)
+                and 'HeldResult.__del__' in error.err_msg
+            )
+            if (
+                from_del
+                and 'HeldResult was garbage-collected without release()'
+                in str(error.exc_value)
+            ):
+                reported.append(error.exc_type)
+            else:
+                orig_hook(error)
+
+        monkeypatch.setattr(sys, 'unraisablehook', report)
+        cycle = []
+
+        def release(cycle=cycle):
+            events.append('release')
+            cycle.clear()
+
+        held = HeldResult(
+            'value',
+            release_cb=release,
+            invalidate_cb=lambda value: events.append(('invalidate', value)),
+        )
+        cycle.append(held)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', ResourceWarning)
+            del held, cycle, release
+            gc.collect()
+
+        assert events == [('invalidate', 'value'), 'release']
+        assert reported == [ResourceWarning]
 
     def test_del_no_warn_if_already_released(self):
         from c_two.crm.transferable import HeldResult

@@ -5,6 +5,9 @@ use c2_core::{
     MethodDefinition, Registration, ServiceConcurrencyMode, ServiceDefinition,
 };
 use std::sync::mpsc;
+use tokio::sync::oneshot;
+
+pub(super) type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[test]
 fn error_value_keeps_outer_transport_phase_when_semantic_details_disagree() {
@@ -48,6 +51,7 @@ fn call_error_value_uses_scope_phase_only_for_lifecycle_errors() {
         cancelled: AtomicBool::new(false),
         next_active: AtomicBool::new(false),
         changed: Notify::new(),
+        publication_gate: Mutex::new(None),
     };
     let configuration = invalid("invalid call configuration");
     let resource_failure =
@@ -183,15 +187,22 @@ impl EncodedStream for Items {
 }
 unsafe extern "C" fn complete(user: *mut std::ffi::c_void, value: *mut C2MemFfiResult) {
     let sender = unsafe { Box::from_raw(user as *mut mpsc::Sender<usize>) };
-    sender.send(value as usize).unwrap();
+    if sender.send(value as usize).is_err() {
+        unsafe { c2_mem_ffi_result_free(value) };
+    }
 }
 fn async_result(
     start: impl FnOnce(C2MemFfiComplete, *mut std::ffi::c_void) -> C2MemFfiStatus,
 ) -> *mut C2MemFfiResult {
+    start_callback(start).recv_timeout(WAIT).unwrap() as *mut C2MemFfiResult
+}
+fn start_callback(
+    start: impl FnOnce(C2MemFfiComplete, *mut std::ffi::c_void) -> C2MemFfiStatus,
+) -> mpsc::Receiver<usize> {
     let (tx, rx) = mpsc::channel::<usize>();
     let status = start(Some(complete), Box::into_raw(Box::new(tx)).cast());
     assert_eq!(status, C2MemFfiStatus::Ok);
-    rx.recv_timeout(WAIT).unwrap() as *mut C2MemFfiResult
+    rx
 }
 unsafe fn success(value: *mut C2MemFfiResult) {
     assert!(
@@ -233,6 +244,16 @@ impl Fixture {
         Self::with_host_options(limits, HostOptions::default().without_relay())
     }
     fn with_host_options(limits: Value, host_options: HostOptions) -> Self {
+        let fixture = Self::unprepared(limits, host_options);
+        let result =
+            fixture.prepare(ptr::null()).recv_timeout(WAIT).unwrap() as *mut C2MemFfiResult;
+        unsafe {
+            success(result);
+            c2_mem_ffi_result_free(result);
+        }
+        fixture
+    }
+    fn unprepared(limits: Value, host_options: HostOptions) -> Self {
         let process_state = crate::tests::PROCESS_STATE_LOCK.lock().unwrap();
         assert_eq!(c2_mem_ffi_abi_version(), 10);
         let root = tempfile::tempdir().unwrap();
@@ -305,23 +326,6 @@ impl Fixture {
             },
             C2MemFfiStatus::Ok
         );
-        let expected = release.expected_route("items").unwrap();
-        let contract=CString::new(json!({"namespace":expected.crm_ns,"name":expected.crm_name,"version":expected.crm_ver,"abiHash":expected.abi_hash,"signatureHash":expected.signature_hash}).to_string()).unwrap();
-        let route = CString::new("items").unwrap();
-        let result = async_result(|callback, user| unsafe {
-            c2_mem_ffi_endpoint_context_prepare(
-                endpoint,
-                route.as_ptr(),
-                contract.as_ptr(),
-                ptr::null(),
-                callback,
-                user,
-            )
-        });
-        unsafe {
-            success(result);
-            c2_mem_ffi_result_free(result);
-        }
         Self {
             _root: root,
             _runtime: runtime,
@@ -331,6 +335,24 @@ impl Fixture {
             endpoint,
             _process_state: process_state,
         }
+    }
+    fn prepare(&self, timeout: *const u64) -> mpsc::Receiver<usize> {
+        let release = ContractRelease::from_descriptor_json(DESCRIPTOR).unwrap();
+        let expected = release.expected_route("items").unwrap();
+        let contract = CString::new(json!({
+            "namespace": expected.crm_ns, "name": expected.crm_name, "version": expected.crm_ver,
+            "abiHash": expected.abi_hash, "signatureHash": expected.signature_hash,
+        }).to_string()).unwrap();
+        start_callback(|callback, user| unsafe {
+            c2_mem_ffi_endpoint_context_prepare(
+                self.endpoint,
+                c"items".as_ptr(),
+                contract.as_ptr(),
+                timeout,
+                callback,
+                user,
+            )
+        })
     }
     fn call(&self, method: &str, input: &[u8], stream: bool) -> *mut C2MemFfiCall {
         let route = CString::new("items").unwrap();
@@ -385,6 +407,206 @@ impl Fixture {
         }
         call
     }
+}
+
+#[test]
+fn concurrent_prepare_waiter_keeps_its_deadline_without_closing_the_endpoint() {
+    let fixture = Fixture::unprepared(
+        json!({"memoryBudgetBytes": 64}),
+        HostOptions::default().without_relay(),
+    );
+    let (entered, initializing) = oneshot::channel();
+    let (resume, blocked) = oneshot::channel();
+    unsafe { &*fixture.endpoint }
+        .0
+        .context_gate
+        .lock()
+        .replace((entered, blocked));
+
+    let long = fixture.prepare(&5000);
+    wait_for_gate(initializing);
+    let short_rx = fixture.prepare(&20);
+    let short = short_rx.recv_timeout(Duration::from_secs(1));
+    resume.send(()).unwrap();
+    drop(short_rx);
+
+    let error = unsafe {
+        error_details(short.expect("short prepare outlasted a blocked initializer") as *mut _)
+    };
+    assert_eq!(error["code"], ErrorCode::CallDeadlineExceeded as u32);
+    assert_eq!(error["transportPhase"], "pre_dispatch");
+    assert_eq!(error["details"]["stage"], "endpoint_context_wait");
+    let prepared = long.recv_timeout(WAIT).unwrap() as *mut C2MemFfiResult;
+    unsafe {
+        assert!(metadata(prepared)["connectionId"].is_string());
+        c2_mem_ffi_result_free(prepared);
+    }
+    let call = fixture.call("ping", &[], false);
+    let response = async_result(|c, u| unsafe { c2_mem_ffi_call_next(call, c, u) });
+    unsafe {
+        success(response);
+        assert_eq!((*(*response).buffer).0.bytes(), b"pong");
+        c2_mem_ffi_result_free(response);
+        c2_mem_ffi_call_free(call);
+    }
+}
+
+fn wait_for_gate(gate: oneshot::Receiver<()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(WAIT, gate).await.unwrap().unwrap();
+        });
+}
+
+fn begin_timed_unary(fixture: &Fixture, method: &CStr, timeout: u64) -> *mut C2MemFfiCall {
+    let mut call = ptr::null_mut();
+    let mut error = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            c2_mem_ffi_call_begin(
+                fixture.endpoint,
+                c"items".as_ptr(),
+                method.as_ptr(),
+                0,
+                &timeout,
+                ptr::null(),
+                0,
+                ptr::null(),
+                &mut call,
+                &mut error,
+            )
+        },
+        C2MemFfiStatus::Ok
+    );
+    call
+}
+
+#[test]
+fn dispatch_deadline_waits_for_publication_of_settled_unary_outcomes() {
+    let fixture = Fixture::new(64);
+    for (method, expected_error) in [
+        (c"ping", None),
+        (c"missing", Some(ErrorCode::ProtocolViolation)),
+    ] {
+        let call = begin_timed_unary(&fixture, method, 1000);
+        let charged = async_result(|c, u| unsafe { c2_mem_ffi_call_charge_input(call, 0, c, u) });
+        let original = &unsafe { &*call }.0;
+        unsafe {
+            success(charged);
+            c2_mem_ffi_result_free(charged);
+        }
+        let (entered, publishing) = oneshot::channel();
+        let (resume, blocked) = oneshot::channel();
+        original.publication_gate.lock().replace((entered, blocked));
+        let dispatch =
+            start_callback(|c, u| unsafe { c2_mem_ffi_call_dispatch(call, ptr::null(), 0, c, u) });
+        wait_for_gate(publishing);
+        let settlement = original.scope.state();
+        let wait = original
+            .scope
+            .deadline()
+            .unwrap()
+            .saturating_duration_since(Instant::now());
+        let premature = dispatch.recv_timeout(wait + Duration::from_millis(150));
+        resume.send(()).unwrap();
+        assert_eq!(premature, Err(mpsc::RecvTimeoutError::Timeout));
+
+        let result = dispatch.recv_timeout(WAIT).unwrap() as *mut C2MemFfiResult;
+        if let Some(code) = expected_error {
+            assert!(matches!(
+                settlement,
+                CallState::FailedPreDispatch | CallState::FailedDispatchUncertain
+            ));
+            assert_eq!(unsafe { error_details(result) }["code"], code as u32);
+        } else {
+            assert_eq!(settlement, CallState::Succeeded);
+            let target = unsafe { metadata(result) };
+            let mut snapshot = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    c2_mem_ffi_endpoint_context_connection_snapshot(
+                        fixture.endpoint,
+                        c"items".as_ptr(),
+                        &mut snapshot,
+                    )
+                },
+                C2MemFfiStatus::Ok
+            );
+            let prepared = unsafe { metadata(snapshot) };
+            assert_eq!(target["path"], "DirectIpc");
+            for key in ["serverId", "serverInstanceId", "connectionId"] {
+                assert_eq!(target[key], prepared[key]);
+            }
+            let response = async_result(|c, u| unsafe { c2_mem_ffi_call_next(call, c, u) });
+            unsafe {
+                success(response);
+                assert_eq!((*(*response).buffer).0.bytes(), b"pong");
+                c2_mem_ffi_result_free(response);
+                c2_mem_ffi_result_free(snapshot);
+                c2_mem_ffi_result_free(result);
+            }
+        }
+        unsafe { c2_mem_ffi_call_free(call) };
+    }
+}
+
+#[test]
+fn awaiting_unsettled_dispatched_call_reports_deadline() {
+    let fixture = Fixture::new(64);
+    let call = begin_timed_unary(&fixture, c"ping", 100);
+    let original = &unsafe { &*call }.0;
+    original.scope.try_begin_dispatch().unwrap();
+    let result = async_result(|c, u| unsafe { c2_mem_ffi_call_next(call, c, u) });
+    let details = unsafe { error_details(result) };
+    assert_eq!(details["code"], ErrorCode::CallDeadlineExceeded as u32);
+    assert_eq!(details["transportPhase"], "dispatch_uncertain");
+    assert!(!original.state.lock().ready);
+    unsafe { c2_mem_ffi_call_free(call) };
+}
+
+#[test]
+fn ready_for_caller_reports_deadline_when_publication_happens_after_expiry() {
+    let fixture = Fixture::new(64);
+    let call = begin_timed_unary(&fixture, c"ping", 60);
+    let original = Arc::clone(&unsafe { &*call }.0);
+    original.scope.try_begin_dispatch().unwrap();
+    let deadline = original.scope.deadline().unwrap();
+    let waiter = {
+        let original = Arc::clone(&original);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                // Enter before expiry and poll manually while simulating a
+                // scheduler stall across the deadline until ready becomes true.
+                let mut fut = Box::pin(original.ready_for_caller());
+                let waker = futures_util::task::noop_waker();
+                let mut cx = std::task::Context::from_waker(&waker);
+                assert!(fut.as_mut().poll(&mut cx).is_pending());
+                let wait = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(wait + Duration::from_millis(25));
+                {
+                    let mut state = original.state.lock();
+                    state.ready = true;
+                }
+                original.changed.notify_waiters();
+                fut.await
+            })
+        })
+    };
+    let error = waiter
+        .join()
+        .unwrap()
+        .expect_err("publication after expiry must not report success");
+    let details = error_value(&error);
+    assert_eq!(details["code"], ErrorCode::CallDeadlineExceeded as u32);
+    assert_eq!(details["transportPhase"], "dispatch_uncertain");
+    unsafe { c2_mem_ffi_call_free(call) };
 }
 
 #[test]

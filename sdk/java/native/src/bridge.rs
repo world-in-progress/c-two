@@ -71,11 +71,12 @@ impl From<JniError> for Failure {
 }
 
 pub(crate) fn put<T: Any + Send + Sync>(value: T) -> jlong {
+    put_arc(Arc::new(value))
+}
+
+pub(crate) fn put_arc<T: Any + Send + Sync>(value: Arc<T>) -> jlong {
     let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    HANDLES
-        .lock()
-        .get_or_insert_default()
-        .insert(id, Arc::new(value));
+    HANDLES.lock().get_or_insert_default().insert(id, value);
     id
 }
 

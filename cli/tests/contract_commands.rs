@@ -388,6 +388,36 @@ fn contract_validate_accepts_stdin() {
 }
 
 #[test]
+fn contract_validate_caps_file_descriptor_before_json_admission() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let path = tempdir.path().join("oversized.contract.json");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(c2_contract::MAX_CONTRACT_SOURCE_BYTES + 1024 * 1024)
+        .unwrap();
+
+    let mut cmd = Command::cargo_bin("c3").unwrap();
+    cmd.args(["contract", "validate", path.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "contract admission limit exceeded for SourceBytes at $: limit=16777216, observed=16777217",
+        ));
+}
+
+#[test]
+fn contract_validate_caps_streaming_stdin_descriptor() {
+    let oversized = vec![b' '; c2_contract::MAX_CONTRACT_SOURCE_BYTES as usize + 1024 * 1024];
+    let mut cmd = Command::cargo_bin("c3").unwrap();
+    cmd.args(["contract", "validate", "-"])
+        .write_stdin(oversized)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "contract admission limit exceeded for SourceBytes at $: limit=16777216, observed=16777217",
+        ));
+}
+
+#[test]
 fn contract_validate_rejects_pickle_wire_ref() {
     let tempdir = tempfile::tempdir().unwrap();
     let path = tempdir.path().join("contract.json");
