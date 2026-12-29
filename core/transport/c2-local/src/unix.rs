@@ -49,11 +49,8 @@ pub(crate) fn inspect_endpoint(endpoint: &LocalEndpoint) -> EndpointInspection {
     crate::unix_managed::inspect_managed(endpoint)
 }
 
-pub(crate) fn reap_endpoint(
-    endpoint: &LocalEndpoint,
-    credential: &EndpointCredential,
-) -> EndpointReapResult {
-    crate::unix_managed::reap_managed(endpoint, credential)
+pub(crate) fn reap_endpoint(credential: &EndpointCredential) -> EndpointReapResult {
+    crate::unix_managed::reap_managed(credential)
 }
 
 pub(crate) struct EndpointSweep(crate::unix_managed::ManagedSweep);

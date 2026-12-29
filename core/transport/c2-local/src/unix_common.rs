@@ -22,6 +22,13 @@ pub(crate) mod fault {
         SocketPermissionsWithDuplicate,
         LeaseAfterLock,
         GateAfterLock,
+        GateFstat,
+        GateEntryStat,
+        GateFenceStat,
+        DirectoryPathStat,
+        SweepFinalDirectoryStat,
+        PinnedDirectoryStat,
+        PinnedDirectoryValidate,
         ReapAfterLeaseLock,
         ReapAfterLeaseLockThenFinalStat,
         LeaseAfterReplacement,
@@ -37,9 +44,6 @@ pub(crate) mod fault {
         BeforeListen,
         /// A managed-v2 owner record write fails outright.
         ManagedRecordWrite,
-        /// A managed-v2 owner record write lands only partially, so the
-        /// read-back cannot equal what was written.
-        ManagedRecordPartialWrite,
         /// The managed socket entry is replaced by a foreign object before the
         /// owner record is written.
         ManagedRecordWriteAfterReplacement,
@@ -112,6 +116,33 @@ impl EndpointDirectory {
         if create {
             create_private_directory(path)?;
         }
+        let file = Self::open_directory(path)?;
+        let stat = fstat(file.as_raw_fd())?;
+        let directory = Self {
+            file,
+            path: path.to_owned(),
+            device: stat.st_dev as u64,
+            inode: stat.st_ino as u64,
+        };
+        directory.validate()?;
+        Ok(directory)
+    }
+
+    /// Opens an independent file description for a listener's namespace lock.
+    pub(crate) fn reopen(&self) -> io::Result<File> {
+        let file = Self::open_directory(&self.path)?;
+        let stat = fstat(file.as_raw_fd())?;
+        if !same_file(&stat, &fstat(self.fd())?) {
+            return Err(directory_policy_error(
+                &self.path,
+                &stat,
+                "path no longer names the opened directory",
+            ));
+        }
+        Ok(file)
+    }
+
+    fn open_directory(path: &Path) -> io::Result<File> {
         let path_c = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "directory path contains NUL")
         })?;
@@ -146,17 +177,7 @@ impl EndpointDirectory {
             return Err(error);
         }
         // SAFETY: open returned a fresh descriptor and File assumes ownership.
-        let file = unsafe { File::from_raw_fd(fd) };
-        let stat = fstat(file.as_raw_fd())?;
-        verify_directory_stat(path, &stat)?;
-        let directory = Self {
-            file,
-            path: path.to_owned(),
-            device: stat.st_dev as u64,
-            inode: stat.st_ino as u64,
-        };
-        directory.validate()?;
-        Ok(directory)
+        Ok(unsafe { File::from_raw_fd(fd) })
     }
 
     pub(crate) fn fd(&self) -> libc::c_int {
@@ -193,7 +214,14 @@ impl EndpointDirectory {
                 io::Error::last_os_error(),
             ));
         }
-        let metadata = fs::symlink_metadata(&self.path).map_err(|error| {
+        let metadata = fs::symlink_metadata(&self.path);
+        #[cfg(test)]
+        let metadata = if fault::take_if(fault::Failure::DirectoryPathStat) {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        } else {
+            metadata
+        };
+        let metadata = metadata.map_err(|error| {
             directory_policy_io_error(
                 &self.path,
                 &stat,
@@ -214,8 +242,8 @@ impl EndpointDirectory {
         Ok(())
     }
 
-    pub(crate) fn path_still_names_open_directory(&self) -> bool {
-        self.validate().is_ok()
+    pub(crate) fn path_still_names_open_directory(&self) -> io::Result<bool> {
+        directory_is_current(self.validate())
     }
 
     pub(crate) fn stat(&self, name: &CString) -> io::Result<Option<libc::stat>> {
@@ -332,12 +360,30 @@ fn directory_policy_error(path: &Path, stat: &libc::stat, condition: &str) -> io
     )
 }
 
+fn directory_policy_denied(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+    ) || matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
+}
+
+pub(crate) fn directory_is_current(validation: io::Result<()>) -> io::Result<bool> {
+    match validation {
+        Ok(()) => Ok(true),
+        Err(error) if directory_policy_denied(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn directory_policy_io_error(
     path: &Path,
     stat: &libc::stat,
     condition: &str,
     source: io::Error,
 ) -> io::Error {
+    if !directory_policy_denied(&source) {
+        return source;
+    }
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         crate::ContextIoError {
@@ -649,10 +695,21 @@ pub(crate) fn unlink_verified(
     opened_lock: &libc::stat,
     expected: &libc::stat,
 ) -> EndpointReapResult {
-    if !directory.path_still_names_open_directory()
-        || !ownership_directory.path_still_names_open_directory()
-    {
-        return EndpointReapResult::Unverified(EndpointUnverifiedReason::InvalidOwnership);
+    let directories_current = directory
+        .path_still_names_open_directory()
+        .and_then(|current| {
+            if current && !std::ptr::eq(directory, ownership_directory) {
+                ownership_directory.path_still_names_open_directory()
+            } else {
+                Ok(current)
+            }
+        });
+    match directories_current {
+        Ok(true) => {}
+        Ok(false) => {
+            return EndpointReapResult::Unverified(EndpointUnverifiedReason::InvalidOwnership);
+        }
+        Err(error) => return EndpointReapResult::IoError(error),
     }
     match lock_entry_matches(ownership_directory, &names.lock, opened_lock) {
         Ok(true) => {}
@@ -775,8 +832,12 @@ impl<'a> BoundSocketGuard<'a> {
     }
 
     fn withdraw(&self) -> EndpointReapResult {
-        if !self.directory.path_still_names_open_directory() {
-            return EndpointReapResult::Unverified(EndpointUnverifiedReason::UnsafeDirectory);
+        match self.directory.path_still_names_open_directory() {
+            Ok(true) => {}
+            Ok(false) => {
+                return EndpointReapResult::Unverified(EndpointUnverifiedReason::UnsafeDirectory);
+            }
+            Err(error) => return EndpointReapResult::IoError(error),
         }
         let current = match self.directory.stat(&self.names.socket) {
             Ok(Some(stat)) => stat,
@@ -923,7 +984,9 @@ impl Drop for SweepLease {
     }
 }
 
-pub(crate) fn set_socket_permissions(
+/// The only production listen point. Establish and verify mode 0600 before listening.
+pub(crate) fn listen_verified_socket(
+    socket: &socket2::Socket,
     directory: &EndpointDirectory,
     names: &EndpointNames,
     guard: &BoundSocketGuard<'_>,
@@ -993,42 +1056,9 @@ pub(crate) fn set_socket_permissions(
             0
         );
     }
-    let changed = directory
+    let stat = directory
         .stat(&names.socket)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "bound socket disappeared"))?;
-    if !same_file(&current, &changed) || socket_unverified(&changed).is_some() {
-        let reason =
-            socket_unverified(&changed).unwrap_or(EndpointUnverifiedReason::RecordMismatch);
-        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
-    }
-    if changed.st_mode as libc::mode_t & 0o7777 != 0o600 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "bound socket mode {:04o}, required 0600",
-                changed.st_mode as libc::mode_t & 0o7777
-            ),
-        ));
-    }
-    directory.validate()?;
-    Ok(())
-}
-
-/// The only production listen point. Never publish a socket until its entry
-/// is still this bind's object and chmod/read-back have established mode 0600.
-pub(crate) fn listen_verified_socket(
-    socket: &socket2::Socket,
-    directory: &EndpointDirectory,
-    names: &EndpointNames,
-    guard: &BoundSocketGuard<'_>,
-) -> io::Result<()> {
-    directory.validate()?;
-    let stat = directory.stat(&names.socket)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "bound socket disappeared before listen",
-        )
-    })?;
     if !guard.matches(&stat) {
         let reason = socket_unverified(&stat).unwrap_or(EndpointUnverifiedReason::RecordMismatch);
         return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
@@ -1036,9 +1066,13 @@ pub(crate) fn listen_verified_socket(
     if stat.st_mode as libc::mode_t & 0o7777 != 0o600 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "bound socket mode changed before listen",
+            format!(
+                "bound socket mode {:04o}, required 0600",
+                stat.st_mode as libc::mode_t & 0o7777
+            ),
         ));
     }
+    directory.validate()?;
     #[cfg(test)]
     {
         if fault::take_if(fault::Failure::BeforeListen) {

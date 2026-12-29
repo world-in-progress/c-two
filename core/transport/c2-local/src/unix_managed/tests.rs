@@ -497,6 +497,17 @@ fn context_mismatch_is_refused_before_any_namespace_access() {
     assert!(!b.path().join(GATE_NAME).exists());
 }
 
+fn reap_managed_at(
+    endpoint: &LocalEndpoint,
+    credential: &EndpointCredential,
+    root: &Path,
+) -> EndpointReapResult {
+    if endpoint.context().unix_root() != Some(root) {
+        return EndpointReapResult::StaleTarget;
+    }
+    crate::reap_endpoint(endpoint, credential)
+}
+
 fn socket_path(endpoint: &LocalEndpoint) -> PathBuf {
     PathBuf::from(endpoint.os_name())
 }
@@ -595,19 +606,6 @@ fn unreachable_portal() -> [u8; 16] {
     [0x5a; 16]
 }
 
-/// Guards the handful of tests that inspect slots in the *shared* derived
-/// namespace while another test may be running an explicit maintenance sweep
-/// over that same namespace. A concurrent sweep is allowed to retire a
-/// registered leftover, so those tests would otherwise race a legitimate
-/// retirement. Only these tests take the guard; the rest of the suite keeps
-/// running in parallel.
-fn shared_namespace_guard() -> std::sync::MutexGuard<'static, ()> {
-    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    GUARD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// Child fixture for real-process ownership and crash convergence.
 #[test]
 fn managed_process_fixture() {
@@ -615,10 +613,8 @@ fn managed_process_fixture() {
         return;
     };
     let address = std::env::var("C2_LOCAL_MANAGED_TEST_ADDRESS").unwrap();
-    let context = match std::env::var("C2_LOCAL_MANAGED_TEST_ROOT") {
-        Ok(root) => LocalEndpointContext::with_unix_root(Path::new(&root)).unwrap(),
-        Err(_) => LocalEndpointContext::default_for_platform().unwrap(),
-    };
+    let root = std::env::var("C2_LOCAL_MANAGED_TEST_ROOT").unwrap();
+    let context = context_for_namespace(Path::new(&root));
     let endpoint = context.endpoint(&address).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -802,11 +798,10 @@ fn spawn_managed_holder(endpoint: &LocalEndpoint) -> Child {
 /// of the 120 iterations must return the namespace to gate + marker only.
 #[tokio::test]
 async fn managed_public_namespace_lifecycle_converges_over_repeated_runs() {
-    let _shared = shared_namespace_guard();
-    let guard = managed_endpoint("public-guard");
-    let guard_root = socket_path(&guard).parent().unwrap().to_owned();
+    let fixture = TestNamespace::new();
+    let root = fixture.path();
     for _ in 0..120 {
-        let endpoint = managed_endpoint("public");
+        let endpoint = managed_endpoint_at(root, "public");
         let mut listener = crate::LocalListener::bind(&endpoint).unwrap();
         assert_eq!(
             crate::LocalListener::bind(&endpoint).err().unwrap().kind(),
@@ -829,7 +824,7 @@ async fn managed_public_namespace_lifecycle_converges_over_repeated_runs() {
         assert!(!socket_path(&endpoint).exists());
         assert!(!lease_path(&endpoint).exists());
     }
-    let directories = NamespaceDirectories::open(&guard_root, false).unwrap();
+    let directories = NamespaceDirectories::open(root, false).unwrap();
     assert!(directories.records.path().join(GATE_NAME).exists());
     assert!(directories.records.path().join(MARKER_NAME).exists());
 }
@@ -881,9 +876,6 @@ async fn managed_concurrent_same_address_bind_has_exactly_one_winner() {
 /// registered SIGKILL leaves socket and lease that a later reap converges.
 #[tokio::test]
 async fn managed_two_process_competition_and_registered_kill_converge() {
-    // The shared guard does not cover every default-root bind. Exact reap
-    // tries the namespace gate, so this immediate absence check needs its own
-    // coordinator even when every parallel test selects a unique address.
     let namespace = TestNamespace::new();
     let competing_namespace = TestNamespace::new();
     let endpoint = managed_endpoint_at(namespace.path(), "two-process");
@@ -907,7 +899,7 @@ async fn managed_two_process_competition_and_registered_kill_converge() {
         panic!("killed registered owner must leave a verifiable record");
     };
     assert!(matches!(
-        reap_managed(&endpoint, &credential),
+        crate::reap_endpoint(&endpoint, &credential),
         EndpointReapResult::Reaped
     ));
     assert!(!socket_path(&endpoint).exists());
@@ -922,7 +914,7 @@ async fn managed_two_process_competition_and_registered_kill_converge() {
         ManagedNamespace::open_root(competing_namespace.path(), false, false),
         Err(NamespaceError::Busy)
     ));
-    let second_reap = reap_managed(&endpoint, &credential);
+    let second_reap = crate::reap_endpoint(&endpoint, &credential);
     assert_eq!(identity_of(&root.join(GATE_NAME)), gate_identity);
     assert_eq!(std::fs::read(root.join(GATE_NAME)).unwrap(), gate_bytes);
     assert_eq!(std::fs::read(root.join(MARKER_NAME)).unwrap(), marker_bytes);
@@ -964,7 +956,7 @@ fn managed_absent_reap_needs_an_independent_namespace() {
         EndpointCredential::unix_managed(endpoint.clone(), record.identity, record.incarnation);
     write_lease(&lease_path(&endpoint), &record);
     assert!(matches!(
-        reap_managed(&endpoint, &credential),
+        crate::reap_endpoint(&endpoint, &credential),
         EndpointReapResult::Reaped
     ));
     assert!(!socket_path(&endpoint).exists());
@@ -980,7 +972,7 @@ fn managed_absent_reap_needs_an_independent_namespace() {
         ManagedNamespace::open_root(competing_root, false, false),
         Err(NamespaceError::Busy)
     ));
-    let second_reap = reap_managed(&endpoint, &credential);
+    let second_reap = crate::reap_endpoint(&endpoint, &credential);
     assert_eq!(identity_of(&root.join(GATE_NAME)), gate_identity);
     assert_eq!(std::fs::read(root.join(GATE_NAME)).unwrap(), gate_bytes);
     assert_eq!(std::fs::read(root.join(MARKER_NAME)).unwrap(), marker_bytes);
@@ -1011,7 +1003,7 @@ async fn managed_registered_exit_without_destructors_is_reapable() {
         panic!("registered owner exit must leave a complete record");
     };
     assert!(matches!(
-        reap_managed(&endpoint, &credential),
+        crate::reap_endpoint(&endpoint, &credential),
         EndpointReapResult::Reaped
     ));
     assert!(!socket_path(&endpoint).exists());
@@ -1025,7 +1017,7 @@ async fn managed_live_listener_is_busy_and_disconnects_keep_service_available() 
     let mut listener = crate::LocalListener::bind(&endpoint).unwrap();
     let credential = listener.credential();
     assert!(matches!(
-        reap_managed(&endpoint, &credential),
+        crate::reap_endpoint(&endpoint, &credential),
         EndpointReapResult::Busy
     ));
     for _ in 0..2 {
@@ -1536,6 +1528,156 @@ async fn managed_failed_initialization_withdraws_its_socket_and_rebinds() {
     assert!(!lease_path_at(root, &endpoint).exists());
 }
 
+fn try_exclusive_flock(file: &File) -> io::Result<()> {
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[test]
+fn listener_directory_reopen_rejects_a_replacement_inode() {
+    let fixture = TestNamespace::new();
+    let root = fixture.path();
+    let directory = EndpointDirectory::open(root, false).unwrap();
+    fs::rename(root, root.with_file_name("retired")).unwrap();
+    fs::create_dir(root).unwrap();
+
+    assert_eq!(
+        directory.reopen().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[tokio::test]
+async fn listeners_hold_independent_namespace_flocks_and_explicitly_unlock() {
+    let fixture = TestNamespace::new();
+    let root = fixture.path();
+    let probe = File::open(root).unwrap();
+    let first = bind_managed_at(&managed_endpoint_at(root, "flock-first"), root).unwrap();
+    assert_eq!(
+        try_exclusive_flock(&probe).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let second = bind_managed_at(&managed_endpoint_at(root, "flock-second"), root).unwrap();
+    let inherited = second.directory_lock.as_ref().unwrap().try_clone().unwrap();
+
+    assert!(matches!(first.close(), EndpointReapResult::Reaped));
+    assert_eq!(
+        try_exclusive_flock(&probe).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(matches!(second.close(), EndpointReapResult::Reaped));
+    try_exclusive_flock(&probe).unwrap();
+    drop(inherited);
+}
+
+#[tokio::test]
+async fn managed_bind_is_bounded_when_directory_lock_is_held() {
+    let fixture = TestNamespace::new();
+    let root = fixture.path();
+    let endpoint = managed_endpoint_at(root, "directory-lock-busy");
+    let blocker = File::open(root).unwrap();
+    try_exclusive_flock(&blocker).unwrap();
+
+    let deadline = Instant::now() + Duration::from_millis(40);
+    let error = ManagedListener::bind_until(&endpoint, Some(deadline))
+        .err()
+        .expect("exclusive directory flock must bound bind");
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    assert!(!socket_path_at(root, &endpoint).exists());
+    assert!(!lease_path_at(root, &endpoint).exists());
+
+    drop(blocker);
+    let listener = ManagedListener::bind_until(&endpoint, None).unwrap();
+    assert!(matches!(listener.close(), EndpointReapResult::Reaped));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn systemd_tmpfiles_clean_preserves_only_the_locked_namespace() {
+    match Command::new("systemd-tmpfiles").arg("--version").output() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        result => {
+            let output = result.unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+    }
+    let fixture = TestNamespace::new();
+    let parent = fixture.path();
+    let control = parent.join("control");
+    let protected = parent.join("protected");
+    for root in [&control, &protected] {
+        fs::create_dir(root).unwrap();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let config = fixture._parent.path().join("tmpfiles.conf");
+    fs::write(&config, format!("d {} 0700 - - 1s\n", parent.display())).unwrap();
+
+    let stale = managed_endpoint_at(&control, "tmpfiles-control");
+    bind_managed_at(&stale, &control)
+        .unwrap()
+        .abandon_for_test();
+    let live = managed_endpoint_at(&protected, "tmpfiles-protected");
+    let listener = bind_managed_at(&live, &protected).unwrap();
+    let times = [libc::timespec {
+        tv_sec: unsafe { libc::time(std::ptr::null_mut()) } - 3600,
+        tv_nsec: 0,
+    }; 2];
+    for (root, endpoint) in [(&control, &stale), (&protected, &live)] {
+        for path in [
+            root.join(GATE_NAME),
+            root.join(MARKER_NAME),
+            lease_path_at(root, endpoint),
+            root.clone(),
+        ] {
+            let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(
+                unsafe {
+                    libc::utimensat(
+                        libc::AT_FDCWD,
+                        name.as_ptr(),
+                        times.as_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                },
+                0,
+                "age {}: {}",
+                path.display(),
+                io::Error::last_os_error(),
+            );
+        }
+    }
+    // Let ctime age past the threshold naturally. Setting the socket timestamps
+    // would change the ctime stored in the listener's credential.
+    std::thread::sleep(Duration::from_millis(1500));
+    let output = Command::new("systemd-tmpfiles")
+        .arg("--clean")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    for entry in [GATE_NAME, MARKER_NAME] {
+        assert!(
+            !control.join(entry).exists(),
+            "{entry} survived: {output:?}"
+        );
+        assert!(
+            protected.join(entry).is_file(),
+            "{entry} was cleaned: {output:?}"
+        );
+    }
+    assert!(protected.is_dir());
+    assert!(lease_path_at(&protected, &live).is_file());
+    assert!(std::os::unix::fs::FileTypeExt::is_socket(
+        &fs::symlink_metadata(socket_path_at(&protected, &live))
+            .unwrap()
+            .file_type()
+    ));
+    assert!(matches!(listener.close(), EndpointReapResult::Reaped));
+}
+
 #[tokio::test]
 async fn managed_drop_after_gate_contention_settles_ownership() {
     let namespace = TestNamespace::new();
@@ -1553,10 +1695,20 @@ async fn managed_drop_after_gate_contention_settles_ownership() {
 
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
     listener.retry_observer = Some(DropRetryObserver {
         started: started_tx,
         resume: resume_rx,
+        finished: finished_tx,
     });
+    let directory_probe = File::open(root).unwrap();
+    let directory_duplicate = listener
+        .directory_lock
+        .as_ref()
+        .unwrap()
+        .try_clone()
+        .unwrap();
+    let completed_before = DROP_RETIREMENTS_SUCCEEDED.load(Ordering::Relaxed);
 
     // Drop must return while this thread still holds the gate. A channel
     // observes that ordering without comparing scheduler-dependent durations.
@@ -1567,12 +1719,24 @@ async fn managed_drop_after_gate_contention_settles_ownership() {
     });
     let dropped = dropped_rx.recv_timeout(Duration::from_secs(10));
     let started = started_rx.recv_timeout(Duration::from_secs(10));
+    let directory_flock = try_exclusive_flock(&directory_probe);
     // Release before reporting a failed fixture, so a blocked Drop can finish.
     drop(gate);
     resume_tx.send(()).unwrap();
     dropper.join().unwrap();
     dropped.expect("Drop waited for the gate instead of handing off retirement");
     started.expect("Drop must start its background retirement retry");
+    assert_eq!(
+        directory_flock.unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(matches!(
+        finished_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Ok(EndpointReapResult::Reaped)
+    ));
+    assert!(DROP_RETIREMENTS_SUCCEEDED.load(Ordering::Relaxed) > completed_before);
+    try_exclusive_flock(&directory_probe).unwrap();
+    drop(directory_duplicate);
 
     let released = wait_for_released_lease(lease_probe);
     assert!(!socket_path_at(root, &endpoint).exists());
@@ -1589,38 +1753,74 @@ async fn managed_drop_after_gate_contention_settles_ownership() {
 }
 
 #[tokio::test]
-async fn managed_drop_gate_replacement_keeps_record_and_releases_lease() {
-    let namespace = TestNamespace::new();
-    let root = namespace.path();
-    let endpoint = managed_endpoint_at(root, "drop-replaced-gate");
-    let listener = bind_managed_at(&endpoint, root).unwrap();
-    let lease_path = lease_path_at(root, &endpoint);
-    let lease_probe = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lease_path)
-        .unwrap();
-    let held_gate = ManagedNamespace::open_root(root, false, true).unwrap();
+async fn managed_drop_observes_gate_open_and_retirement_failures() {
+    for replace_gate in [true, false] {
+        let namespace = TestNamespace::new();
+        let root = namespace.path();
+        let endpoint = managed_endpoint_at(root, "drop-replaced-entry");
+        let mut listener = bind_managed_at(&endpoint, root).unwrap();
+        let lease_path = lease_path_at(root, &endpoint);
+        let lease_probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lease_path)
+            .unwrap();
+        let held_gate = ManagedNamespace::open_root(root, false, true).unwrap();
+        let (started, start) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let (finished, finish) = std::sync::mpsc::channel();
+        listener.retry_observer = Some(DropRetryObserver {
+            started,
+            resume: paused,
+            finished,
+        });
+        let failed_before = DROP_RETIREMENTS_FAILED.load(Ordering::Relaxed);
+        drop(listener);
+        start.recv_timeout(Duration::from_secs(10)).unwrap();
 
-    drop(listener);
-    let gate_path = root.join(GATE_NAME);
-    std::fs::remove_file(&gate_path).unwrap();
-    let replacement = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&gate_path)
-        .unwrap();
+        let path = if replace_gate {
+            root.join(GATE_NAME)
+        } else {
+            lease_path.clone()
+        };
+        fs::remove_file(&path).unwrap();
+        let replacement = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        drop(held_gate);
+        resume.send(()).unwrap();
 
-    // Keep the original gate held until the worker has released ownership.
-    // Its earlier timeout and its rejection of the replacement are both safe
-    // outcomes, and neither may retire this record through the new gate.
-    let released = wait_for_released_lease(lease_probe);
-    assert!(socket_path_at(root, &endpoint).exists());
-    assert!(lease_path.exists());
-    assert_eq!(replacement.metadata().unwrap().len(), 0);
-    drop(released);
-    drop(held_gate);
+        let outcome = finish.recv_timeout(Duration::from_secs(10)).unwrap();
+        if replace_gate {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(NamespaceError::Unverified(
+                        EndpointUnverifiedReason::CoordinatorReplaced
+                    ))
+                ),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(EndpointReapResult::Unverified(
+                        EndpointUnverifiedReason::InvalidOwnership
+                    ))
+                ),
+                "{outcome:?}"
+            );
+        }
+        assert!(DROP_RETIREMENTS_FAILED.load(Ordering::Relaxed) > failed_before);
+        try_exclusive_flock(&lease_probe).unwrap();
+        assert!(socket_path_at(root, &endpoint).exists());
+        assert!(lease_path.exists());
+        assert_eq!(replacement.metadata().unwrap().len(), 0);
+    }
 }
 
 /// A gate held beyond the bounded retry leaves complete metadata for the
@@ -2268,42 +2468,23 @@ async fn managed_bind_is_bounded_when_the_gate_is_held() {
 async fn managed_record_failures_roll_back_conservatively() {
     use crate::unix_common::fault::{self, Failure};
 
-    for failure in [
-        Failure::ManagedRecordWrite,
-        Failure::ManagedRecordPartialWrite,
-    ] {
-        let namespace = TestNamespace::new();
-        let root = namespace.path();
-        let endpoint = managed_endpoint_at(&root, "record-failure");
-        fault::inject(failure);
-        let error = bind_managed_at(&endpoint, root)
-            .err()
-            .expect("injected record write failure must fail bind");
-        assert!(
-            !fault::take_if(failure),
-            "injected failure was not reached: {error}"
-        );
-        if failure == Failure::ManagedRecordWrite {
-            assert_eq!(error.kind(), io::ErrorKind::WriteZero, "{error}");
-        }
-        assert!(
-            !socket_path_at(root, &endpoint).exists(),
-            "{failure:?}: this bind's socket must be withdrawn"
-        );
-        assert!(
-            !lease_path_at(root, &endpoint).exists(),
-            "{failure:?}: this bind's new lease must be withdrawn"
-        );
-        assert!(
-            matches!(
-                inspect_managed_at(&endpoint, root),
-                EndpointInspection::Absent
-            ),
-            "{failure:?}: a withdrawn socket must not be reported present"
-        );
-        let listener = bind_managed_at(&endpoint, root).unwrap();
-        assert!(matches!(listener.close(), EndpointReapResult::Reaped));
-    }
+    let namespace = TestNamespace::new();
+    let root = namespace.path();
+    let endpoint = managed_endpoint_at(root, "record-failure");
+    fault::inject(Failure::ManagedRecordWrite);
+    let error = bind_managed_at(&endpoint, root)
+        .err()
+        .expect("injected record write failure must fail bind");
+    assert!(!fault::take_if(Failure::ManagedRecordWrite));
+    assert_eq!(error.kind(), io::ErrorKind::WriteZero, "{error}");
+    assert!(!socket_path_at(root, &endpoint).exists());
+    assert!(!lease_path_at(root, &endpoint).exists());
+    assert!(matches!(
+        inspect_managed_at(&endpoint, root),
+        EndpointInspection::Absent
+    ));
+    let listener = bind_managed_at(&endpoint, root).unwrap();
+    assert!(matches!(listener.close(), EndpointReapResult::Reaped));
 
     // A foreign replacement between bind and record write is never removed.
     {
@@ -3272,7 +3453,7 @@ fn final_directory_symlink_and_replacement_are_refused_with_context() {
             && message.contains("symlinks"),
         "{message}"
     );
-    assert!(!directory.path_still_names_open_directory());
+    assert!(!directory.path_still_names_open_directory().unwrap());
     std::fs::remove_file(root).unwrap();
     std::fs::create_dir(root).unwrap();
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3431,7 +3612,6 @@ async fn before_listen_checkpoint_rejects_an_already_listening_socket() {
         &lease,
     )
     .unwrap();
-    set_socket_permissions(&namespace.directories.records, &names, &guard).unwrap();
     socket.listen(128).unwrap();
     fault::inject(Failure::BeforeListen);
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3840,7 +4020,7 @@ async fn lease_verification_io_preserves_maintenance_and_close_ownership() {
         eprintln!("{failure:?}: inspect={inspected:?}, reap={reaped:?}, close={closed:?}");
         outcomes.push((inspected, reaped, closed));
 
-        // Drop discards the diagnostic but must release the same ownership.
+        // Drop reports the failure and must release the same ownership.
         let listener = crate::LocalListener::bind(&endpoint).unwrap();
         let credential = listener.credential();
         let bytes = fs::read(&lease).unwrap();
@@ -3993,6 +4173,72 @@ async fn lease_verification_io_keeps_bind_rollback_and_policy_priority() {
 }
 
 #[tokio::test]
+async fn gate_stat_io_remains_io_through_inspect_reap_and_publication() {
+    use crate::unix_common::fault::{self, Failure};
+
+    let fixture = TestNamespace::new();
+    let root = fixture.path();
+    let endpoint = managed_endpoint_at(root, "gate-stat-io");
+    let listener = bind_managed_at(&endpoint, root).unwrap();
+    let credential = listener.credential();
+    listener.abandon_for_test();
+    for failure in [Failure::GateFstat, Failure::GateEntryStat] {
+        fault::inject(failure);
+        assert!(matches!(
+            inspect_managed_at(&endpoint, root),
+            EndpointInspection::IoError(error) if error.raw_os_error() == Some(libc::EIO)
+        ));
+        fault::inject(failure);
+        assert!(matches!(
+            reap_managed_at(&endpoint, &credential, root),
+            EndpointReapResult::IoError(error) if error.raw_os_error() == Some(libc::EIO)
+        ));
+    }
+    fault::inject(Failure::GateFenceStat);
+    assert!(matches!(
+        inspect_managed_at(&endpoint, root),
+        EndpointInspection::IoError(error) if error.raw_os_error() == Some(libc::EIO)
+    ));
+    fault::inject(Failure::GateFenceStat);
+    assert!(matches!(
+        reap_managed_at(&endpoint, &credential, root),
+        EndpointReapResult::IoError(error) if error.raw_os_error() == Some(libc::EIO)
+    ));
+    assert!(matches!(
+        reap_managed_at(&endpoint, &credential, root),
+        EndpointReapResult::Reaped
+    ));
+}
+
+#[tokio::test]
+async fn sweep_directory_io_is_counted_without_reporting_namespace_replacement() {
+    use crate::unix_common::fault::{self, Failure};
+
+    let fixture = TestNamespace::new();
+    let root = fixture.path();
+    let endpoint = managed_endpoint_at(root, "sweep-directory-io");
+    bind_managed_at(&endpoint, root).unwrap().abandon_for_test();
+    let mut sweep = retry_sweep(|| scoped_sweep_at(root, std::slice::from_ref(&endpoint)));
+    fault::inject(Failure::DirectoryPathStat);
+    let batch = sweep.next_batch(SweepBudget::default());
+    assert_eq!(batch.io_errors, 1, "{batch:?}");
+    assert_eq!(batch.last_io_error.unwrap().raw_os_error, Some(libc::EIO));
+    assert!(!batch.namespace_changed && !batch.round_interrupted && !batch.round_complete);
+    fault::inject(Failure::SweepFinalDirectoryStat);
+    let batch = sweep.next_batch(SweepBudget {
+        max_entries: usize::MAX,
+        max_duration: Duration::MAX,
+    });
+    assert_eq!((batch.reaped, batch.io_errors), (1, 1), "{batch:?}");
+    assert_eq!(batch.last_io_error.unwrap().raw_os_error, Some(libc::EIO));
+    assert!(!batch.namespace_changed && !batch.round_interrupted && !batch.round_complete);
+
+    let batch = sweep.next_batch(SweepBudget::default());
+    assert_eq!((batch.reaped, batch.io_errors), (0, 0), "{batch:?}");
+    assert!(batch.round_complete);
+}
+
+#[tokio::test]
 async fn final_lease_stat_io_preserves_stale_bind_reap_and_sweep() {
     use crate::unix_common::fault::{self, Failure};
     let mut stale_error = None;
@@ -4017,7 +4263,19 @@ async fn final_lease_stat_io_preserves_stale_bind_reap_and_sweep() {
             "stale-bind" => stale_error = bind_managed_at(&endpoint, root).err(),
             "reap" => reap_result = Some(reap_managed_at(&endpoint, &credential, root)),
             "sweep" => {
-                sweep_batch = Some(sweep.as_mut().unwrap().next_batch(SweepBudget::default()))
+                let sweep = sweep.as_mut().unwrap();
+                let mut total = SweepBatch::default();
+                loop {
+                    let batch = sweep.next_batch(SweepBudget::default());
+                    total.io_errors += batch.io_errors;
+                    total.unverified += batch.unverified;
+                    total.last_io_error = batch.last_io_error.or(total.last_io_error);
+                    assert!(!batch.round_interrupted, "{batch:?}");
+                    if batch.round_complete {
+                        break;
+                    }
+                }
+                sweep_batch = Some(total);
             }
             _ => unreachable!(),
         }

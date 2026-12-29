@@ -6,8 +6,8 @@
 
 同一块代码里的事合成一批做，免得先做的被后面的批次推翻。
 
-1. **`0.13.0-rc.9` 收官清尾**（作为 `0.13.0` 正式版前的最终 RC，同步做多轮独立只读清扫确保不留 0.x 尾巴）：
-   - **本地端点 `c2-local` 专项：** tmpfiles（D-tmp）在 Linux 上复现后实施目录 flock 及 D1/D2/D5/D6/D10/R17 边界复查，核查 `c2-local` Drop 后台退役观察点与 `final_lease_stat_io_preserves_stale_bind_reap_and_sweep` 时序。
+1. **`0.13.0-rc.9` 收官清尾与发版收口**（作为 `0.13.0` 正式版前的最终 RC，同步做多轮独立只读清扫确保不留 0.x 尾巴）：
+   - **版本切版与多渠道 RC 发布：** 推进 `c-two==0.13.0rc9` / `c3==0.9.0-rc.9` / `c4==0.9.0-rc.9` / `c-two-sdk==0.13.0-rc.9` 版本号、锁文件与发行/路线图文档，跑通全平台 Source Validation 与双阶段 `release-candidate.yml` 候选发布。
 2. **`0.13.0` 正式版发布：** `0.13.0-rc.9` 在下游计算工作负载与应用验证稳定后，切 `0.13.0` 正式版全渠道发布。
 3. **`0.14.0+` Web / TypeScript SDK 重点建设**（面向浏览器前后端计算资源互操作与 WebGPU 显存资源拉取需求）：
    - 将内嵌在生成文件里的 transport 拆成独立 `sdk/typescript` 运行时包，生成器只输出契约胶水；
@@ -22,7 +22,7 @@
 ## 要核实的事
 
 - Windows 上历史出现过三次无转储 0xC0000374（STATUS_HEAP_CORRUPTION）；2026-11-09 捕获的 0xC0000005 已升至 mio 1.2.4 修复（[0.11.0 发布说明](../releases/0.11.0.md#notable-fixes-and-performance)）。若后续在 Windows 上再出现堆损坏或访问违例，保留完整输出与转储重查。
-- 偶发时序观测池（复现时取证）：`unlimited_stream_uses_an_operation_slot_until_real_terminal` 偶发 `Closed`（已留诊断）；高负载下 `tests/repo/test_source_validation.py` 三个子进程回收用例超 30s；Windows 11 x64 上 Node `core/foundation/c2-mem-ffi/bindings/typescript/tests/c2-mem-ffi-protocol.test.mjs` 的 `ABI 10 unary encoding consumes the native pre-dispatch deadline`（原 ABI 8 1ms/20ms 用例）偶发失败；Windows 整夜高压循环中 `c2-server` 的 `stopped_local_reads_bound_calls_and_preserve_half_frame_close_truth`（BrokenPipe 232）与 `assembler_timeout_releases_charge_and_route_capacity_then_serves_again`；`windows-11-arm` 上 `route_identity_mesh.rs` 的 `host_a.shutdown_with_timeout(WAIT)` 屏障超时（已留诊断）。
+- 偶发时序观测池（复现时取证）：`unlimited_stream_uses_an_operation_slot_until_real_terminal` 偶发 `Closed`（已留诊断）；高负载下 `tests/repo/test_source_validation.py` 三个子进程回收用例超 30s；Windows 11 x64 上 Node `core/foundation/c2-mem-ffi/bindings/typescript/tests/c2-mem-ffi-protocol.test.mjs` 的 `ABI 10 unary encoding consumes the native pre-dispatch deadline`（原 ABI 8 1ms/20ms 用例）偶发失败；Windows 整夜高压循环中 `c2-server` 的 `stopped_local_reads_bound_calls_and_preserve_half_frame_close_truth`（BrokenPipe 232）与 `assembler_timeout_releases_charge_and_route_capacity_then_serves_again`；`windows-11-arm` 上 `route_identity_mesh.rs` 的 `host_a.shutdown_with_timeout(WAIT)` 屏障超时（已留诊断）以及 `tests/integration/test_typescript_persistent_ipc.py::test_generated_node_relay_local_rebuilds_after_endpoint_deactivation` 偶发在慢速 Node 启动跨过 1 s relay 探测周期时观察到双次打开。
 - [内存策略验收记录](../acceptance/2026-09-26-memory-policy.md)中探针退出后客户端 backing 仍能打开的现象，在 ADR 0001 改完所有权后尚缺不经透明 socket 转发器的对照验证。
 
 ## 不排期

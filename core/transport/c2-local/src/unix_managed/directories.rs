@@ -77,18 +77,26 @@ impl NamespaceDirectories {
     pub(super) fn validate(&self) -> io::Result<()> {
         self.records.validate()?;
         if let Some(sockets) = &self.sockets {
-            sockets.validate()?;
+            if !Arc::ptr_eq(&self.records, sockets) {
+                sockets.validate()?;
+            }
         } else {
             match fs::symlink_metadata(&self.root) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
-                Ok(_) => return Err(io::Error::other("socket namespace changed while absent")),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "socket namespace changed while absent",
+                    ));
+                }
             }
         }
         #[cfg(target_os = "macos")]
         if let Some(default_root) = &self.default_root {
             if !is_default(&self.root, self.sockets.as_deref(), default_root)? {
-                return Err(io::Error::other(
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
                     "default socket namespace identity changed",
                 ));
             }
@@ -125,17 +133,32 @@ impl NamespaceDirectories {
     }
 
     pub(super) fn same_as(&self, other: &Self) -> io::Result<bool> {
-        if self.validate().is_err() || other.validate().is_err() {
+        #[cfg(test)]
+        if crate::unix_common::fault::take_if(
+            crate::unix_common::fault::Failure::PinnedDirectoryValidate,
+        ) {
+            crate::unix_common::fault::inject(
+                crate::unix_common::fault::Failure::DirectoryPathStat,
+            );
+        }
+        if !directory_is_current(self.validate())? || !directory_is_current(other.validate())? {
             return Ok(false);
         }
-        Ok(
-            same_file(&fstat(self.records.fd())?, &fstat(other.records.fd())?)
-                && match (&self.sockets, &other.sockets) {
-                    (Some(a), Some(b)) => same_file(&fstat(a.fd())?, &fstat(b.fd())?),
-                    (None, None) => true,
-                    _ => false,
-                },
-        )
+        #[cfg(test)]
+        if crate::unix_common::fault::take_if(
+            crate::unix_common::fault::Failure::PinnedDirectoryStat,
+        ) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        if !same_file(&fstat(self.records.fd())?, &fstat(other.records.fd())?) {
+            return Ok(false);
+        }
+        match (&self.sockets, &other.sockets) {
+            _ if !self.split() && !other.split() => Ok(true), // sockets and records are colocated
+            (Some(a), Some(b)) => Ok(same_file(&fstat(a.fd())?, &fstat(b.fd())?)),
+            (None, None) => Ok(true),
+            _ => Ok(false),
+        }
     }
 }
 

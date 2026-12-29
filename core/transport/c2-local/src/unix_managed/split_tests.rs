@@ -362,6 +362,33 @@ async fn split_lease_read_preserves_native_slot_io_cause() {
     assert_eq!(error.raw_os_error(), Some(libc::EIO));
 }
 
+#[tokio::test]
+async fn split_close_preserves_pinned_directory_io_errors() {
+    let fixture = SplitFixture::new();
+    for failure in [
+        Failure::PinnedDirectoryValidate,
+        Failure::PinnedDirectoryStat,
+    ] {
+        let endpoint = fixture.endpoint(&fixture.sockets, "close-directory-io");
+        let listener = crate::LocalListener::bind(&endpoint).unwrap();
+        let credential = listener.credential();
+        let lease = fixture.lease(&endpoint);
+        let bytes = fs::read(&lease).unwrap();
+        fault::inject(failure);
+        assert!(matches!(
+            listener.close(),
+            EndpointReapResult::IoError(error) if error.raw_os_error() == Some(libc::EIO)
+        ));
+        assert!(fixture.socket(&endpoint).exists());
+        assert_eq!(fs::read(lease).unwrap(), bytes);
+        assert!(matches!(
+            crate::reap_endpoint(&endpoint, &credential),
+            EndpointReapResult::Reaped
+        ));
+        fixture.assert_only_coordinator();
+    }
+}
+
 #[test]
 fn split_process_fixture() {
     let Ok(address) = std::env::var("C2_SPLIT_TEST_ADDRESS") else {
