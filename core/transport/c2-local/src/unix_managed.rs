@@ -313,6 +313,7 @@ fn record_matches_endpoint(record: &OwnerRecord, endpoint: &LocalEndpoint) -> bo
 pub(crate) enum NamespaceError {
     Absent,
     Busy,
+    DirectoryBusy,
     Unverified(EndpointUnverifiedReason),
     Io(io::Error),
 }
@@ -369,12 +370,49 @@ impl ManagedNamespace {
         create: bool,
         blocking: bool,
     ) -> Result<Self, NamespaceError> {
+        let directories = NamespaceDirectories::open(root, create)?;
+        Self::open_with_directories(root, directories, create, blocking)
+    }
+
+    /// Opens the namespace for bind while acquiring the listener's shared
+    /// directory flock *before* locking the gate or inspecting/creating the
+    /// marker. A concurrent cleaner holding an exclusive directory flock
+    /// finishes before C-Two observes or initializes coordinator files.
+    fn open_for_bind(
+        root: &Path,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Self, FlockGuard), NamespaceError> {
+        retry_bounded(deadline, || {
+            let directories = NamespaceDirectories::open(root, true)?;
+            let directory_lock = lock_file(
+                directories
+                    .socket_directory()
+                    .map_err(NamespaceError::Io)?
+                    .reopen()
+                    .map_err(NamespaceError::Io)?,
+                libc::LOCK_SH | libc::LOCK_NB,
+            )
+            .map_err(|error| match error {
+                NamespaceError::Busy => NamespaceError::DirectoryBusy,
+                other => other,
+            })?;
+            directories.validate().map_err(NamespaceError::Io)?;
+            let namespace = Self::open_with_directories(root, directories, true, false)?;
+            Ok((namespace, directory_lock))
+        })
+    }
+
+    fn open_with_directories(
+        #[cfg_attr(not(test), allow(unused_variables))] root: &Path,
+        directories: NamespaceDirectories,
+        create: bool,
+        blocking: bool,
+    ) -> Result<Self, NamespaceError> {
         let operation = if blocking {
             libc::LOCK_EX
         } else {
             libc::LOCK_EX | libc::LOCK_NB
         };
-        let directories = NamespaceDirectories::open(root, create)?;
         let directory = &directories.records;
 
         // A marker without its gate must never cause a second coordinator inode
@@ -522,7 +560,7 @@ fn verify_gate_file(file: &File) -> Result<(), NamespaceError> {
             EndpointUnverifiedReason::ForeignOwner,
         ));
     }
-    if !stat_is(&stat, libc::S_IFREG) || stat.st_mode as libc::mode_t & 0o077 != 0 {
+    if !stat_is(&stat, libc::S_IFREG) || stat.st_mode as libc::mode_t & 0o677 != 0o600 {
         return Err(NamespaceError::Unverified(
             EndpointUnverifiedReason::InvalidOwnership,
         ));
@@ -652,6 +690,13 @@ fn write_marker(directory: &EndpointDirectory, gate: &File) -> Result<(), Namesp
             ))
         })?;
     let result = (|| -> io::Result<()> {
+        let marker_stat = fstat(file.as_raw_fd())?;
+        if marker_stat.st_mode as libc::mode_t & 0o477 != 0o400 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "created namespace marker is not private and owner-readable",
+            ));
+        }
         file.write_all(&bytes)?;
         file.set_len(bytes.len() as u64)?;
         file.sync_all()
@@ -677,7 +722,7 @@ fn open_verified_marker(directory: &EndpointDirectory) -> Result<File, Namespace
     }
     if !stat_is(&stat, libc::S_IFREG)
         || stat.st_uid != unsafe { libc::geteuid() }
-        || stat.st_mode as libc::mode_t & 0o077 != 0
+        || stat.st_mode as libc::mode_t & 0o477 != 0o400
     {
         return Err(NamespaceError::Unverified(
             EndpointUnverifiedReason::CoordinatorReplaced,
@@ -747,7 +792,7 @@ fn verify_lease_entry(
     }
     if !stat_is(&opened, libc::S_IFREG)
         || opened.st_uid != unsafe { libc::geteuid() }
-        || opened.st_mode as libc::mode_t & 0o077 != 0
+        || opened.st_mode as libc::mode_t & 0o677 != 0o600
     {
         return Err(NamespaceError::Unverified(
             EndpointUnverifiedReason::InvalidOwnership,
@@ -776,7 +821,7 @@ fn verify_lease_entry(
 fn lease_entry_unverified(stat: &libc::stat) -> Option<EndpointUnverifiedReason> {
     if stat_is(stat, libc::S_IFLNK) {
         Some(EndpointUnverifiedReason::Symlink)
-    } else if !stat_is(stat, libc::S_IFREG) || stat.st_mode as libc::mode_t & 0o077 != 0 {
+    } else if !stat_is(stat, libc::S_IFREG) || stat.st_mode as libc::mode_t & 0o677 != 0o600 {
         Some(EndpointUnverifiedReason::InvalidOwnership)
     } else if stat.st_uid != unsafe { libc::geteuid() } {
         Some(EndpointUnverifiedReason::ForeignOwner)
@@ -800,7 +845,7 @@ fn try_lock_lease(file: &File) -> io::Result<()> {
 fn namespace_reap_error(error: NamespaceError) -> EndpointReapResult {
     match error {
         NamespaceError::Absent => EndpointReapResult::AlreadyAbsent,
-        NamespaceError::Busy => EndpointReapResult::Busy,
+        NamespaceError::Busy | NamespaceError::DirectoryBusy => EndpointReapResult::Busy,
         NamespaceError::Unverified(reason) => EndpointReapResult::Unverified(reason),
         NamespaceError::Io(error) => EndpointReapResult::IoError(error),
     }
@@ -809,10 +854,9 @@ fn namespace_reap_error(error: NamespaceError) -> EndpointReapResult {
 fn namespace_inspection_error(error: NamespaceError) -> EndpointInspection {
     match error {
         NamespaceError::Absent => EndpointInspection::Absent,
-        NamespaceError::Busy => EndpointInspection::IoError(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "managed namespace gate is busy",
-        )),
+        NamespaceError::Busy | NamespaceError::DirectoryBusy => EndpointInspection::IoError(
+            io::Error::new(io::ErrorKind::WouldBlock, "managed namespace gate is busy"),
+        ),
         NamespaceError::Unverified(reason) => EndpointInspection::Unverified(reason),
         NamespaceError::Io(error) => EndpointInspection::IoError(error),
     }
@@ -827,6 +871,10 @@ fn namespace_bind_error(error: NamespaceError) -> io::Error {
         NamespaceError::Busy => io::Error::new(
             io::ErrorKind::WouldBlock,
             "managed endpoint namespace gate is busy",
+        ),
+        NamespaceError::DirectoryBusy => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "managed endpoint namespace directory is busy",
         ),
         NamespaceError::Unverified(reason) => unverified_bind_error(reason),
         NamespaceError::Io(error) => error,
@@ -871,13 +919,16 @@ fn retry_bounded<T>(
     const ATTEMPTS: usize = 50;
     let pause = std::time::Duration::from_millis(2);
     let mut attempts = 0;
+    let mut last_busy = NamespaceError::Busy;
     loop {
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            return Err(NamespaceError::Busy);
+            return Err(last_busy);
         }
         match step() {
             Ok(value) => return Ok(value),
-            Err(NamespaceError::Busy) => {}
+            Err(error @ (NamespaceError::Busy | NamespaceError::DirectoryBusy)) => {
+                last_busy = error;
+            }
             Err(error) => return Err(error),
         }
         attempts += 1;
@@ -885,7 +936,7 @@ fn retry_bounded<T>(
             Some(deadline) => {
                 pause.min(deadline.saturating_duration_since(std::time::Instant::now()))
             }
-            None if attempts == ATTEMPTS => return Err(NamespaceError::Busy),
+            None if attempts == ATTEMPTS => return Err(last_busy),
             None => pause,
         };
         std::thread::sleep(wait);
@@ -899,23 +950,6 @@ fn open_root_bounded(
 ) -> Result<ManagedNamespace, NamespaceError> {
     retry_bounded(deadline, || {
         ManagedNamespace::open_root(root, create, false)
-    })
-}
-
-fn lock_directory_bounded(
-    file: File,
-    deadline: Option<std::time::Instant>,
-) -> io::Result<FlockGuard> {
-    retry_bounded(deadline, || {
-        try_flock_fd(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB)
-    })
-    .map(|()| FlockGuard(file))
-    .map_err(|error| match error {
-        NamespaceError::Busy => io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "managed endpoint namespace directory is busy",
-        ),
-        other => namespace_bind_error(other),
     })
 }
 
@@ -1115,8 +1149,13 @@ impl Drop for Lease {
 static DROP_RETIREMENTS_SUCCEEDED: AtomicUsize = AtomicUsize::new(0);
 static DROP_RETIREMENTS_FAILED: AtomicUsize = AtomicUsize::new(0);
 
+/// Writes Drop diagnostics without panicking when stderr is closed or broken.
+fn write_drop_warning(message: &str) {
+    let _ = io::Write::write_all(&mut io::stderr(), message.as_bytes());
+}
+
 fn observe_drop_retirement(
-    endpoint: &LocalEndpoint,
+    endpoint_address: &str,
     outcome: &Result<EndpointReapResult, NamespaceError>,
 ) {
     match outcome {
@@ -1125,17 +1164,15 @@ fn observe_drop_retirement(
         }
         Ok(outcome) => {
             DROP_RETIREMENTS_FAILED.fetch_add(1, Ordering::Relaxed);
-            eprintln!(
-                "Warning: could not retire local endpoint {} during Drop: {outcome:?}",
-                endpoint.address()
-            );
+            write_drop_warning(&format!(
+                "Warning: could not retire local endpoint {endpoint_address} during Drop: {outcome:?}\n"
+            ));
         }
         Err(error) => {
             DROP_RETIREMENTS_FAILED.fetch_add(1, Ordering::Relaxed);
-            eprintln!(
-                "Warning: could not open namespace to retire local endpoint {} during Drop: {error:?}",
-                endpoint.address()
-            );
+            write_drop_warning(&format!(
+                "Warning: could not open namespace to retire local endpoint {endpoint_address} during Drop: {error:?}\n"
+            ));
         }
     }
 }
@@ -1168,6 +1205,7 @@ impl DropRetirement {
             observer.started.send(()).unwrap();
             observer.resume.recv().unwrap();
         }
+        let endpoint_address = self.endpoint.address().to_owned();
         let outcome = open_root_bounded(&self.root, false, None).map(|namespace| {
             retire_listener_with_namespace(
                 &namespace,
@@ -1177,17 +1215,17 @@ impl DropRetirement {
                 &self.record,
             )
         });
-        observe_drop_retirement(&self.endpoint, &outcome);
         #[cfg(test)]
-        {
-            let finished = self
-                .retry_observer
-                .as_ref()
-                .map(|observer| observer.finished.clone());
-            drop(self);
-            if let Some(finished) = finished {
-                let _ = finished.send(outcome);
-            }
+        let finished = self
+            .retry_observer
+            .as_ref()
+            .map(|observer| observer.finished.clone());
+        // Release lease, directory flock, and gate pin before diagnostic I/O.
+        drop(self);
+        observe_drop_retirement(&endpoint_address, &outcome);
+        #[cfg(test)]
+        if let Some(finished) = finished {
+            let _ = finished.send(outcome);
         }
     }
 }
@@ -1348,7 +1386,13 @@ impl ManagedListener {
                     &lease,
                     &self.record,
                 );
-                observe_drop_retirement(&self.endpoint, &Ok(outcome));
+                // Release gate, lease, directory flock, and gate pin before diagnostic I/O.
+                drop(namespace);
+                drop(lease);
+                self.directory_lock.take();
+                self._gate_pin.take();
+                self.directories_pin.take();
+                observe_drop_retirement(self.endpoint.address(), &Ok(outcome));
             }
             Err(NamespaceError::Busy) => {
                 let retirement = DropRetirement {
@@ -1370,13 +1414,19 @@ impl ManagedListener {
                     .spawn(move || retirement.run())
                 {
                     DROP_RETIREMENTS_FAILED.fetch_add(1, Ordering::Relaxed);
-                    eprintln!(
-                        "Warning: could not start Drop retirement for local endpoint {}: {error}",
+                    write_drop_warning(&format!(
+                        "Warning: could not start Drop retirement for local endpoint {}: {error}\n",
                         self.endpoint.address()
-                    );
+                    ));
                 }
             }
-            Err(error) => observe_drop_retirement(&self.endpoint, &Err(error)),
+            Err(error) => {
+                drop(lease);
+                self.directory_lock.take();
+                self._gate_pin.take();
+                self.directories_pin.take();
+                observe_drop_retirement(self.endpoint.address(), &Err(error));
+            }
         }
     }
     /// Test-only: simulate a process exit without destructors, leaving the
@@ -1451,8 +1501,12 @@ fn bind_at(
             "endpoint context does not match namespace",
         ));
     }
-    let namespace = open_root_bounded(root, true, deadline).map_err(namespace_bind_error)?;
+    let (namespace, directory_lock) =
+        ManagedNamespace::open_for_bind(root, deadline).map_err(namespace_bind_error)?;
     let gate_pin = namespace.gate.try_clone()?;
+    // Declared before both rollback guards so rollback completes before
+    // releasing the lease and directory flock.
+    let directory_lock = directory_lock;
     let names = managed_names(endpoint)?;
     let (file, created) = match namespace.directories.records.open_file(
         &names.lock,
@@ -1472,8 +1526,6 @@ fn bind_at(
         ),
         Err(error) => return Err(error),
     };
-    // Declared before both rollback guards: unlock only after they finish.
-    let directory_lock;
     let lease = Lease(Some(file));
     let mut lease_guard = BindLeaseGuard {
         namespace: &namespace,
@@ -1534,11 +1586,6 @@ fn bind_at(
         &names,
         lease.file(),
     )?;
-    // An independent open file description protects the namespace subtree
-    // for this listener. Acquire it under the same startup budget as the gate,
-    // then recheck the gate after waiting for the directory lock.
-    directory_lock = lock_directory_bounded(namespace.directory().reopen()?, deadline)?;
-    namespace.gate_still_named().map_err(namespace_bind_error)?;
     listen_verified_socket(&socket, namespace.directory(), &names, &guard)?;
     socket.set_nonblocking(true)?;
     let std_listener: std::os::unix::net::UnixListener = socket.into();
@@ -1694,7 +1741,10 @@ fn reap_locked(
     };
     let Some(lease_stat) = lease_stat else {
         return match socket_stat {
-            None => EndpointReapResult::AlreadyAbsent,
+            None => match namespace.gate_still_named() {
+                Ok(()) => EndpointReapResult::AlreadyAbsent,
+                Err(error) => namespace_reap_error(error),
+            },
             Some(_) => EndpointReapResult::Unverified(EndpointUnverifiedReason::MissingOwnership),
         };
     };
@@ -1750,7 +1800,12 @@ fn reap_locked(
             // its lease; there is no socket object to compare against.
             let current = match namespace.directories.records.stat(&names.lock) {
                 Ok(Some(stat)) => stat,
-                Ok(None) => return EndpointReapResult::AlreadyAbsent,
+                Ok(None) => {
+                    return match namespace.gate_still_named() {
+                        Ok(()) => EndpointReapResult::AlreadyAbsent,
+                        Err(error) => namespace_reap_error(error),
+                    };
+                }
                 Err(error) => return EndpointReapResult::IoError(error),
             };
             if let Err(error) = namespace.gate_still_named() {
@@ -1921,7 +1976,12 @@ pub(crate) fn inspect_managed_at(endpoint: &LocalEndpoint, root: &Path) -> Endpo
     };
     let socket_stat = match namespace.directories.socket_stat(&names.socket) {
         Ok(Some(stat)) => stat,
-        Ok(None) => return EndpointInspection::Absent,
+        Ok(None) => {
+            return match namespace.gate_still_named() {
+                Ok(()) => EndpointInspection::Absent,
+                Err(error) => namespace_inspection_error(error),
+            };
+        }
         Err(error) => return EndpointInspection::IoError(error),
     };
     if let Some(reason) = socket_unverified(&socket_stat) {
@@ -1973,7 +2033,12 @@ pub(crate) fn inspect_managed_at(endpoint: &LocalEndpoint, root: &Path) -> Endpo
     }
     let current_socket = match namespace.directories.socket_stat(&names.socket) {
         Ok(Some(stat)) => stat,
-        Ok(None) => return EndpointInspection::Absent,
+        Ok(None) => {
+            return match namespace.gate_still_named() {
+                Ok(()) => EndpointInspection::Absent,
+                Err(error) => namespace_inspection_error(error),
+            };
+        }
         Err(error) => return EndpointInspection::IoError(error),
     };
     let current_lock = namespace.directories.records.stat(&names.lock);

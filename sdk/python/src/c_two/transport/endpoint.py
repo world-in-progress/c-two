@@ -9,7 +9,11 @@ address scope and budgets::
     with sweep_endpoints(addresses=['ipc://my-server']) as sweep:
         while True:
             batch = sweep.next_batch()
-            if batch['round_complete'] or batch['round_interrupted']:
+            if (
+                batch['round_complete']
+                or batch['round_interrupted']
+                or batch['entries_visited'] == 0
+            ):
                 break
 """
 from __future__ import annotations

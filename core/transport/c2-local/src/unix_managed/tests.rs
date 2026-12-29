@@ -1594,6 +1594,138 @@ async fn managed_bind_is_bounded_when_directory_lock_is_held() {
     assert!(matches!(listener.close(), EndpointReapResult::Reaped));
 }
 
+#[tokio::test]
+async fn managed_bind_waits_for_directory_cleaner_before_validating_marker() {
+    let fixture = TestNamespace::new();
+    let root = fixture.path();
+    let seed = managed_endpoint_at(root, "seed");
+    assert!(matches!(
+        bind_managed_at(&seed, root).unwrap().close(),
+        EndpointReapResult::Reaped
+    ));
+    let stale = managed_endpoint_at(root, "stale");
+    bind_managed_at(&stale, root).unwrap().abandon_for_test();
+
+    // Simulate a cleaner already holding LOCK_EX on the namespace directory
+    // before bind starts; bind must wait for LOCK_SH before validating the
+    // marker so it observes the marker deletion rather than publishing into an
+    // incomplete namespace.
+    let cleaner = File::open(root).unwrap();
+    try_exclusive_flock(&cleaner).unwrap();
+
+    let bind_root = root.to_owned();
+    let endpoint = managed_endpoint_at(root, "after-cleaner");
+    let handle = tokio::runtime::Handle::current();
+    let binder = std::thread::spawn(move || {
+        let _entered = handle.enter();
+        ManagedListener::bind_until(&endpoint, Some(Instant::now() + Duration::from_secs(5)))
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    fs::remove_file(bind_root.join(MARKER_NAME)).unwrap();
+    drop(cleaner);
+
+    let error = binder
+        .join()
+        .unwrap()
+        .err()
+        .expect("bind must see marker removed by concurrent cleaner");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(!socket_path_at(root, &managed_endpoint_at(root, "after-cleaner")).exists());
+}
+
+#[tokio::test]
+async fn empty_namespace_rename_after_gate_refuses_absent_and_already_absent() {
+    let parent = tempfile::Builder::new()
+        .prefix("c2r-abs-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = namespace_path(parent.path());
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let seed = managed_endpoint_at(&root, "seed");
+    let listener = bind_managed_at(&seed, &root).unwrap();
+    let credential = listener.credential();
+    assert!(matches!(listener.close(), EndpointReapResult::Reaped));
+
+    let moved = parent.path().join("moved-inspect");
+    barrier::arm(&root);
+    let inspect_root = root.clone();
+    let inspect_ep = seed.clone();
+    let inspector = std::thread::spawn(move || inspect_managed_at(&inspect_ep, &inspect_root));
+    assert!(barrier::wait_entered());
+    fs::rename(&root, &moved).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    barrier::release();
+    assert!(matches!(
+        inspector.join().unwrap(),
+        EndpointInspection::Unverified(EndpointUnverifiedReason::UnsafeDirectory)
+    ));
+
+    let root2 = parent.path().join("v2-reap");
+    fs::create_dir(&root2).unwrap();
+    fs::set_permissions(&root2, fs::Permissions::from_mode(0o700)).unwrap();
+    let seed2 = managed_endpoint_at(&root2, "seed2");
+    let listener2 = bind_managed_at(&seed2, &root2).unwrap();
+    let cred2 = listener2.credential();
+    assert!(matches!(listener2.close(), EndpointReapResult::Reaped));
+
+    let moved2 = parent.path().join("moved-reap");
+    barrier::arm(&root2);
+    let reap_ep = seed2.clone();
+    let reaper = std::thread::spawn(move || crate::reap_endpoint(&reap_ep, &cred2));
+    assert!(barrier::wait_entered());
+    fs::rename(&root2, &moved2).unwrap();
+    fs::create_dir(&root2).unwrap();
+    fs::set_permissions(&root2, fs::Permissions::from_mode(0o700)).unwrap();
+    barrier::release();
+    assert!(matches!(
+        reaper.join().unwrap(),
+        EndpointReapResult::Unverified(EndpointUnverifiedReason::UnsafeDirectory)
+    ));
+    let _ = credential;
+}
+
+#[test]
+fn restrictive_umask_child() {
+    let Ok(root) = std::env::var("C2_LOCAL_RESTRICTIVE_UMASK_ROOT") else {
+        return;
+    };
+    unsafe {
+        libc::umask(0o400);
+    }
+    let root = PathBuf::from(root);
+    let endpoint = managed_endpoint_at(&root, "umask-0400");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let error = bind_managed_at(&endpoint, &root)
+        .err()
+        .expect("umask 0400 must fail bind instead of publishing unreadable coordinator");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(!socket_path_at(&root, &endpoint).exists());
+}
+
+#[test]
+fn restrictive_umask_refuses_to_publish_unreadable_coordinator() {
+    let fixture = TestNamespace::new();
+    let exe = std::env::current_exe().unwrap();
+    let output = Command::new(exe)
+        .arg("--exact")
+        .arg("unix_managed::tests::restrictive_umask_child")
+        .arg("--nocapture")
+        .env("C2_LOCAL_RESTRICTIVE_UMASK_ROOT", fixture.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "restrictive umask child failed: {output:?}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn systemd_tmpfiles_clean_preserves_only_the_locked_namespace() {
@@ -4274,6 +4406,10 @@ async fn final_lease_stat_io_preserves_stale_bind_reap_and_sweep() {
                     if batch.round_complete {
                         break;
                     }
+                    assert!(
+                        batch.entries_visited > 0,
+                        "sweep made no progress without completing: {batch:?}"
+                    );
                 }
                 sweep_batch = Some(total);
             }
