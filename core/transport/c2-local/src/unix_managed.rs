@@ -79,14 +79,31 @@ pub(crate) mod barrier {
         })
     }
 
-    /// Arms the one-shot rendezvous for exactly `root`.
-    pub(crate) fn arm(root: &Path) {
+    pub(crate) struct Guard {
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            disarm();
+        }
+    }
+
+    /// Arms the one-shot rendezvous for exactly `root`, serializing callers
+    /// across parallel tests until the returned guard drops.
+    pub(crate) fn arm(root: &Path) -> Guard {
+        static SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
+        let serial = SERIAL
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (lock, cvar) = state();
         let mut gate = lock.lock().unwrap();
         gate.root = Some(root.to_owned());
         gate.entered = false;
         gate.released = false;
         cvar.notify_all();
+        Guard { _serial: serial }
     }
 
     /// Disarms the rendezvous and wakes any waiter. Must run even when a test
@@ -1534,8 +1551,25 @@ fn bind_at(
         created,
         socket_bound: false,
     };
-    verify_lease_entry(&namespace.directories.records, &names.lock, lease.file())
-        .map_err(namespace_bind_error)?;
+    if let Err(error) =
+        verify_lease_entry(&namespace.directories.records, &names.lock, lease.file())
+    {
+        if created
+            && namespace.gate_still_named().is_ok()
+            && fstat(lease.file().as_raw_fd()).ok().is_some_and(|opened| {
+                namespace
+                    .directories
+                    .records
+                    .stat(&names.lock)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|current| same_file(&opened, &current))
+            })
+        {
+            let _ = namespace.directories.records.unlink(&names.lock);
+        }
+        return Err(namespace_bind_error(error));
+    }
     if let Err(error) = try_lock_lease(lease.file()) {
         return Err(if error.kind() == io::ErrorKind::WouldBlock {
             endpoint_in_use()
@@ -1586,6 +1620,7 @@ fn bind_at(
         &names,
         lease.file(),
     )?;
+    namespace.gate_still_named().map_err(namespace_bind_error)?;
     listen_verified_socket(&socket, namespace.directory(), &names, &guard)?;
     socket.set_nonblocking(true)?;
     let std_listener: std::os::unix::net::UnixListener = socket.into();
