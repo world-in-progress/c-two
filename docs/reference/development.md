@@ -36,7 +36,7 @@ Requires [uv](https://github.com/astral-sh/uv) and Rust 1.95 or newer. The full 
 
 The workspace dev group includes `c-two[fastdb]` and pins Python `fastdb4py==0.4.1` (without requiring `numpy` at runtime for `c-two[fastdb]`). Bare installs omit FastDB and NumPy; the native CoreSDK and Rust source pins above also select 0.4.1.
 
-Banner generation uses the separate `banner` dependency group with patched Pillow 13 and Python 3.11+: `uv run --python 3.11 --group banner tools/dev/generate_banner.py`. Pillow is not required by the SDK or its test suite; those retain Python 3.10 support.
+Banner generation is an offline asset helper and is not locked in the workspace environment: run `uv run --no-project --with pillow tools/dev/generate_banner.py`. Pillow is not required by the SDK, CLI, or test suites, which retain Python 3.10 support.
 
 Full interoperability tests also require Node 22, CMake/Ninja and Emscripten 5.0.2 (with `emcmake` on `PATH`). Never run `npm ci` at a worktree root; either use `tools/dev/test_local.py` (which prepares prerequisites and prebuilt tarballs automatically) or build both Node bindings explicitly from the checkout root before running pytest:
 
