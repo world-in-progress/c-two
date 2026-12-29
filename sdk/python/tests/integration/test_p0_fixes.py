@@ -204,16 +204,24 @@ class TestOnShutdownLifecycle:
         cc.unregister('failing')
 
     def test_shutdown_method_not_rpc_callable(self):
-        """@cc.on_shutdown methods should not appear in dispatch table."""
+        """@cc.on_shutdown methods should not be exposed as RPC methods."""
+        from c_two.crm.methods import rpc_method_names
+
         crm = CounterImpl()
         cc.register(Counter, crm, name='ctr_rpc')
 
-        from c_two.transport import registry as registry_module
-        reg = registry_module._default_runtime
-        slot = reg._server._slots.get('ctr_rpc')
-        assert slot is not None
-        # cleanup should NOT be in the dispatch table
-        assert 'cleanup' not in slot._dispatch_table
-        # But regular methods should be
-        assert 'get_value' in slot._dispatch_table
-        assert 'increment' in slot._dispatch_table
+        methods = rpc_method_names(Counter)
+        assert 'cleanup' not in methods
+        assert 'get_value' in methods
+        assert 'increment' in methods
+
+        remote = cc.connect(Counter, name='ctr_rpc', address=cc.server_address())
+        try:
+            assert remote.get_value() == 0
+            assert remote.increment() == 1
+            with pytest.raises(cc.error.ProtocolViolation) as exc_info:
+                remote.client.call('cleanup', b'')
+            assert exc_info.value.transport_phase == 'pre_dispatch'
+            assert not crm.cleaned_up
+        finally:
+            cc.close(remote)
