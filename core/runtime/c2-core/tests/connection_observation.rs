@@ -65,7 +65,6 @@ fn idle_observer_survives_views_and_does_not_retain_host_or_runtime() {
     let release = ContractRelease::from_descriptor_json(DESCRIPTOR).unwrap();
     let definition = ServiceDefinition::new(
         &release,
-        release.reference(),
         &name,
         [
             MethodDefinition {

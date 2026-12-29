@@ -177,6 +177,10 @@ def _build_topic_wrapper(func: Callable, binding: PayloadBinding) -> Callable:
                 f'{type(self).__name__} has no client connection; obtain it '
                 'from cc.connect(...).',
             )
+        from ..transport.client.proxy import CRMProxy
+
+        if not isinstance(client, CRMProxy):
+            raise TypeError('CRM calls require a connected CRM instance')
         return client.subscribe(
             method_name,
             start=start,

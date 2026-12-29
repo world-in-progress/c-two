@@ -115,30 +115,31 @@ impl H2Relay {
 }
 
 fn expected_contract() -> ExpectedRouteContract {
-    ExpectedRouteContract {
-        route_name: "grid".into(),
-        crm_ns: "test".into(),
-        crm_name: "Grid".into(),
-        crm_ver: "1.0.0".into(),
-        abi_hash: "a".repeat(64),
-        signature_hash: "b".repeat(64),
-    }
+    ExpectedRouteContract::new(
+        "grid",
+        "test",
+        "Grid",
+        "1.0.0",
+        "a".repeat(64),
+        "b".repeat(64),
+    )
+    .unwrap()
 }
 
 fn route_info(relay_url: &str) -> RelayRouteInfo {
     let expected = expected_contract();
     RelayRouteInfo {
-        name: expected.route_name,
+        name: expected.route_name().to_owned(),
         relay_url: Some(relay_url.into()),
         proxy_via_anchor: false,
         ipc_address: None,
         server_id: None,
         server_instance_id: None,
-        crm_ns: expected.crm_ns,
-        crm_name: expected.crm_name,
-        crm_ver: expected.crm_ver,
-        abi_hash: expected.abi_hash,
-        signature_hash: expected.signature_hash,
+        crm_ns: expected.crm_ns().to_owned(),
+        crm_name: expected.crm_name().to_owned(),
+        crm_ver: expected.crm_ver().to_owned(),
+        abi_hash: expected.abi_hash().to_owned(),
+        signature_hash: expected.signature_hash().to_owned(),
         max_payload_size: 4096,
     }
 }

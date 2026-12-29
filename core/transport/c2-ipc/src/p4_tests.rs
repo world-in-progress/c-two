@@ -78,14 +78,15 @@ fn identity() -> RouteCallIdentity {
 }
 fn contract() -> c2_contract::ExpectedRouteContract {
     let id = identity();
-    c2_contract::ExpectedRouteContract {
-        route_name: id.route_name,
-        crm_ns: id.crm_ns,
-        crm_name: id.crm_name,
-        crm_ver: id.crm_ver,
-        abi_hash: id.abi_hash,
-        signature_hash: id.signature_hash,
-    }
+    c2_contract::ExpectedRouteContract::new(
+        id.route_name,
+        id.crm_ns,
+        id.crm_name,
+        id.crm_ver,
+        id.abi_hash,
+        id.signature_hash,
+    )
+    .unwrap()
 }
 async fn read_frame(stream: &mut LocalStream) -> (FrameHeader, Vec<u8>) {
     let mut header = [0; HEADER_SIZE];
@@ -572,12 +573,12 @@ async fn start_with_server_limits(
     let built = server
         .build_route(
             RouteBuildSpec {
-                name: id.route_name,
-                crm_ns: id.crm_ns,
-                crm_name: id.crm_name,
-                crm_ver: id.crm_ver,
-                abi_hash: id.abi_hash,
-                signature_hash: id.signature_hash,
+                name: id.route_name().to_owned(),
+                crm_ns: id.crm_ns().to_owned(),
+                crm_name: id.crm_name().to_owned(),
+                crm_ver: id.crm_ver().to_owned(),
+                abi_hash: id.abi_hash().to_owned(),
+                signature_hash: id.signature_hash().to_owned(),
                 method_names: vec!["echo".into()],
                 access_map: HashMap::new(),
                 concurrency_mode: ConcurrencyMode::Parallel,
@@ -905,14 +906,15 @@ fn route_binding_keeps_expected_contract_after_directory_update() {
             1024,
         ),
     );
-    let expected = c2_contract::ExpectedRouteContract {
-        route_name: "grid".to_string(),
-        crm_ns: "test.grid".to_string(),
-        crm_name: "Grid".to_string(),
-        crm_ver: "0.1.0".to_string(),
-        abi_hash: ABI_HASH.to_string(),
-        signature_hash: SIG_HASH.to_string(),
-    };
+    let expected = c2_contract::ExpectedRouteContract::new(
+        "grid".to_string(),
+        "test.grid".to_string(),
+        "Grid".to_string(),
+        "0.1.0".to_string(),
+        ABI_HASH.to_string(),
+        SIG_HASH.to_string(),
+    )
+    .unwrap();
     let binding = client
         .bind_cached_route(&expected)
         .expect("initial route should bind");
@@ -945,10 +947,17 @@ fn route_binding_keeps_expected_contract_after_directory_update() {
         Err(IpcError::ContractMismatch(_))
     ));
     let current_binding = client
-        .bind_cached_route(&c2_contract::ExpectedRouteContract {
-            abi_hash: "0".repeat(64),
-            ..expected
-        })
+        .bind_cached_route(
+            &c2_contract::ExpectedRouteContract::new(
+                expected.route_name(),
+                expected.crm_ns(),
+                expected.crm_name(),
+                expected.crm_ver(),
+                "0".repeat(64),
+                expected.signature_hash(),
+            )
+            .unwrap(),
+        )
         .unwrap();
     assert_eq!(
         current_binding.call_target_for("ping").unwrap().1.abi_hash,
@@ -976,21 +985,29 @@ fn client_validates_route_crm_contract_from_handshake_metadata() {
             name_to_idx: methods,
         },
     );
-    let expected = c2_contract::ExpectedRouteContract {
-        route_name: "grid".to_string(),
-        crm_ns: "test.grid".to_string(),
-        crm_name: "Grid".to_string(),
-        crm_ver: "0.1.0".to_string(),
-        abi_hash: ABI_HASH.to_string(),
-        signature_hash: SIG_HASH.to_string(),
-    };
+    let expected = c2_contract::ExpectedRouteContract::new(
+        "grid".to_string(),
+        "test.grid".to_string(),
+        "Grid".to_string(),
+        "0.1.0".to_string(),
+        ABI_HASH.to_string(),
+        SIG_HASH.to_string(),
+    )
+    .unwrap();
 
     client
         .validate_route_contract(&expected)
         .expect("matching CRM contract should be accepted");
 
-    let mut mismatched_name = expected.clone();
-    mismatched_name.crm_name = "OtherGrid".to_string();
+    let mismatched_name = c2_contract::ExpectedRouteContract::new(
+        expected.route_name(),
+        expected.crm_ns(),
+        "OtherGrid",
+        expected.crm_ver(),
+        expected.abi_hash(),
+        expected.signature_hash(),
+    )
+    .unwrap();
     let err = client
         .validate_route_contract(&mismatched_name)
         .expect_err("mismatched CRM name should be rejected");
@@ -999,9 +1016,15 @@ fn client_validates_route_crm_contract_from_handshake_metadata() {
         "unexpected error: {err}"
     );
 
-    let mut mismatched_hash = expected;
-    mismatched_hash.signature_hash =
-        "1111111111111111111111111111111111111111111111111111111111111111".to_string();
+    let mismatched_hash = c2_contract::ExpectedRouteContract::new(
+        expected.route_name(),
+        expected.crm_ns(),
+        expected.crm_name(),
+        expected.crm_ver(),
+        expected.abi_hash(),
+        "1".repeat(64),
+    )
+    .unwrap();
     let err = client
         .validate_route_contract(&mismatched_hash)
         .expect_err("mismatched signature hash should be rejected");
@@ -1033,14 +1056,17 @@ async fn client_rejects_request_over_route_payload_limit_before_transport() {
     );
 
     let binding = client
-        .bind_cached_route(&c2_contract::ExpectedRouteContract {
-            route_name: "grid".to_string(),
-            crm_ns: "test.grid".to_string(),
-            crm_name: "Grid".to_string(),
-            crm_ver: "0.1.0".to_string(),
-            abi_hash: ABI_HASH.to_string(),
-            signature_hash: SIG_HASH.to_string(),
-        })
+        .bind_cached_route(
+            &c2_contract::ExpectedRouteContract::new(
+                "grid".to_string(),
+                "test.grid".to_string(),
+                "Grid".to_string(),
+                "0.1.0".to_string(),
+                ABI_HASH.to_string(),
+                SIG_HASH.to_string(),
+            )
+            .unwrap(),
+        )
         .expect("cached test route should bind");
 
     let err = client
@@ -1115,14 +1141,17 @@ fn cancellation_client(label: &str) -> (IpcClient, RouteBinding, Arc<RwLock<MemP
         },
     );
     let binding = client
-        .bind_cached_route(&c2_contract::ExpectedRouteContract {
-            route_name: "grid".to_string(),
-            crm_ns: "test.grid".to_string(),
-            crm_name: "Grid".to_string(),
-            crm_ver: "0.1.0".to_string(),
-            abi_hash: ABI_HASH.to_string(),
-            signature_hash: SIG_HASH.to_string(),
-        })
+        .bind_cached_route(
+            &c2_contract::ExpectedRouteContract::new(
+                "grid".to_string(),
+                "test.grid".to_string(),
+                "Grid".to_string(),
+                "0.1.0".to_string(),
+                ABI_HASH.to_string(),
+                SIG_HASH.to_string(),
+            )
+            .unwrap(),
+        )
         .expect("cached test route should bind");
     let pool = client.request_pool().expect("transport-owned request pool");
     (client, binding, pool)
@@ -1184,15 +1213,15 @@ async fn controlled_method_contract_and_payload_limits_precede_preparation() {
         .unwrap_err();
     assert_eq!(error.phase(), crate::TransportPhase::PreDispatch);
     assert!(matches!(error.into_source(), IpcError::Config(_)));
-    let mut wrong_contract = c2_contract::ExpectedRouteContract {
-        route_name: binding.route_name().into(),
-        crm_ns: "test.grid".into(),
-        crm_name: "Grid".into(),
-        crm_ver: "0.1.0".into(),
-        abi_hash: binding.table.abi_hash.clone(),
-        signature_hash: binding.table.signature_hash.clone(),
-    };
-    wrong_contract.crm_ver = "0.2.0".into();
+    let wrong_contract = c2_contract::ExpectedRouteContract::new(
+        binding.route_name(),
+        "test.grid",
+        "Grid",
+        "0.2.0",
+        binding.table.abi_hash.clone(),
+        binding.table.signature_hash.clone(),
+    )
+    .unwrap();
     assert!(matches!(
         client.bind_cached_route(&wrong_contract),
         Err(IpcError::ContractMismatch(_))
@@ -1891,11 +1920,11 @@ async fn route_catalog_control_reply_can_exceed_the_business_frame_cap() {
             .build_route(
                 RouteBuildSpec {
                     name: format!("grid_{route}"),
-                    crm_ns: id.crm_ns,
-                    crm_name: id.crm_name,
-                    crm_ver: id.crm_ver,
-                    abi_hash: id.abi_hash,
-                    signature_hash: id.signature_hash,
+                    crm_ns: id.crm_ns().to_owned(),
+                    crm_name: id.crm_name().to_owned(),
+                    crm_ver: id.crm_ver().to_owned(),
+                    abi_hash: id.abi_hash().to_owned(),
+                    signature_hash: id.signature_hash().to_owned(),
                     method_names: (0..c2_wire::handshake::MAX_METHODS)
                         .map(|method| format!("method_{method}_{}", "a".repeat(100)))
                         .collect(),
@@ -1918,8 +1947,7 @@ async fn route_catalog_control_reply_can_exceed_the_business_frame_cap() {
     client.connect().await.unwrap();
     client.rebuild_route_catalog().await.unwrap();
     assert_eq!(client.route_names().len(), c2_wire::handshake::MAX_ROUTES);
-    let mut expected = contract();
-    expected.route_name = "grid_63".to_owned();
+    let expected = contract().with_route_name("grid_63").unwrap();
     let binding = client.acquire_route(&expected).await.unwrap();
     let method = format!("method_255_{}", "a".repeat(100));
     let response = client
@@ -2091,7 +2119,7 @@ async fn route_lookup_flight_shares_one_wire_result_and_restarts_after_cancellat
         };
         let ready = || RouteLookupResponse::Ready {
             current: RouteRecordWire {
-                route_name: expected.route_name.clone(),
+                route_name: expected.route_name().to_owned(),
                 route_uid: "p4-route".into(),
                 owner_server_id: "p4-server".into(),
                 owner_server_instance_id: "p4-instance".into(),
@@ -2133,7 +2161,7 @@ async fn route_lookup_flight_shares_one_wire_result_and_restarts_after_cancellat
             peer.write_all(&frame_for(
                 first.request_id,
                 RouteLookupResponse::Removed {
-                    route_name: expected.route_name.clone(),
+                    route_name: expected.route_name().to_owned(),
                 },
             ))
             .await
@@ -2170,20 +2198,20 @@ async fn route_lookup_flight_shares_one_wire_result_and_restarts_after_cancellat
         peer.write_all(&frame_for(
             lookup.request_id,
             RouteLookupResponse::Removed {
-                route_name: expected.route_name.clone(),
+                route_name: expected.route_name().to_owned(),
             },
         ))
         .await
         .unwrap();
         assert!(
-            matches!(timeout(WAIT, next).await.unwrap(), Err(IpcError::RouteRemoved { route_name }) if route_name == expected.route_name)
+            matches!(timeout(WAIT, next).await.unwrap(), Err(IpcError::RouteRemoved { route_name }) if route_name == expected.route_name())
         );
-        assert!(!client.has_route(&expected.route_name));
+        assert!(!client.has_route(expected.route_name()));
         if !cancel_leader {
             // The later lookup removed the directory entry before the waiter
             // consumed the original flight. It still owns the validated binding.
             let binding = timeout(WAIT, waiter).await.unwrap().unwrap();
-            assert_eq!(binding.route_name(), expected.route_name);
+            assert_eq!(binding.route_name(), expected.route_name());
             assert_eq!(binding.max_payload_size(), 1024);
         }
 
@@ -2192,7 +2220,7 @@ async fn route_lookup_flight_shares_one_wire_result_and_restarts_after_cancellat
             peer.write_all(&frame_for(
                 missing.request_id,
                 RouteLookupResponse::NotFound {
-                    route_name: expected.route_name.clone(),
+                    route_name: expected.route_name().to_owned(),
                 },
             ))
             .await
@@ -2248,7 +2276,7 @@ async fn route_lookup_flight_shares_one_wire_result_and_restarts_after_cancellat
         .unwrap();
         assert!(matches!(wrong_name_res, Err(IpcError::Protocol(_))));
         assert!(matches!(wrong_state_res, Err(IpcError::Protocol(_))));
-        assert!(client.has_route(&expected.route_name));
+        assert!(client.has_route(expected.route_name()));
 
         drop(peer);
         crate::tests::close_listener(listener).await;
@@ -2278,7 +2306,7 @@ async fn coalesced_route_lookup_does_not_share_leaders_local_deadline_error() {
     };
     let ready = || RouteLookupResponse::Ready {
         current: RouteRecordWire {
-            route_name: expected.route_name.clone(),
+            route_name: expected.route_name().to_owned(),
             route_uid: "route-uid-deadline".into(),
             owner_server_id: "p4-server".into(),
             owner_server_instance_id: "p4-instance".into(),
@@ -2358,18 +2386,19 @@ async fn distinct_route_lookups_share_host_with_one_control_reply_slot() {
     let lookups = (0..64).map(|index| {
         let client = &client;
         async move {
-            let mut expected = contract();
-            if index != 0 {
-                expected.route_name = format!("other-{index}");
-            }
+            let expected = if index == 0 {
+                contract()
+            } else {
+                contract().with_route_name(format!("other-{index}")).unwrap()
+            };
             let result = client.lookup_route(&expected).await;
             if index == 0 {
                 result.unwrap();
             } else {
                 assert!(
-                    matches!(&result, Err(IpcError::RouteNotFound(name)) if name == &expected.route_name),
+                    matches!(&result, Err(IpcError::RouteNotFound(name)) if name == expected.route_name()),
                     "expected RouteNotFound({}), got {result:?}",
-                    expected.route_name,
+                    expected.route_name(),
                 );
             }
         }

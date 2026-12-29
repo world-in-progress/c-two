@@ -475,7 +475,6 @@ impl Fixture {
         });
         let definition = ServiceDefinition::new(
             &release,
-            release.reference(),
             name,
             [
                 MethodDefinition {
@@ -1135,7 +1134,6 @@ pub fn run_resource_process() {
         .register(
             ServiceDefinition::new_stream(
                 &release,
-                release.reference(),
                 "process-route",
                 [
                     MethodDefinition {
@@ -1191,7 +1189,6 @@ pub fn run_resource_process() {
                     .register(
                         ServiceDefinition::new_stream(
                             &release,
-                            release.reference(),
                             "process-route",
                             [
                                 MethodDefinition {
@@ -1292,11 +1289,7 @@ impl ResourceProcess {
                 if let Some(start) = line.find(PROCESS_MARKER) {
                     let event: serde_json::Value =
                         serde_json::from_str(&line[start + PROCESS_MARKER.len()..]).unwrap();
-                    let mut observation = event.clone();
-                    if let Some(fields) = observation.as_object_mut() {
-                        fields.remove("route_uid");
-                    }
-                    println!("{PROCESS_MARKER}{observation}");
+                    println!("{PROCESS_MARKER}{event}");
                     output.lock().unwrap().push(event);
                 }
             }

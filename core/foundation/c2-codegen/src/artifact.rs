@@ -66,7 +66,15 @@ impl ContractArtifact {
         provenance: ArtifactProvenance,
     ) -> Result<Self, CodegenError> {
         let sha256 = Sha256::digest(&bytes).into();
-        Self::from_claimed_parts(relative_path, kind, bytes, sha256, provenance)
+        let relative_path = relative_path.into();
+        validate_artifact_path(&relative_path)?;
+        Ok(Self {
+            relative_path,
+            kind,
+            bytes,
+            sha256,
+            provenance,
+        })
     }
 
     pub fn from_claimed_parts(
@@ -78,6 +86,14 @@ impl ContractArtifact {
     ) -> Result<Self, CodegenError> {
         let relative_path = relative_path.into();
         validate_artifact_path(&relative_path)?;
+        let actual: [u8; 32] = Sha256::digest(&bytes).into();
+        if actual != sha256 {
+            return Err(CodegenError::ArtifactHashMismatch {
+                relative_path,
+                expected: lower_hex(&sha256),
+                actual: lower_hex(&actual),
+            });
+        }
         Ok(Self {
             relative_path,
             kind,
@@ -191,15 +207,6 @@ impl ArtifactComposer {
                     limit: "max_total_bytes",
                     actual: total_bytes,
                     maximum: self.limits.max_total_bytes,
-                });
-            }
-
-            let calculated: [u8; 32] = Sha256::digest(&artifact.bytes).into();
-            if calculated != artifact.sha256 {
-                return Err(CodegenError::ArtifactHashMismatch {
-                    relative_path: artifact.relative_path.clone(),
-                    expected: lower_hex(&artifact.sha256),
-                    actual: lower_hex(&calculated),
                 });
             }
         }

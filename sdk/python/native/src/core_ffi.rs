@@ -35,7 +35,7 @@ pub(crate) struct PyCoreClient {
 
 impl PyCoreClient {
     pub(crate) fn new(client: Client, local_copy_tracker: PyLocalCopyTracker) -> Self {
-        let route_name = client.expected_route().route_name.clone();
+        let route_name = client.expected_route().route_name().to_owned();
         Self {
             inner: Mutex::new(Some(client)),
             route_name,

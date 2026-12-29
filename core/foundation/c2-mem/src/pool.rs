@@ -635,32 +635,6 @@ impl MemPool {
         Ok(())
     }
 
-    /// Raw local release boundary. Peer mappings grant no release authority.
-    ///
-    /// # Safety
-    /// Uniquely own the local allocation and pass its original buddy level.
-    /// All local and peer reads must have ended. Coordinates cannot establish
-    /// ownership; normal callers consume the move-only `MemHandle` instead.
-    pub unsafe fn free_at(
-        &mut self,
-        seg_idx: u32,
-        generation: u32,
-        offset: u32,
-        level: u16,
-        is_dedicated: bool,
-    ) -> Result<(), String> {
-        unsafe {
-            self.free(&PoolAllocation {
-                seg_idx,
-                generation,
-                offset,
-                actual_size: 0,
-                level,
-                is_dedicated,
-            })
-        }
-    }
-
     // ── MemHandle API ──────────────────────────────────────────────
 
     /// Unified allocation returning a [`MemHandle`].

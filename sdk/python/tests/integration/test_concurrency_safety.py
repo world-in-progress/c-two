@@ -277,7 +277,7 @@ class TestUnregisterDrain:
         assert addr is not None
         local = cc.connect(IDrain, name='drain_route')
         remote = cc.connect(IDrain, name='drain_route', address=addr)
-        impl = _get_default_runtime()._server._slots['drain_route'].crm_instance.resource  # noqa: SLF001
+        impl = _get_default_runtime()._server._slots['drain_route'].direct_instance  # noqa: SLF001
 
         errors: list[BaseException] = []
 

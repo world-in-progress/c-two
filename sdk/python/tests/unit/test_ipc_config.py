@@ -171,6 +171,8 @@ def test_relay_resolved_connect_delegates_route_validation_to_runtime_session(mo
             return FakeRelayAwareClient()
 
     class FakeRelayAwareClient:
+        mode = 'http'
+
         def close(self):
             pass
 

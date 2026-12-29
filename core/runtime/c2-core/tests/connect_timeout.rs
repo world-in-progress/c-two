@@ -34,14 +34,15 @@ fn native_connect_budget_cannot_bypass_portable_range() {
 }
 
 fn expected() -> ExpectedRouteContract {
-    ExpectedRouteContract {
-        route_name: "connect-timeout".into(),
-        crm_ns: "test.connect".into(),
-        crm_name: "Echo".into(),
-        crm_ver: "0.1.0".into(),
-        abi_hash: "a".repeat(64),
-        signature_hash: "b".repeat(64),
-    }
+    ExpectedRouteContract::new(
+        "connect-timeout",
+        "test.connect",
+        "Echo",
+        "0.1.0",
+        "a".repeat(64),
+        "b".repeat(64),
+    )
+    .unwrap()
 }
 
 #[test]

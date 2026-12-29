@@ -55,7 +55,6 @@ fn definition(marker: u8) -> ServiceDefinition {
     let release = ContractRelease::from_descriptor_json(DESCRIPTOR).unwrap();
     ServiceDefinition::new(
         &release,
-        release.reference(),
         "route",
         [
             MethodDefinition {
@@ -100,13 +99,17 @@ async fn resolve(
 ) -> (HeaderMap, Json<Vec<RelayRouteInfo>>) {
     let expected = expected();
     for (key, value) in [
-        ("crm_ns", expected.crm_ns),
-        ("crm_name", expected.crm_name),
-        ("crm_ver", expected.crm_ver),
-        ("abi_hash", expected.abi_hash),
-        ("signature_hash", expected.signature_hash),
+        ("crm_ns", expected.crm_ns()),
+        ("crm_name", expected.crm_name()),
+        ("crm_ver", expected.crm_ver()),
+        ("abi_hash", expected.abi_hash()),
+        ("signature_hash", expected.signature_hash()),
     ] {
-        assert_eq!(query.get(key), Some(&value), "full route contract query");
+        assert_eq!(
+            query.get(key).map(String::as_str),
+            Some(value),
+            "full route contract query"
+        );
     }
     record(
         &state,
@@ -176,17 +179,17 @@ impl HttpFixture {
         let expected = expected();
         let state = HttpState {
             route: RelayRouteInfo {
-                name: expected.route_name,
+                name: expected.route_name().to_owned(),
                 relay_url: Some(url.clone()),
                 proxy_via_anchor: false,
                 ipc_address: Some("ipc://same-owner".into()),
                 server_id: Some("same-owner".into()),
                 server_instance_id: Some("candidate-instance".into()),
-                crm_ns: expected.crm_ns,
-                crm_name: expected.crm_name,
-                crm_ver: expected.crm_ver,
-                abi_hash: expected.abi_hash,
-                signature_hash: expected.signature_hash,
+                crm_ns: expected.crm_ns().to_owned(),
+                crm_name: expected.crm_name().to_owned(),
+                crm_ver: expected.crm_ver().to_owned(),
+                abi_hash: expected.abi_hash().to_owned(),
+                signature_hash: expected.signature_hash().to_owned(),
                 max_payload_size: 1024 * 1024,
             },
             namespace,
@@ -492,8 +495,16 @@ mod unix {
             explicit.call_owned("echo", b"still-live").unwrap(),
             b"Astill-live"
         );
-        let mut wrong = expected();
-        wrong.signature_hash = "0".repeat(64);
+        let original = expected();
+        let wrong = c2_contract::ExpectedRouteContract::new(
+            original.route_name(),
+            original.crm_ns(),
+            original.crm_name(),
+            original.crm_ver(),
+            original.abi_hash(),
+            "0".repeat(64),
+        )
+        .unwrap();
         let error = client_a
             .connect(wrong, Connect::RelayAware)
             .expect_err("contract-scoped relay resolve must have no matching route");
@@ -671,8 +682,16 @@ mod unix {
             .expect("begin client-only retirement")
             .observe_until(retirement_deadline);
         assert!(retirement_completed, "{retirement_outcome:?}");
-        let mut wrong = expected();
-        wrong.signature_hash = "0".repeat(64);
+        let original = expected();
+        let wrong = c2_contract::ExpectedRouteContract::new(
+            original.route_name(),
+            original.crm_ns(),
+            original.crm_name(),
+            original.crm_ver(),
+            original.abi_hash(),
+            "0".repeat(64),
+        )
+        .unwrap();
         assert!(
             matches!(runtime.connect(wrong, Connect::DirectIpc { address: "ipc://same-owner".into() }), Err(Error::Semantic(error)) if error.code == ErrorCode::ContractMismatch)
         );

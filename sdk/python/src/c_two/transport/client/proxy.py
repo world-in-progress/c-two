@@ -1,8 +1,4 @@
-"""Unified client-compatible proxy for CRM consumers.
-
-Implements the same interface as :class:`rpc.Client` — assign to
-``crm.client`` and the existing ``auto_transfer`` machinery works
-transparently.
+"""CRM client proxy for the same-process, IPC and relay HTTP paths.
 
 Three modes:
 
@@ -39,6 +35,7 @@ from c_two import _native
 
 import threading
 from dataclasses import dataclass
+from types import MemberDescriptorType
 from typing import Any, Callable, Literal, TYPE_CHECKING
 
 from ... import error
@@ -260,8 +257,14 @@ class CRMProxy:
     def _closed(self) -> bool:
         return self._closed_event.is_set()
 
-    def snapshot_followed_target(self, target) -> CRMProxy:
-        """Freeze a published replacement for dispatch with this view's options."""
+    def _target_for_dispatch(self, budget) -> CRMProxy:
+        """Use the published target, acquiring again after a native refusal."""
+        if budget is not None:
+            return self.resolve_for_call(budget)
+        state = self._following_local
+        target = state.target if state is not None else None
+        if target is None:
+            return self
         if isinstance(target, tuple):
             return self._local_snapshot(*target)
         return self._remote_snapshot(target, None)
@@ -820,8 +823,6 @@ class _PreparedClient:
     """One caller-thread serialization followed by the reserved Core call."""
 
     __slots__ = ('_prepared',)
-    _supports_release_input = True
-
     def __init__(self, prepared):
         self._prepared = prepared
 
@@ -848,8 +849,6 @@ class _PreparedStream:
     """
 
     __slots__ = ('_prepared',)
-    _supports_release_input = True
-
     def __init__(self, prepared):
         self._prepared = prepared
 
@@ -908,6 +907,17 @@ def with_call_options(proxy, *, timeout=_UNSET, metadata=_UNSET):
     if not isinstance(client, CRMProxy):
         raise TypeError('cc.with_call_options() requires a connected CRM instance')
     view = object.__new__(type(proxy))
-    view.__dict__.update(proxy.__dict__)
-    view.client = client.with_call_options(timeout=timeout, metadata=metadata)
+    instance_dict = getattr(proxy, '__dict__', None)
+    if instance_dict is not None:
+        view.__dict__.update(instance_dict)
+    for base in type(proxy).__mro__:
+        for slot_name, slot in vars(base).items():
+            if slot_name == 'client' or not isinstance(slot, MemberDescriptorType):
+                continue
+            try:
+                value = slot.__get__(proxy)
+            except AttributeError:  # An optional slot was never assigned.
+                continue
+            slot.__set__(view, value)
+    object.__setattr__(view, 'client', client.with_call_options(timeout=timeout, metadata=metadata))
     return view

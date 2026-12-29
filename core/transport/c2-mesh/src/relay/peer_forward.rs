@@ -75,11 +75,11 @@ pub(super) fn contract_headers(
     metadata: &CallMetadata,
 ) -> http::request::Builder {
     let values = [
-        &expected.crm_ns,
-        &expected.crm_name,
-        &expected.crm_ver,
-        &expected.abi_hash,
-        &expected.signature_hash,
+        expected.crm_ns(),
+        expected.crm_name(),
+        expected.crm_ver(),
+        expected.abi_hash(),
+        expected.signature_hash(),
     ];
     for (name, value) in CONTRACT_HEADERS.into_iter().zip(values) {
         request = request.header(name, value);

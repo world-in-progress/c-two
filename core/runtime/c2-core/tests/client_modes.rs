@@ -61,7 +61,6 @@ fn definition(route_name: &str) -> ServiceDefinition {
     let release = release();
     ServiceDefinition::new(
         &release,
-        release.reference(),
         route_name,
         [
             MethodDefinition {
@@ -444,17 +443,17 @@ fn local_candidate(
     server_instance_id: String,
 ) -> RelayRouteInfo {
     RelayRouteInfo {
-        name: expected.route_name.clone(),
+        name: expected.route_name().to_owned(),
         relay_url: Some("http://127.0.0.1:9".to_string()),
         proxy_via_anchor: false,
         ipc_address: Some(address),
         server_id: Some(server_id),
         server_instance_id: Some(server_instance_id),
-        crm_ns: expected.crm_ns.clone(),
-        crm_name: expected.crm_name.clone(),
-        crm_ver: expected.crm_ver.clone(),
-        abi_hash: expected.abi_hash.clone(),
-        signature_hash: expected.signature_hash.clone(),
+        crm_ns: expected.crm_ns().to_owned(),
+        crm_name: expected.crm_name().to_owned(),
+        crm_ver: expected.crm_ver().to_owned(),
+        abi_hash: expected.abi_hash().to_owned(),
+        signature_hash: expected.signature_hash().to_owned(),
         max_payload_size: 1024 * 1024,
     }
 }
@@ -829,8 +828,15 @@ fn relay_aware_contract_mismatch_is_terminal_without_fallback_resolution() {
         .expect("local registration");
     let identity = runtime.ensure_server().expect("runtime identity");
     let address = runtime.server_address().expect("server address");
-    let mut claimed_expected = actual_expected;
-    claimed_expected.crm_name = "DifferentPortableContract".to_string();
+    let claimed_expected = c2_contract::ExpectedRouteContract::new(
+        actual_expected.route_name(),
+        actual_expected.crm_ns(),
+        "DifferentPortableContract",
+        actual_expected.crm_ver(),
+        actual_expected.abi_hash(),
+        actual_expected.signature_hash(),
+    )
+    .unwrap();
     let resolve_count = Arc::new(AtomicUsize::new(0));
     let candidate = local_candidate(
         &claimed_expected,
@@ -900,17 +906,17 @@ fn relay_aware_selects_an_independent_http_path_when_no_local_candidate_exists()
     let resolve_count = Arc::new(AtomicUsize::new(0));
     let registry = registry_server(
         RelayRouteInfo {
-            name: expected.route_name.clone(),
+            name: expected.route_name().to_owned(),
             relay_url: Some(data_plane.url.clone()),
             proxy_via_anchor: false,
             ipc_address: None,
             server_id: None,
             server_instance_id: None,
-            crm_ns: expected.crm_ns.clone(),
-            crm_name: expected.crm_name.clone(),
-            crm_ver: expected.crm_ver.clone(),
-            abi_hash: expected.abi_hash.clone(),
-            signature_hash: expected.signature_hash.clone(),
+            crm_ns: expected.crm_ns().to_owned(),
+            crm_name: expected.crm_name().to_owned(),
+            crm_ver: expected.crm_ver().to_owned(),
+            abi_hash: expected.abi_hash().to_owned(),
+            signature_hash: expected.signature_hash().to_owned(),
             max_payload_size: 1024 * 1024,
         },
         resolve_count.clone(),
@@ -943,17 +949,17 @@ fn a_not_found_post_is_pre_dispatch_and_the_next_call_refreshes_the_route() {
     let resolve_count = Arc::new(AtomicUsize::new(0));
     let registry = registry_server(
         RelayRouteInfo {
-            name: expected.route_name.clone(),
+            name: expected.route_name().to_owned(),
             relay_url: Some(data_plane.url.clone()),
             proxy_via_anchor: false,
             ipc_address: None,
             server_id: None,
             server_instance_id: None,
-            crm_ns: expected.crm_ns.clone(),
-            crm_name: expected.crm_name.clone(),
-            crm_ver: expected.crm_ver.clone(),
-            abi_hash: expected.abi_hash.clone(),
-            signature_hash: expected.signature_hash.clone(),
+            crm_ns: expected.crm_ns().to_owned(),
+            crm_name: expected.crm_name().to_owned(),
+            crm_ver: expected.crm_ver().to_owned(),
+            abi_hash: expected.abi_hash().to_owned(),
+            signature_hash: expected.signature_hash().to_owned(),
             max_payload_size: 1024 * 1024,
         },
         resolve_count.clone(),
@@ -1081,17 +1087,17 @@ fn assert_http_refusal_reacquisition(code: ErrorCode) {
     let resolves = Arc::new(AtomicUsize::new(0));
     let registry = registry_server(
         RelayRouteInfo {
-            name: expected.route_name.clone(),
+            name: expected.route_name().to_owned(),
             relay_url: Some(data.url.clone()),
             proxy_via_anchor: false,
             ipc_address: None,
             server_id: None,
             server_instance_id: None,
-            crm_ns: expected.crm_ns.clone(),
-            crm_name: expected.crm_name.clone(),
-            crm_ver: expected.crm_ver.clone(),
-            abi_hash: expected.abi_hash.clone(),
-            signature_hash: expected.signature_hash.clone(),
+            crm_ns: expected.crm_ns().to_owned(),
+            crm_name: expected.crm_name().to_owned(),
+            crm_ver: expected.crm_ver().to_owned(),
+            abi_hash: expected.abi_hash().to_owned(),
+            signature_hash: expected.signature_hash().to_owned(),
             max_payload_size: 1024,
         },
         resolves.clone(),
@@ -1151,7 +1157,6 @@ fn service_error_is_not_replayed() {
     let release = release();
     let definition = ServiceDefinition::new(
         &release,
-        release.reference(),
         &route_name,
         [
             MethodDefinition {
@@ -1456,17 +1461,17 @@ fn http_probe_refusals_do_not_use_the_runtime_payload_budget() {
         .unwrap();
     let registry = registry_server(
         RelayRouteInfo {
-            name: expected.route_name.clone(),
+            name: expected.route_name().to_owned(),
             relay_url: Some(data_plane.url.clone()),
             proxy_via_anchor: false,
             ipc_address: None,
             server_id: None,
             server_instance_id: None,
-            crm_ns: expected.crm_ns.clone(),
-            crm_name: expected.crm_name.clone(),
-            crm_ver: expected.crm_ver.clone(),
-            abi_hash: expected.abi_hash.clone(),
-            signature_hash: expected.signature_hash.clone(),
+            crm_ns: expected.crm_ns().to_owned(),
+            crm_name: expected.crm_name().to_owned(),
+            crm_ver: expected.crm_ver().to_owned(),
+            abi_hash: expected.abi_hash().to_owned(),
+            signature_hash: expected.signature_hash().to_owned(),
             max_payload_size: 4096,
         },
         Arc::new(AtomicUsize::new(0)),

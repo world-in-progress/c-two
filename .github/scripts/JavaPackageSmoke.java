@@ -10,7 +10,6 @@ import io.ctwo.Runtime;
 import io.ctwo.RuntimeOptions;
 import io.ctwo.generated.GeneratedContractSupport;
 import io.ctwo.generated.GeneratedMethod;
-import io.ctwo.internal.NativeCalls;
 import io.fastdb.payload.BuildPlan;
 import io.fastdb.payload.Builder;
 import io.fastdb.payload.CompiledSpec;
@@ -60,15 +59,11 @@ public final class JavaPackageSmoke {
                     Client client = runtime.connect(contract.expectedRoute(route),
                             ConnectMode.directIpc(host.address()), wait, CallOptions.defaults().withTimeout(wait))) {
                 require(route.equals(registration.name()), "Registration failed");
-                long[] before = NativeCalls.directSlabCounts();
                 Held<Payload> response = GeneratedContractSupport.hold(client, echo, plan);
                 try (response) {
                     require(Arrays.equals(expected, bytes(response.value())), "Held IPC response differs");
                 }
                 require(response.isReleased(), "Held response was not released");
-                long[] after = NativeCalls.directSlabCounts();
-                require(after[0] == before[0] + 1 && after[1] == before[1] + 1 && after[2] == before[2],
-                        "Request and response must each use one direct SHM slab");
             }
             require(host.shutdown().completed() && host.lifecycleSnapshot().finished(), "Host shutdown did not complete");
         }

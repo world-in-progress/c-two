@@ -6,7 +6,7 @@ import math
 import types
 from typing import Any, ForwardRef, Union, get_args, get_origin, get_type_hints
 
-from .contract import crm_contract_identity
+from .contract import CRMContract, _CRMDefinition
 from .meta import MethodAccess, get_method_access
 from .methods import rpc_method_names
 from .payload_plan import (
@@ -15,7 +15,7 @@ from .payload_plan import (
     PayloadPlanKind,
     _payload_type,
 )
-from .topic import topic_members
+from .topic import TopicInfo, topic_members
 
 _DESCRIPTOR_SCHEMA = "c-two.python.crm.descriptor.v2"
 _PORTABLE_CONTRACT_SCHEMA = "c-two.contract.v2"
@@ -48,9 +48,11 @@ def build_contract_descriptor(
 ) -> dict[str, Any]:
     if portable:
         return build_portable_contract_descriptor(crm_class, methods)
+    return _build_runtime_descriptor(_CRMDefinition.from_class(crm_class, methods))
 
-    crm_ns, crm_name, crm_ver = crm_contract_identity(crm_class)
-    method_names = rpc_method_names(crm_class) if methods is None else list(methods)
+
+def _build_runtime_descriptor(definition: _CRMDefinition) -> dict[str, Any]:
+    crm_ns, crm_name, crm_ver = definition.identity
     descriptor: dict[str, Any] = {
         "crm": {
             "name": crm_name,
@@ -58,12 +60,12 @@ def build_contract_descriptor(
             "version": crm_ver,
         },
         "methods": [
-            _runtime_method_descriptor(crm_class, method_name)
-            for method_name in method_names
+            _runtime_method_descriptor(definition.crm_class, method_name)
+            for method_name in definition.methods
         ],
         "schema": _DESCRIPTOR_SCHEMA,
     }
-    topics = _runtime_topic_descriptors(crm_class)
+    topics = _runtime_topic_descriptors(definition.topics)
     if topics:
         # Omitted entirely for topic-less contracts so their canonical bytes,
         # and therefore every existing fingerprint, stay byte-identical.
@@ -71,19 +73,19 @@ def build_contract_descriptor(
     return descriptor
 
 
-def _runtime_topic_descriptors(crm_class: type) -> list[dict[str, Any]]:
+def _runtime_topic_descriptors(topics: dict[str, TopicInfo]) -> list[dict[str, Any]]:
     return [
         {
             "name": info.name,
             "transfer": {"output": _runtime_binding_descriptor(info.binding)},
         }
-        for info in topic_members(crm_class).values()
+        for info in topics.values()
     ]
 
 
-def _portable_topic_descriptors(crm_class: type) -> list[dict[str, Any]]:
-    topics: list[dict[str, Any]] = []
-    for info in topic_members(crm_class).values():
+def _portable_topic_descriptors(topics: dict[str, TopicInfo]) -> list[dict[str, Any]]:
+    descriptors: list[dict[str, Any]] = []
+    for info in topics.values():
         if info.binding.kind is PayloadPlanKind.PYTHON_PICKLE:
             raise ValueError(
                 f"topic {info.name!r} uses python-pickle-default; Python-private "
@@ -91,28 +93,44 @@ def _portable_topic_descriptors(crm_class: type) -> list[dict[str, Any]]:
                 "as a portable c-two.contract.v2 topic.",
             )
         assert info.binding.spec is not None
-        topics.append(
+        descriptors.append(
             {
                 "binding": {"kind": "fastdb", "spec": json.loads(_canonical_json(info.binding.spec))},
                 "name": info.name,
                 "output": {"kind": "payload"},
             },
         )
-    return topics
+    return descriptors
 
 
 def build_contract_fingerprints(
     crm_class: type,
     methods: list[str] | None = None,
 ) -> tuple[str, str]:
-    method_names = rpc_method_names(crm_class) if methods is None else list(methods)
-    if _is_portable_method_set(crm_class, method_names):
-        descriptor = build_portable_contract_descriptor(crm_class, method_names)
-        fingerprints = descriptor["fingerprints"]
-        return fingerprints["abi_hash"], fingerprints["signature_hash"]
+    return _build_contract_fingerprints(_CRMDefinition.from_class(crm_class, methods))
 
-    return _fingerprints_from_descriptor(
-        build_contract_descriptor(crm_class, method_names),
+
+def _build_contract_fingerprints(definition: _CRMDefinition) -> tuple[str, str]:
+    if _is_portable_method_set(definition):
+        _, fingerprints = _build_portable_descriptor(definition)
+        return fingerprints
+    return _fingerprints_from_descriptor(_build_runtime_descriptor(definition))
+
+
+def _registration_descriptor(
+    definition: _CRMDefinition,
+) -> tuple[CRMContract, bytes, list[dict[str, Any]]]:
+    warnings = _diagnostics(definition.crm_class, definition.methods, definition.topics)
+    if warnings:
+        descriptor = _build_runtime_descriptor(definition)
+        fingerprints = _fingerprints_from_descriptor(descriptor)
+    else:
+        # Derive the fingerprints once and let Core admit this descriptor.
+        descriptor, fingerprints = _build_portable_descriptor(definition)
+    return (
+        CRMContract(*definition.identity, *fingerprints),
+        _canonical_json(descriptor).encode(),
+        warnings,
     )
 
 
@@ -164,13 +182,18 @@ def build_portable_contract_descriptor(
     crm_class: type,
     methods: list[str] | None = None,
 ) -> dict[str, Any]:
-    from c_two._native import (
-        canonicalize_portable_contract_descriptor,
-        derive_portable_contract_fingerprints,
-    )
+    from c_two._native import canonicalize_portable_contract_descriptor
 
-    crm_ns, crm_name, crm_ver = crm_contract_identity(crm_class)
-    method_names = rpc_method_names(crm_class) if methods is None else list(methods)
+    descriptor, _ = _build_portable_descriptor(_CRMDefinition.from_class(crm_class, methods))
+    return json.loads(canonicalize_portable_contract_descriptor(_canonical_json(descriptor).encode()))
+
+
+def _build_portable_descriptor(
+    definition: _CRMDefinition,
+) -> tuple[dict[str, Any], tuple[str, str]]:
+    from c_two._native import derive_portable_contract_fingerprints
+
+    crm_ns, crm_name, crm_ver = definition.identity
     candidate: dict[str, Any] = {
         "schema": _PORTABLE_CONTRACT_SCHEMA,
         "crm": {
@@ -183,11 +206,11 @@ def build_portable_contract_descriptor(
             "signature_hash": "0" * 64,
         },
         "methods": [
-            _portable_method_descriptor(crm_class, method_name)
-            for method_name in method_names
+            _portable_method_descriptor(definition.crm_class, method_name)
+            for method_name in definition.methods
         ],
     }
-    topics = _portable_topic_descriptors(crm_class)
+    topics = _portable_topic_descriptors(definition.topics)
     if topics:
         candidate["topics"] = topics
     candidate_bytes = _canonical_json(candidate).encode()
@@ -198,10 +221,7 @@ def build_portable_contract_descriptor(
         "abi_hash": abi_hash,
         "signature_hash": signature_hash,
     }
-    canonical = canonicalize_portable_contract_descriptor(
-        _canonical_json(candidate).encode(),
-    )
-    return json.loads(canonical)
+    return candidate, (abi_hash, signature_hash)
 
 
 def diagnostics(
@@ -209,6 +229,12 @@ def diagnostics(
     methods: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     method_names = rpc_method_names(crm_class) if methods is None else list(methods)
+    return _diagnostics(crm_class, method_names, topic_members(crm_class))
+
+
+def _diagnostics(
+    crm_class: type, method_names: list[str], topics: dict[str, TopicInfo],
+) -> list[dict[str, Any]]:
     diagnostics: list[dict[str, Any]] = []
     trusted_peers_only = (
         "Use pickle only between fully trusted Python peers. "
@@ -237,7 +263,7 @@ def diagnostics(
                         "severity": "warning",
                     },
                 )
-    for info in topic_members(crm_class).values():
+    for info in topics.values():
         if info.binding.kind is PayloadPlanKind.PYTHON_PICKLE:
             diagnostics.append(
                 {
@@ -480,17 +506,14 @@ def _binding(method: object, attribute: str) -> PayloadBinding:
     return binding
 
 
-def _is_portable_method_set(
-    crm_class: type,
-    method_names: list[str],
-) -> bool:
-    for method_name in method_names:
-        method = getattr(crm_class, method_name)
+def _is_portable_method_set(definition: _CRMDefinition) -> bool:
+    for method_name in definition.methods:
+        method = getattr(definition.crm_class, method_name)
         for attribute in ("_input_payload_binding", "_output_payload_binding"):
             binding = _binding(method, attribute)
             if binding.kind is PayloadPlanKind.PYTHON_PICKLE:
                 return False
-    for info in topic_members(crm_class).values():
+    for info in definition.topics.values():
         if info.binding.kind is PayloadPlanKind.PYTHON_PICKLE:
             return False
     return True

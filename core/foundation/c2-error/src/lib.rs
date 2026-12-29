@@ -665,12 +665,8 @@ impl C2Error {
             }
             Err(()) => {
                 let mut details = envelope.details;
-                details
-                    .entry("unknown_code".to_string())
-                    .or_insert_with(|| envelope.code.to_string());
-                details
-                    .entry("unknown_name".to_string())
-                    .or_insert_with(|| envelope.name.clone());
+                details.insert("unknown_code".to_string(), envelope.code.to_string());
+                details.insert("unknown_name".to_string(), envelope.name.clone());
                 Ok(C2Error {
                     code: ErrorCode::Unknown,
                     message: format!(
@@ -936,6 +932,25 @@ mod tests {
             err.message,
             "Unknown error code 9999 (FutureRouteError): low-level relay failure"
         );
+        assert_eq!(err.details.get("route").map(String::as_str), Some("grid"));
+        assert_eq!(
+            err.details.get("unknown_code").map(String::as_str),
+            Some("9999")
+        );
+        assert_eq!(
+            err.details.get("unknown_name").map(String::as_str),
+            Some("FutureRouteError")
+        );
+    }
+
+    #[test]
+    fn wire_decode_unknown_code_overwrites_spoofed_unknown_details() {
+        let err = C2Error::from_wire_bytes(
+            br#"C2E1{"version":1,"code":9999,"name":"FutureRouteError","message":"low-level relay failure","details":{"route":"grid","unknown_code":"101","unknown_name":"Spoofed"}}"#,
+        )
+            .unwrap()
+            .unwrap();
+        assert_eq!(err.code, ErrorCode::Unknown);
         assert_eq!(err.details.get("route").map(String::as_str), Some("grid"));
         assert_eq!(
             err.details.get("unknown_code").map(String::as_str),

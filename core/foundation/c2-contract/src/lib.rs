@@ -29,12 +29,70 @@ pub const PORTABLE_CONTRACT_SCHEMA: &str = "c-two.contract.v2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExpectedRouteContract {
-    pub route_name: String,
-    pub crm_ns: String,
-    pub crm_name: String,
-    pub crm_ver: String,
-    pub abi_hash: String,
-    pub signature_hash: String,
+    route_name: String,
+    crm_ns: String,
+    crm_name: String,
+    crm_ver: String,
+    abi_hash: String,
+    signature_hash: String,
+}
+
+impl ExpectedRouteContract {
+    pub fn new(
+        route_name: impl Into<String>,
+        crm_ns: impl Into<String>,
+        crm_name: impl Into<String>,
+        crm_ver: impl Into<String>,
+        abi_hash: impl Into<String>,
+        signature_hash: impl Into<String>,
+    ) -> Result<Self, ContractError> {
+        let expected = Self {
+            route_name: route_name.into(),
+            crm_ns: crm_ns.into(),
+            crm_name: crm_name.into(),
+            crm_ver: crm_ver.into(),
+            abi_hash: abi_hash.into(),
+            signature_hash: signature_hash.into(),
+        };
+        validate_call_route_key("route name", &expected.route_name)?;
+        validate_crm_tag(&expected.crm_ns, &expected.crm_name, &expected.crm_ver)?;
+        validate_contract_hash("abi_hash", &expected.abi_hash)?;
+        validate_contract_hash("signature_hash", &expected.signature_hash)?;
+        Ok(expected)
+    }
+
+    pub fn with_route_name(&self, route_name: impl Into<String>) -> Result<Self, ContractError> {
+        let route_name = route_name.into();
+        validate_call_route_key("route name", &route_name)?;
+        Ok(Self {
+            route_name,
+            ..self.clone()
+        })
+    }
+
+    pub fn route_name(&self) -> &str {
+        &self.route_name
+    }
+
+    pub fn crm_ns(&self) -> &str {
+        &self.crm_ns
+    }
+
+    pub fn crm_name(&self) -> &str {
+        &self.crm_name
+    }
+
+    pub fn crm_ver(&self) -> &str {
+        &self.crm_ver
+    }
+
+    pub fn abi_hash(&self) -> &str {
+        &self.abi_hash
+    }
+
+    pub fn signature_hash(&self) -> &str {
+        &self.signature_hash
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -156,16 +214,6 @@ pub fn validate_contract_hash(field: &'static str, value: &str) -> Result<(), Co
     {
         return Err(ContractError::InvalidHash { field });
     }
-    Ok(())
-}
-
-pub fn validate_expected_route_contract(
-    expected: &ExpectedRouteContract,
-) -> Result<(), ContractError> {
-    validate_call_route_key("route name", &expected.route_name)?;
-    validate_crm_tag(&expected.crm_ns, &expected.crm_name, &expected.crm_ver)?;
-    validate_contract_hash("abi_hash", &expected.abi_hash)?;
-    validate_contract_hash("signature_hash", &expected.signature_hash)?;
     Ok(())
 }
 

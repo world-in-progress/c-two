@@ -10,15 +10,15 @@ use c2_http::client::{
 use parking_lot::Mutex;
 
 fn expected_contract() -> c2_contract::ExpectedRouteContract {
-    c2_contract::ExpectedRouteContract {
-        route_name: "grid".to_string(),
-        crm_ns: "test.ns".to_string(),
-        crm_name: "Grid".to_string(),
-        crm_ver: "0.1.0".to_string(),
-        abi_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
-        signature_hash: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-            .to_string(),
-    }
+    c2_contract::ExpectedRouteContract::new(
+        "grid",
+        "test.ns",
+        "Grid",
+        "0.1.0",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    )
+    .unwrap()
 }
 
 fn register(client: &RelayControlClient) -> Result<(), HttpError> {
@@ -132,8 +132,7 @@ fn resolve_maps_404_status_from_real_relay_router() {
     )
     .unwrap();
     let client = RelayControlClient::new(&format!("http://{}", relay.local_addr()), false).unwrap();
-    let mut expected = expected_contract();
-    expected.route_name = "missing/name".to_string();
+    let expected = expected_contract().with_route_name("missing/name").unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -233,14 +232,15 @@ async fn topic_v2_client_requires_unique_valid_admission_and_head_headers() {
     use c2_http::http_wire::{TOPIC_ADMISSION_REQUIRED_HEADER, TOPIC_HEAD_SEQ_HEADER};
     use c2_wire::rpc::{WireLagPolicy, WireSubscribeOptions, WireTopicStart};
 
-    let expected = ExpectedRouteContract {
-        route_name: "grid".into(),
-        crm_ns: "test.grid".into(),
-        crm_name: "Grid".into(),
-        crm_ver: "0.1.0".into(),
-        abi_hash: "a".repeat(64),
-        signature_hash: "b".repeat(64),
-    };
+    let expected = ExpectedRouteContract::new(
+        "grid",
+        "test.grid",
+        "Grid",
+        "0.1.0",
+        "a".repeat(64),
+        "b".repeat(64),
+    )
+    .unwrap();
     for (admission, head, reason) in [
         (&[][..], &["0"][..], "invalid_topic_admission_required"),
         (&["1", "1"], &["0"], "invalid_topic_admission_required"),
@@ -253,17 +253,17 @@ async fn topic_v2_client_requires_unique_valid_admission_and_head_headers() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let route = RelayRouteInfo {
-            name: expected.route_name.clone(),
+            name: expected.route_name().to_owned(),
             relay_url: Some(url.clone()),
             proxy_via_anchor: false,
             ipc_address: None,
             server_id: None,
             server_instance_id: None,
-            crm_ns: expected.crm_ns.clone(),
-            crm_name: expected.crm_name.clone(),
-            crm_ver: expected.crm_ver.clone(),
-            abi_hash: expected.abi_hash.clone(),
-            signature_hash: expected.signature_hash.clone(),
+            crm_ns: expected.crm_ns().to_owned(),
+            crm_name: expected.crm_name().to_owned(),
+            crm_ver: expected.crm_ver().to_owned(),
+            abi_hash: expected.abi_hash().to_owned(),
+            signature_hash: expected.signature_hash().to_owned(),
             max_payload_size: 1024,
         };
         let app = Router::new()

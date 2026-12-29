@@ -7,8 +7,7 @@
 同一块代码里的事合成一批做，免得先做的被后面的批次推翻。
 
 1. **`0.13.0-rc.9` 收官清尾**（作为 `0.13.0` 正式版前的最终 RC，同步做多轮独立只读清扫确保不留 0.x 尾巴）：
-   - **Core、Python、Java 与 FFI 尾项：** 删除 `c2-mem` 无生产调用方的 `pub unsafe MemPool::free_at`；退役 `G2`（`crm.client` 鸭子对象与 `HeldResult(release_cb=...)`）；清理 G5、G9、Java 低层表面收口（`ServiceDefinition` 公开构造、`Registration.publisher` 与默认路径外移 `directSlabCounts()`）及 `test_sdk_boundary.py` 源码文本断言。
-   - **本地端点、契约/CLI 与测试尾项：** tmpfiles（D-tmp）在 Linux 上复现后实施目录 flock 及 D1/D2/D5/D6/D10/R17 边界复查，核查 `c2-local` Drop 后台退役观察点与 `final_lease_stat_io_preserves_stale_bind_reap_and_sweep` 时序；H1、H4、H6、H8 与 R29（codegen 同次缓存与 typed projection，保留 H9）；Rust SDK 测试夹具 `/tmp` 下 `c2-sdk-*` 私有端点根改为测试结束核对并删除；清理路由身份块 7 测试的三处遗留项：删除 Rust 持久客户端夹具日志里过滤 `route_uid` 的处理、改为由测试自身主动记录 Python 清理回执、以及补齐 Python 与 Node 在旧持有者仍失联时的 relay-local 获取用例。
+   - **本地端点 `c2-local` 专项：** tmpfiles（D-tmp）在 Linux 上复现后实施目录 flock 及 D1/D2/D5/D6/D10/R17 边界复查，核查 `c2-local` Drop 后台退役观察点与 `final_lease_stat_io_preserves_stale_bind_reap_and_sweep` 时序。
 2. **`0.13.0` 正式版发布：** `0.13.0-rc.9` 在下游计算工作负载与应用验证稳定后，切 `0.13.0` 正式版全渠道发布。
 3. **`0.14.0+` Web / TypeScript SDK 重点建设**（面向浏览器前后端计算资源互操作与 WebGPU 显存资源拉取需求）：
    - 将内嵌在生成文件里的 transport 拆成独立 `sdk/typescript` 运行时包，生成器只输出契约胶水；

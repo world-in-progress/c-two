@@ -8,6 +8,9 @@ import pytest
 
 import c_two as cc
 
+from c_two.transport.client.proxy import CRMProxy
+from tests.fixtures import UnaryClientStub
+
 import c_two.contract
 from c_two import error
 from c_two.crm.payload_plan import PayloadBinding, PayloadPlanKind, no_payload_binding
@@ -268,16 +271,15 @@ def test_decode_error_remains_primary_when_response_cleanup_also_fails(
     response = _FailingReleaseResponse(b"payload")
 
     class Client:
-        supports_direct_call = False
 
         def call(self, method_name: str, payload: object) -> object:
             assert method_name == "fetch"
-            assert payload is None
+            assert payload == b""
             return response
 
     class Contract:
         direction = "->"
-        client = Client()
+        client = CRMProxy.ipc(UnaryClientStub(Client().call), "route")
 
     def fetch(self) -> object:
         ...
@@ -326,13 +328,12 @@ def test_native_held_export_rejection_allows_later_local_release() -> None:
     response = Response(b"payload")
 
     class Client:
-        supports_direct_call = False
         def call(self, method_name, payload):
             return response
 
     class Contract:
         direction = "->"
-        client = Client()
+        client = CRMProxy.ipc(UnaryClientStub(Client().call), "route")
 
     def fetch(self) -> object: ...
 
@@ -363,14 +364,13 @@ def test_post_decode_release_failure_invalidates_unreturned_owner() -> None:
     invalidated: list[object] = []
 
     class Client:
-        supports_direct_call = False
 
         def call(self, method_name: str, payload: object) -> object:
             return response
 
     class Contract:
         direction = "->"
-        client = Client()
+        client = CRMProxy.ipc(UnaryClientStub(Client().call), "route")
 
     def fetch(self) -> object:
         ...
@@ -407,16 +407,12 @@ def test_retained_tracking_failure_invalidates_owner_then_releases_response() ->
     response = Response(b"payload")
 
     class Client:
-        supports_direct_call = False
-        local_copy_tracker = object()
-        route_name = "route"
-
         def call(self, method_name: str, payload: object) -> object:
             return response
 
     class Contract:
         direction = "->"
-        client = Client()
+        client = CRMProxy.ipc(UnaryClientStub(Client().call), "route", local_copy_tracker=object())
 
     def fetch(self) -> object:
         ...
@@ -441,7 +437,6 @@ def test_client_payload_keyword_is_normalized_instead_of_discarded() -> None:
     sent: list[object] = []
 
     class Client:
-        supports_direct_call = False
 
         def call(self, method_name: str, payload: object) -> bytes:
             assert method_name == "send"
@@ -450,7 +445,7 @@ def test_client_payload_keyword_is_normalized_instead_of_discarded() -> None:
 
     class Contract:
         direction = "->"
-        client = Client()
+        client = CRMProxy.ipc(UnaryClientStub(Client().call), "route")
 
     def send(self, payload: object) -> None:
         ...
@@ -473,14 +468,13 @@ def test_fastdb_cause_fields_survive_client_input_error_wrapping() -> None:
             ...
 
     class Client:
-        supports_direct_call = False
 
         def call(self, method_name: str, payload: object) -> bytes:
             raise AssertionError("digest mismatch must fail before transport")
 
     class Contract:
         direction = "->"
-        client = Client()
+        client = CRMProxy.ipc(UnaryClientStub(Client().call), "route")
 
     wrong = build_payload(OTHER_SPEC)
     try:
@@ -551,14 +545,13 @@ def test_non_fastdb_error_fields_are_not_misattributed_to_fastdb() -> None:
     )
 
     class Client:
-        supports_direct_call = False
 
         def call(self, method_name: str, payload: object) -> bytes:
             raise AssertionError("domain rejection must fail before transport")
 
     class Contract:
         direction = "->"
-        client = Client()
+        client = CRMProxy.ipc(UnaryClientStub(Client().call), "route")
 
     def send(self, payload: object) -> None:
         ...
@@ -658,10 +651,7 @@ def test_spec_failure_keeps_fastdb_cause_when_owner_close_also_fails(monkeypatch
     class Contract:
         direction = '->'
 
-        class client:
-            @staticmethod
-            def call(_method, _data):
-                return b'payload'
+        client = CRMProxy.ipc(UnaryClientStub(lambda _method, _data: b'payload'), 'route')
 
     def fetch(self) -> Payload: ...
 
@@ -780,43 +770,28 @@ def test_direct_call_and_object_stream_materialize_fastdb_plans():
             builder.entry_begin(0, 1).value_u8(17)
             plan = builder.freeze()
 
-    class NativeStream:
-        def __init__(self, output):
-            from c_two.crm.stream import _ResourceStream
-
-            def resource_items():
-                with plan.clone() as item_plan:
-                    yield item_plan
-
-            self.resource = _ResourceStream(resource_items, encoded=False, output=output)
-
-        def next_item(self):
-            return self.resource.step()
-
-        def cancel(self):
-            self.resource.close()
-
-    class Client:
-        supports_direct_call = True
-
-        def call_direct(self, method_name, args):
-            assert method_name == 'echo'
-            assert payload_value(args[0]) == 17
+    class Resource:
+        def echo(self, value):
+            assert payload_value(value) == 17
             return plan
 
-        def open_direct_stream(self, method_name, args, *, output):
-            assert method_name == 'items'
-            assert payload_value(args[0]) == 17
-            return NativeStream(output)
+        def items(self, value):
+            assert payload_value(value) == 17
+            with plan.clone() as item_plan:
+                yield item_plan
 
-    proxy = Echo()
-    proxy.client = Client()
     with plan:
-        with proxy.echo(plan) as result:
-            assert payload_value(result) == 17
-        with proxy.items(plan) as stream, next(stream) as result:
-            assert next(stream, None) is None
-            assert payload_value(result) == 17
+        runtime = cc.Runtime()
+        try:
+            runtime.register(Echo, Resource(), name='deferred')
+            with runtime.connect(Echo, name='deferred') as proxy:
+                with proxy.echo(plan) as result:
+                    assert payload_value(result) == 17
+                with proxy.items(plan) as stream, next(stream) as result:
+                    assert next(stream, None) is None
+                    assert payload_value(result) == 17
+        finally:
+            runtime.shutdown()
 
 
 def test_borrowed_echo_finishes_sink_write_and_unpins_before_invalidation():

@@ -229,14 +229,15 @@ async fn remove_route(state: &Arc<RelayState>, route: &RouteEntry, reason: &str)
 }
 
 fn expected_contract_for_route(route: &RouteEntry) -> c2_contract::ExpectedRouteContract {
-    c2_contract::ExpectedRouteContract {
-        route_name: route.name.clone(),
-        crm_ns: route.crm_ns.clone(),
-        crm_name: route.crm_name.clone(),
-        crm_ver: route.crm_ver.clone(),
-        abi_hash: route.abi_hash.clone(),
-        signature_hash: route.signature_hash.clone(),
-    }
+    c2_contract::ExpectedRouteContract::new(
+        route.name.clone(),
+        route.crm_ns.clone(),
+        route.crm_name.clone(),
+        route.crm_ver.clone(),
+        route.abi_hash.clone(),
+        route.signature_hash.clone(),
+    )
+    .unwrap()
 }
 
 #[cfg(test)]

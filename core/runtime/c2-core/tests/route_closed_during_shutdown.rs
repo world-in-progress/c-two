@@ -60,7 +60,6 @@ fn resource_definition(
     let release = ContractRelease::from_descriptor_json(DESCRIPTOR).expect("valid contract");
     ServiceDefinition::new(
         &release,
-        release.reference(),
         route_name,
         [
             MethodDefinition {

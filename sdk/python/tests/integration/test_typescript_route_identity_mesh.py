@@ -246,11 +246,13 @@ def test_generated_node_mesh_unreachable_owner_retains_name_until_release(
             _rows(mesh, b, 0)
 
         host_b.register(IdleGate, resource_b, name="manager")
+        early_success = None
         if release == "force-leave":
-            # New registration is admitted before A withdraws; afterwards
-            # restore the advertised data-plane URL for the successful HTTP
-            # call without letting A rejoin with a conflicting registration.
             assert len(mesh.routes(a, "manager")) == 1
+            if mode == "relay-local":
+                early_success = node_b(client="before-owner-recovery")
+                _identity(early_success, identity_b, "RelayAwareLocalIpc", 1)
+                assert resource_a.calls == 0 and resource_b.calls == 1
             host_a.unregister("manager")
             a.gate.restore()
             b.gate.restore()
@@ -258,14 +260,18 @@ def test_generated_node_mesh_unreachable_owner_retains_name_until_release(
             _rows(mesh, a, 1, b.relay_id)
             _rows(mesh, b, 1, b.relay_id)
         _rows(mesh, b, 1, b.relay_id)
+        expected_calls = 2 if early_success is not None else 1
         success = node_b(client="after-release")
         _identity(success, identity_b,
-                  "RelayAwareLocalIpc" if mode == "relay-local" else "RelayAwareHttp", 1)
-        assert resource_a.calls == 0 and resource_b.calls == 1
+                  "RelayAwareLocalIpc" if mode == "relay-local" else "RelayAwareHttp", expected_calls)
+        assert resource_a.calls == 0 and resource_b.calls == expected_calls
 
     _cleaned(tmp_path / "node-b")
     (tmp_path / "generated-g8-receipt.json").write_text(json.dumps({
         "release": release, "requested_mode": mode, "failed_dispatch_path": None,
+        "before_owner_recovery_path": (
+            early_success["observations"][-1]["path"] if early_success is not None else None
+        ),
         "success_path": success["observations"][-1]["path"],
         "old_identity": identity_a, "new_identity": identity_b,
         "callbacks": {"a": resource_a.calls, "b": resource_b.calls},

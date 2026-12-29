@@ -208,7 +208,7 @@ impl Upstream {
         let mut attestor =
             IpcClient::with_endpoint(state.endpoint_context().endpoint(&address).unwrap()).unwrap();
         bounded(attestor.connect()).await.unwrap();
-        let contract = attestor.route_contract(name).unwrap();
+        let contract = attestor.route_contract(name).unwrap().unwrap();
         let attestation = bounded(attestor.attest_route_for_registration(&contract))
             .await
             .unwrap();
@@ -655,7 +655,8 @@ async fn exercise_http_upload(
     );
     let expected = original_client
         .route_contract(&upstream.entry.name)
-        .expect("original client must retain the attested contract");
+        .expect("original client must retain the attested contract")
+        .expect("valid attested contract");
     bounded(original_client.lookup_route(&expected))
         .await
         .expect("original HTTP upload client must still complete real IPC route lookup");

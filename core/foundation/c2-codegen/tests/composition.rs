@@ -53,8 +53,23 @@ fn delegates_nested_specs_to_core_and_deduplicates_by_core_identity() {
 
     assert!(set.get("metadata/contract.json").is_some());
     assert!(set.get("metadata/contract-release-ref.json").is_some());
-    let manifest = set.get("metadata/composition-manifest.json").unwrap();
-    let manifest: serde_json::Value = serde_json::from_slice(manifest.bytes()).unwrap();
+    let manifest_bytes = set
+        .get("metadata/composition-manifest.json")
+        .unwrap()
+        .bytes();
+    let manifest: serde_json::Value = serde_json::from_slice(manifest_bytes).unwrap();
+    let release_bytes = set
+        .get("metadata/contract-release-ref.json")
+        .unwrap()
+        .bytes();
+    assert_eq!(
+        c2_contract::canonical_json(&manifest).as_bytes(),
+        manifest_bytes
+    );
+    assert_eq!(
+        c2_contract::canonical_json(&manifest["contract_release"]).as_bytes(),
+        release_bytes
+    );
     assert_eq!(manifest["schema"], "c-two.artifact-composition.v1");
     assert_eq!(manifest["target"], "rust");
     assert_eq!(manifest["bindings"].as_array().unwrap().len(), 2);
@@ -246,19 +261,14 @@ fn preserves_fastdb_structured_error_and_outer_binding_path() {
 #[test]
 fn composer_rejects_bad_hash_duplicate_and_prefix_conflicts() {
     let bytes = b"first".to_vec();
-    let mut bad_hash = ArtifactComposer::new(ArtifactLimits::default());
-    bad_hash.push(
+    assert!(matches!(
         ContractArtifact::from_claimed_parts(
             "rust/client.rs",
             ArtifactKind::Source,
             bytes.clone(),
             [0; 32],
             provenance(),
-        )
-        .unwrap(),
-    );
-    assert!(matches!(
-        bad_hash.finish(),
+        ),
         Err(CodegenError::ArtifactHashMismatch { relative_path, .. })
             if relative_path == "rust/client.rs"
     ));

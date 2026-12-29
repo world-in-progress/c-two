@@ -815,7 +815,7 @@ impl RouteTopics {
             );
         }
         Arc::new(Self {
-            route_name: expected.route_name.clone(),
+            route_name: expected.route_name().to_owned(),
             expected,
             channels,
             barrier,
@@ -1264,18 +1264,16 @@ mod tests {
     #[test]
     fn concurrent_route_topics_close_waits_until_every_channel_is_closed() {
         let budget = DomainBudget::from_limits(&c2_config::DomainLimits::default());
-        let expected = ExpectedRouteContract {
-            route_name: "grid".into(),
-            crm_ns: "test.topic".into(),
-            crm_name: "Grid".into(),
-            crm_ver: "0.1.0".into(),
-            abi_hash: "a".repeat(64),
-            signature_hash: "b".repeat(64),
-        };
-        let configs = BTreeMap::from([(
-            "ticks".to_string(),
-            TopicConfig { capacity: 4 },
-        )]);
+        let expected = ExpectedRouteContract::new(
+            "grid",
+            "test.topic",
+            "Grid",
+            "0.1.0",
+            "a".repeat(64),
+            "b".repeat(64),
+        )
+        .unwrap();
+        let configs = BTreeMap::from([("ticks".to_string(), TopicConfig { capacity: 4 })]);
         let topics = RouteTopics::new(expected, &configs, budget, None, 1024);
         let publisher = topics.publisher("ticks").unwrap();
         let channel = topics.channels.get("ticks").unwrap().clone();

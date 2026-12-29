@@ -581,14 +581,15 @@ impl Fixture {
             )
             .unwrap();
         let topics = if include_topic {
-            let expected = c2_contract::ExpectedRouteContract {
-                route_name: "portable".into(),
-                crm_ns: descriptor.crm_namespace().into(),
-                crm_name: descriptor.crm_name().into(),
-                crm_ver: descriptor.crm_version().into(),
-                abi_hash: descriptor.abi_hash().into(),
-                signature_hash: descriptor.signature_hash().into(),
-            };
+            let expected = c2_contract::ExpectedRouteContract::new(
+                "portable",
+                descriptor.crm_namespace(),
+                descriptor.crm_name(),
+                descriptor.crm_version(),
+                descriptor.abi_hash(),
+                descriptor.signature_hash(),
+            )
+            .unwrap();
             let topics = server.create_route_topics(
                 expected,
                 &std::collections::BTreeMap::from([(
@@ -663,14 +664,15 @@ impl Fixture {
         ));
         let mut attestor = IpcClient::with_endpoint(endpoint).unwrap();
         bounded(attestor.connect()).await.unwrap();
-        let expected = c2_contract::ExpectedRouteContract {
-            route_name: "portable".into(),
-            crm_ns: descriptor.crm_namespace().into(),
-            crm_name: descriptor.crm_name().into(),
-            crm_ver: descriptor.crm_version().into(),
-            abi_hash: descriptor.abi_hash().into(),
-            signature_hash: descriptor.signature_hash().into(),
-        };
+        let expected = c2_contract::ExpectedRouteContract::new(
+            "portable",
+            descriptor.crm_namespace(),
+            descriptor.crm_name(),
+            descriptor.crm_version(),
+            descriptor.abi_hash(),
+            descriptor.signature_hash(),
+        )
+        .unwrap();
         let binding = bounded(attestor.attest_route_for_registration(&expected))
             .await
             .unwrap();
@@ -854,14 +856,15 @@ async fn call_metadata_reaches_host_admission_over_live_relay() {
     .await;
     let client = RelayAwareHttpClient::new(
         &format!("http://{}", fixture.socket),
-        c2_contract::ExpectedRouteContract {
-            route_name: fixture.entry.name.clone(),
-            crm_ns: fixture.entry.crm_ns.clone(),
-            crm_name: fixture.entry.crm_name.clone(),
-            crm_ver: fixture.entry.crm_ver.clone(),
-            abi_hash: fixture.entry.abi_hash.clone(),
-            signature_hash: fixture.entry.signature_hash.clone(),
-        },
+        c2_contract::ExpectedRouteContract::new(
+            fixture.entry.name.clone(),
+            fixture.entry.crm_ns.clone(),
+            fixture.entry.crm_name.clone(),
+            fixture.entry.crm_ver.clone(),
+            fixture.entry.abi_hash.clone(),
+            fixture.entry.signature_hash.clone(),
+        )
+        .unwrap(),
         &Default::default(),
         RelayAwareClientConfig::default(),
     )
@@ -2683,14 +2686,15 @@ async fn mismatched_http_call_modes_are_not_executed_and_keep_upstream() {
     assert_eq!(bounded(response.bytes()).await.unwrap().as_ref(), b"pong");
 
     let descriptor = ValidatedContractDescriptor::from_json(DESCRIPTOR).unwrap();
-    let expected = c2_contract::ExpectedRouteContract {
-        route_name: "portable".into(),
-        crm_ns: descriptor.crm_namespace().into(),
-        crm_name: descriptor.crm_name().into(),
-        crm_ver: descriptor.crm_version().into(),
-        abi_hash: descriptor.abi_hash().into(),
-        signature_hash: descriptor.signature_hash().into(),
-    };
+    let expected = c2_contract::ExpectedRouteContract::new(
+        "portable",
+        descriptor.crm_namespace(),
+        descriptor.crm_name(),
+        descriptor.crm_version(),
+        descriptor.abi_hash(),
+        descriptor.signature_hash(),
+    )
+    .unwrap();
     let client = RelayAwareHttpClient::new(
         &format!("http://{}", fixture.socket),
         expected,
@@ -2882,14 +2886,15 @@ async fn relay_oversized_item_keeps_real_terminal_and_refunds_b() {
     *fixture.observed.finish_gate.lock() = Some(gate.clone());
     let client = RelayAwareHttpClient::new(
         &format!("http://{}", fixture.socket),
-        c2_contract::ExpectedRouteContract {
-            route_name: fixture.entry.name.clone(),
-            crm_ns: fixture.entry.crm_ns.clone(),
-            crm_name: fixture.entry.crm_name.clone(),
-            crm_ver: fixture.entry.crm_ver.clone(),
-            abi_hash: fixture.entry.abi_hash.clone(),
-            signature_hash: fixture.entry.signature_hash.clone(),
-        },
+        c2_contract::ExpectedRouteContract::new(
+            fixture.entry.name.clone(),
+            fixture.entry.crm_ns.clone(),
+            fixture.entry.crm_name.clone(),
+            fixture.entry.crm_ver.clone(),
+            fixture.entry.abi_hash.clone(),
+            fixture.entry.signature_hash.clone(),
+        )
+        .unwrap(),
         &Default::default(),
         RelayAwareClientConfig::default(),
     )
@@ -3001,14 +3006,15 @@ async fn abandoned_before_stream_headers_refunds_download_window_during_blocked_
 
     let mut client = IpcClient::with_endpoint(fixture.server.local_endpoint().clone()).unwrap();
     bounded(client.connect()).await.unwrap();
-    let expected = c2_contract::ExpectedRouteContract {
-        route_name: fixture.entry.name.clone(),
-        crm_ns: fixture.entry.crm_ns.clone(),
-        crm_name: fixture.entry.crm_name.clone(),
-        crm_ver: fixture.entry.crm_ver.clone(),
-        abi_hash: fixture.entry.abi_hash.clone(),
-        signature_hash: fixture.entry.signature_hash.clone(),
-    };
+    let expected = c2_contract::ExpectedRouteContract::new(
+        fixture.entry.name.clone(),
+        fixture.entry.crm_ns.clone(),
+        fixture.entry.crm_name.clone(),
+        fixture.entry.crm_ver.clone(),
+        fixture.entry.abi_hash.clone(),
+        fixture.entry.signature_hash.clone(),
+    )
+    .unwrap();
     let binding = bounded(client.acquire_route(&expected)).await.unwrap();
     let budget = fixture.state.forwarding.budget().clone();
     let upload = budget.try_reserve_memory(8).unwrap();

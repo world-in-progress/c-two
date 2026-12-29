@@ -44,7 +44,6 @@ fn definition(route_name: &str) -> ServiceDefinition {
     let release = release();
     ServiceDefinition::new(
         &release,
-        release.reference(),
         route_name,
         [
             MethodDefinition {

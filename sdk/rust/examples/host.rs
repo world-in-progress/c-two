@@ -37,7 +37,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let mut registration = host.register(ServiceDefinition::new(
         &release,
-        release.reference(),
         &route_name,
         [
             MethodDefinition {

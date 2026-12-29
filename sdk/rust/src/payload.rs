@@ -37,8 +37,8 @@ fn open_options_for_len(len: usize) -> OpenOptions {
 
 /// Open detached response bytes as a FastDB payload, moving a supplied `Vec`.
 ///
-/// Generated code remains responsible for selecting the exact adapter phase
-/// and checking the contract-owned expected specification digest.
+/// Generated code remains responsible for selecting the exact adapter phase;
+/// FastDB validates the expected specification when opening the payload.
 pub fn open_owned(spec: &CompiledSpec, bytes: impl Into<Vec<u8>>) -> Result<Payload, PayloadError> {
     let bytes = bytes.into();
     let options = open_options_for_len(bytes.len());

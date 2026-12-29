@@ -19,7 +19,8 @@ async fn main() {
     client.connect().await.unwrap();
     let expected = client
         .route_contract(&route_name)
-        .expect("registered route contract");
+        .expect("registered route contract")
+        .expect("valid registered route contract");
     let record = client
         .attest_route_for_registration(&expected)
         .await

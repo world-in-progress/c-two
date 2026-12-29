@@ -9,6 +9,8 @@ import io.ctwo.SubscribeOptions;
 import io.ctwo.Subscription;
 import io.ctwo.internal.ServiceCallbacks;
 import io.fastdb.payload.BuildPlan;
+import io.fastdb.payload.CompiledSpec;
+import io.fastdb.payload.OpenOptions;
 import io.fastdb.payload.Payload;
 import java.util.Map;
 import java.util.Objects;
@@ -19,9 +21,15 @@ public final class GeneratedContractSupport {
 
     public static ServiceDefinition service(ContractRelease release, String routeName,
             Map<GeneratedMethod, UnaryCodec> unary, Map<GeneratedMethod, StreamServiceHandler> streams) {
-        var callbacks = new ServiceCallbacks(unary, streams);
-        callbacks.verifyBindings(release.methods());
-        return new ServiceDefinition(release, routeName, callbacks);
+        return new ServiceDefinition(release, routeName, new ServiceCallbacks(unary, streams));
+    }
+
+    public static Payload decodePayload(CompiledSpec spec, byte[] data) {
+        OpenOptions options = OpenOptions.defaults();
+        if (data.length > options.maxTotalBytes()) {
+            options = options.withMaxTotalBytes(data.length);
+        }
+        return Payload.openCopy(spec, data, options);
     }
 
     public static Payload call(Client client, GeneratedMethod method, Payload input) {

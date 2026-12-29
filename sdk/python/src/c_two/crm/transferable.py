@@ -36,19 +36,18 @@ class HeldResult(Generic[R]):
     """A result whose local response copy must be released explicitly."""
 
     __slots__ = (
-        "_value", "_release_cb", "_invalidate_cb", "_released", "_buffer",
+        "_value", "_invalidate_cb", "_released", "_buffer",
         "_native_response", "_source_buffer", "_release_attempted", "_owner_exports",
     )
 
     def __init__(
         self,
         value: R,
-        release_cb: Callable[[], None] | None = None,
+        *,
         buffer: memoryview | None = None,
         invalidate_cb: Callable[[R], None] | None = None,
     ) -> None:
         self._value = value
-        self._release_cb = release_cb
         self._invalidate_cb = invalidate_cb
         self._buffer = buffer
         self._released = False
@@ -83,10 +82,8 @@ class HeldResult(Generic[R]):
 
     def _release_python_buffer(self) -> None:
         self._released = True
-        release_cb = self._release_cb
         invalidate_cb = self._invalidate_cb
         value = self._value
-        self._release_cb = None
         self._invalidate_cb = None
         self._value = None  # type: ignore[assignment]
 
@@ -114,14 +111,6 @@ class HeldResult(Generic[R]):
                     first_error = exc
                 else:
                     _attach_cleanup_error(first_error, exc)
-        try:
-            if release_cb is not None:
-                release_cb()
-        except BaseException as exc:
-            if first_error is None:
-                raise
-            _attach_cleanup_error(first_error, exc)
-
         if first_error is not None:
             try:
                 raise _client_output_error(first_error) from first_error
@@ -391,10 +380,10 @@ def _build_transfer_wrapper(
                 owner_exports = max(0, response.export_count - exports_before)
             if retained_owner:
                 if hasattr(response, "track_retained"):
-                    tracker = getattr(client, "local_copy_tracker", None)
+                    tracker = client.local_copy_tracker
                     if tracker is not None:
                         response.track_retained(
-                            tracker, getattr(client, "route_name", ""),
+                            tracker, client.route_name,
                             method_name, "client_response",
                         )
                 held = HeldResult(result, buffer=view, invalidate_cb=output_invalidate)
@@ -427,7 +416,8 @@ def _build_transfer_wrapper(
         return HeldResult(result) if _c2_buffer == "hold" else result
 
     def com_to_crm(*args, _c2_buffer=None, _c2_follow_budget=None, client=None, call_id=None):
-        prepared = None
+        from ..transport.client.proxy import CRMProxy, _LocalRouteClosed
+
         primary = None
         dispatched = False
 
@@ -438,19 +428,13 @@ def _build_transfer_wrapper(
         crm = args[0]
         if client is None:
             client = crm.client
-            if _c2_follow_budget is not None:
-                client = client.resolve_for_call(_c2_follow_budget)
-            else:
-                following = getattr(client, '_following_local', None)
-                if following is not None:
-                    target = following.target
-                    if target is not None:
-                        client = client.snapshot_followed_target(target)
+            if not isinstance(client, CRMProxy):
+                raise TypeError("CRM calls require a connected CRM instance")
+            client = client._target_for_dispatch(_c2_follow_budget)
         budget = _c2_follow_budget
 
         request = args[1:] if len(args) > 1 else None
-        if getattr(client, "supports_direct_call", False):
-            from ..transport.client.proxy import _LocalRouteClosed
+        if client.supports_direct_call:
             try:
                 direct_args = request or ()
                 if crm_scoped_input and direct_args:
@@ -485,13 +469,10 @@ def _build_transfer_wrapper(
         if call_id is not None:
             prepared = client._prepare_keyed_call(method_name, call_id)
         else:
-            prepare_call = getattr(client, "prepare_call", None)
-            if callable(prepare_call):
-                prepared = prepare_call(method_name)
+            prepared = client.prepare_call(method_name)
         try:
             if (
-                prepared is not None
-                and crm_scoped_input
+                crm_scoped_input
                 and request is not None
                 and len(request) == 1
             ):
@@ -510,20 +491,17 @@ def _build_transfer_wrapper(
             except BaseException as exc:
                 raise _client_input_error(exc) from exc
 
-            call_client = client if prepared is None else prepared
             dispatched = True
             release_view_in_native = (
-                crm_scoped_input
-                and isinstance(serialized_args, memoryview)
-                and getattr(call_client, "_supports_release_input", False)
+                crm_scoped_input and isinstance(serialized_args, memoryview)
             )
             try:
                 if release_view_in_native:
-                    response = call_client.call(
+                    response = prepared.call(
                         method_name, serialized_args, release_input=True,
                     )
                 else:
-                    response = call_client.call(method_name, serialized_args)
+                    response = prepared.call(method_name, serialized_args)
             except error.CCBaseError:
                 raise
             except Exception as exc:
@@ -540,8 +518,7 @@ def _build_transfer_wrapper(
             raise
         finally:
             try:
-                if prepared is not None:
-                    _close_prepared_handle(prepared, primary, dispatched)
+                _close_prepared_handle(prepared, primary, dispatched)
             finally:
                 del primary
 

@@ -11,7 +11,7 @@ import io.ctwo.ServerStream;
 import io.ctwo.SubscribeOptions;
 import io.ctwo.TopicStart;
 import io.ctwo.generated.test.java.AcceptanceContract;
-import io.ctwo.internal.NativeCalls;
+import io.ctwo.internal.NativeTestProbes;
 import io.fastdb.payload.BuildPlan;
 import io.fastdb.payload.BuildPolicy;
 import io.fastdb.payload.Builder;
@@ -101,11 +101,11 @@ public final class GeneratedJavaIpc {
                 timed.method_0_ping();
                 check(pings.get() == 1, "void unary");
 
-                long[] before = NativeCalls.directSlabCounts();
+                long[] before = NativeTestProbes.directSlabCounts();
                 try (Payload result = timed.method_1_echo(direct)) {
                     checkBytes(result, large);
                 }
-                long[] after = NativeCalls.directSlabCounts();
+                long[] after = NativeTestProbes.directSlabCounts();
                 check(after[0] == before[0] + 1 && after[1] == before[1] + 1 && echoes.get() == 0,
                         "direct request and response slabs");
 
@@ -139,7 +139,7 @@ public final class GeneratedJavaIpc {
                     try (var held = state.nextDeliveryHeld().value()) {
                         checkBytes(held.value(), large);
                     }
-                    check(NativeCalls.directSlabCounts()[2] == after[2] + 1, "direct topic slab");
+                    check(NativeTestProbes.directSlabCounts()[2] == after[2] + 1, "direct topic slab");
                 }
                 try (Payload decoded = AcceptanceContract.decode_method_1_echo_input(
                         AcceptanceContract.encode_method_1_echo_input(keyedInput))) {

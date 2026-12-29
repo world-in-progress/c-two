@@ -366,13 +366,13 @@ pub(crate) struct PendingRouteInfo {
 impl PendingRouteInfo {
     fn into_attestation(self) -> PendingRouteAttestation {
         PendingRouteAttestation {
-            route_name: self.contract.route_name,
+            route_name: self.contract.route_name().to_owned(),
             route_uid: self.route_uid,
-            crm_ns: self.contract.crm_ns,
-            crm_name: self.contract.crm_name,
-            crm_ver: self.contract.crm_ver,
-            abi_hash: self.contract.abi_hash,
-            signature_hash: self.contract.signature_hash,
+            crm_ns: self.contract.crm_ns().to_owned(),
+            crm_name: self.contract.crm_name().to_owned(),
+            crm_ver: self.contract.crm_ver().to_owned(),
+            abi_hash: self.contract.abi_hash().to_owned(),
+            signature_hash: self.contract.signature_hash().to_owned(),
             method_names: self.method_names,
             max_payload_size: self.max_payload_size,
         }
@@ -910,7 +910,7 @@ impl Server {
         &self,
         route: BuiltRoute,
     ) -> Result<PendingRouteReservation, ServerError> {
-        let route = route.into_route();
+        let (route, contract) = route.into_parts();
         let route_name = route.name.clone();
         let _guard = self.route_registration.lock().await;
         let dispatcher = self.dispatcher.read();
@@ -958,14 +958,7 @@ impl Server {
             PendingRouteInfo {
                 registration_token: registration_token.clone(),
                 route_uid: route.route_uid.clone(),
-                contract: c2_contract::ExpectedRouteContract {
-                    route_name: route_name.clone(),
-                    crm_ns: route.crm_ns.clone(),
-                    crm_name: route.crm_name.clone(),
-                    crm_ver: route.crm_ver.clone(),
-                    abi_hash: route.abi_hash.clone(),
-                    signature_hash: route.signature_hash.clone(),
-                },
+                contract,
                 method_names: route.method_names.clone(),
                 max_payload_size: self.config.max_payload_size,
             },

@@ -1,4 +1,4 @@
-//! Compile only: a peer free must not bypass a genuine owner's live borrow.
+//! Compile only: the production pool has no raw free by coordinates.
 #![forbid(unsafe_code)]
 use c2_mem::{MemHandle, MemPool, PoolAllocation};
 

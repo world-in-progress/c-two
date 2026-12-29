@@ -54,7 +54,6 @@ impl Fixture {
         .unwrap();
         let definition = ServiceDefinition::new(
             &release,
-            release.reference(),
             "idle",
             [
                 MethodDefinition {

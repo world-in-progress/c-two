@@ -25,14 +25,15 @@ const DESCRIPTOR: &[u8] =
 
 fn expected_contract() -> ExpectedRouteContract {
     let descriptor = ValidatedContractDescriptor::from_json(DESCRIPTOR).unwrap();
-    ExpectedRouteContract {
-        route_name: "portable".into(),
-        crm_ns: descriptor.crm_namespace().into(),
-        crm_name: descriptor.crm_name().into(),
-        crm_ver: descriptor.crm_version().into(),
-        abi_hash: descriptor.abi_hash().into(),
-        signature_hash: descriptor.signature_hash().into(),
-    }
+    ExpectedRouteContract::new(
+        "portable",
+        descriptor.crm_namespace(),
+        descriptor.crm_name(),
+        descriptor.crm_version(),
+        descriptor.abi_hash(),
+        descriptor.signature_hash(),
+    )
+    .unwrap()
 }
 
 #[derive(Default)]

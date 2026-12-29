@@ -727,10 +727,9 @@ class TestNaturalTopicMembers:
         subscription.close(timeout=5.0)
 
     def test_server_side_topic_member_has_no_call_surface(self):
-        from c_two.transport.server.native import NativeServerBridge
-
-        bridge = NativeServerBridge(_DummySession())
-        instance = bridge._create_crm_instance(Telemetry, TelemetryImpl())
+        instance = Telemetry()
+        instance.resource = TelemetryImpl()
+        instance.direction = '<-'
         with pytest.raises(TypeError, match='no resource-side call surface'):
             instance.state()
 
@@ -775,10 +774,3 @@ class TestNaturalTopicMembers:
         assert second.publisher('field').publish([3]) == 2
         assert next(following).value == [3]
         following.close(timeout=5.0)
-
-
-class _DummySession:
-    """Minimal RuntimeSession stand-in for bridge instance creation."""
-
-    def __getattr__(self, name):
-        raise AssertionError(f'unexpected RuntimeSession use: {name}')

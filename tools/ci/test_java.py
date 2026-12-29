@@ -127,12 +127,12 @@ def verify_jars():
     return str(main)
 
 
-def compile_java(javac, binding, fixture, classes, classpath, log, env, timeout):
+def compile_java(javac, binding, fixture, classes, classpath, log, env, timeout, *test_sources):
     classes.mkdir()
     sources = sorted((binding / "java/src/main/java").rglob("*.java"))
     require(sources, "Java codegen produced no sources")
     run([javac, "--release", "17", "-encoding", "UTF-8", "-Xlint:all", "-Werror",
-         "-cp", classpath, "-d", str(classes), *map(str, sources), str(fixture)],
+         "-cp", classpath, "-d", str(classes), *map(str, sources), str(fixture), *map(str, test_sources)],
         log, env, timeout)
     return [*java_flags(env), "-cp", os.pathsep.join((str(classes), classpath)), fixture.stem]
 
@@ -258,8 +258,10 @@ def validate(args, output, work, env, receipt):
     mvn = os.path.abspath(mvn)
     javac = executable("javac", env.get("JAVA_HOME"))
     native = ["--locked", "--manifest-path", str(SDK / "native/Cargo.toml")]
-    run(["cargo", "test", *native], output / "java-native-test.log", env, timeout)
-    run(["cargo", "build", "--release", *native], output / "java-native-build.log", env, timeout)
+    run(["cargo", "check", *native], output / "java-native-default-check.log", env, timeout)
+    test_native = [*native, "--features", "test-support"]
+    run(["cargo", "test", *test_native], output / "java-native-test.log", env, timeout)
+    run(["cargo", "build", "--release", *test_native], output / "java-native-build.log", env, timeout)
     log = output / "java-native-dependency-tree.log"
     run(["cargo", "tree", *native, "-e", "normal"], log, env, timeout)
     tree = log.read_text(encoding="utf-8", errors="replace")
@@ -288,7 +290,8 @@ def validate(args, output, work, env, receipt):
         output / "acceptance-release-ref.log", env, timeout)
     acceptance = compile_java(javac, binding, ROOT / "cli/tests/fixtures/GeneratedJavaIpc.java",
                               work / "acceptance-classes", classpath,
-                              output / "acceptance-javac.log", env, timeout)
+                              output / "acceptance-javac.log", env, timeout,
+                              SDK / "src/test/java/io/ctwo/internal/NativeTestProbes.java")
     run([*acceptance, str(reference)], output / "generated-java-ipc.log", env, timeout)
     receipt["generated_java_ipc"] = "passed"
 
@@ -306,7 +309,8 @@ def validate(args, output, work, env, receipt):
     receipt["contract"]["python_java_artifacts_identical"] = True
 
     java = compile_java(javac, bindings["java"], FIXTURES / "InteropPeer.java",
-                        work / "interop-classes", classpath, output / "interop-javac.log", env, timeout)
+                        work / "interop-classes", classpath, output / "interop-javac.log", env, timeout,
+                        SDK / "src/test/java/io/ctwo/internal/NativeTestProbes.java")
     rust, env = build_rust_peer(work, output, env, timeout)
     peers = {"java": java, "python": py_peer, "rust": rust}
     for host, client in DIRECTIONS:

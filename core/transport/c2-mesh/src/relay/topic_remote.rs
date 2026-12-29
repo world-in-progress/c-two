@@ -545,7 +545,7 @@ pub(crate) async fn open_remote_upstream(
         origin_request(
             Method::POST,
             TOPIC_SUBSCRIBE_PATH,
-            &[("route", &expected.route_name), ("topic", topic_name)],
+            &[("route", expected.route_name()), ("topic", topic_name)],
         )
         .header(header::ACCEPT, c2_http::topic_wire::MEDIA_TYPE)
         .header("x-c2-topic-start", "latest")
@@ -809,7 +809,10 @@ impl RemoteConfirm {
             origin_request(
                 Method::POST,
                 TOPIC_CONFIRM_PATH,
-                &[("route", &self.expected.route_name), ("topic", &self.topic)],
+                &[
+                    ("route", &self.expected.route_name()),
+                    ("topic", &self.topic),
+                ],
             )
             .header(header::ACCEPT, "application/json")
             .header(EXPECTED_REGISTRATION_HEADER, &self.registration)
@@ -895,14 +898,15 @@ mod tests {
     }
 
     fn expected_contract() -> c2_contract::ExpectedRouteContract {
-        c2_contract::ExpectedRouteContract {
-            route_name: "grid".into(),
-            crm_ns: "test.echo".into(),
-            crm_name: "Echo".into(),
-            crm_ver: "0.1.0".into(),
-            abi_hash: "a".repeat(64),
-            signature_hash: "b".repeat(64),
-        }
+        c2_contract::ExpectedRouteContract::new(
+            "grid",
+            "test.echo",
+            "Echo",
+            "0.1.0",
+            "a".repeat(64),
+            "b".repeat(64),
+        )
+        .unwrap()
     }
 
     /// Drain one empty-bodied HTTP request up to its header terminator.

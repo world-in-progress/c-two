@@ -176,9 +176,7 @@ fn rust_generation_is_transport_neutral_for_no_payload_record_and_object_graph_c
     for phase in [
         "ClientInputSerializing",
         "ClientOutputFromBuffer",
-        "ClientOutputDeserializing",
         "ResourceInputFromBuffer",
-        "ResourceInputDeserializing",
         "ResourceFunctionExecuting",
         "ResourceOutputSerializing",
     ] {

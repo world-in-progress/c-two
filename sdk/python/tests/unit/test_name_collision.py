@@ -17,7 +17,7 @@ import c_two as cc
 from c_two.transport import ConcurrencyConfig
 from c_two.transport.registry import _get_default_runtime, _reset_default_runtime
 from c_two.transport.server.native import CRMSlot, NativeServerBridge
-from c_two.transport.wire import MethodTable
+from c_two.crm.contract import CRMContract
 
 from tests.fixtures.ihello import Hello
 from tests.fixtures.hello import HelloImpl
@@ -113,23 +113,13 @@ class TestServerNameCollision:
             def cleanup(self) -> None:
                 events.append('crm_shutdown')
 
-        class FakeCRM:
-            resource = FakeResource()
-
         bridge = object.__new__(NativeServerBridge)
         bridge._slots = {  # noqa: SLF001
             'grid': CRMSlot(
                 name='grid',
-                crm_instance=FakeCRM(),
                 direct_instance=FakeResource(),
-                crm_ns='test.grid',
-                crm_name='Grid',
-                crm_ver='0.1.0',
-                abi_hash=ABI_HASH,
-                signature_hash=SIG_HASH,
-                method_table=MethodTable(),
+                contract=CRMContract('test.grid', 'Grid', '0.1.0', ABI_HASH, SIG_HASH),
                 scheduler=FakeScheduler(),
-                methods=[],
                 shutdown_method='cleanup',
             ),
         }
@@ -170,23 +160,13 @@ class TestServerNameCollision:
             def cleanup(self) -> None:
                 events.append('crm_shutdown')
 
-        class FakeCRM:
-            resource = FakeResource()
-
         bridge = object.__new__(NativeServerBridge)
         bridge._slots = {  # noqa: SLF001
             'grid': CRMSlot(
                 name='grid',
-                crm_instance=FakeCRM(),
                 direct_instance=FakeResource(),
-                crm_ns='test.grid',
-                crm_name='Grid',
-                crm_ver='0.1.0',
-                abi_hash=ABI_HASH,
-                signature_hash=SIG_HASH,
-                method_table=MethodTable(),
+                contract=CRMContract('test.grid', 'Grid', '0.1.0', ABI_HASH, SIG_HASH),
                 scheduler=FakeScheduler(),
-                methods=[],
                 shutdown_method='cleanup',
             ),
         }
@@ -244,23 +224,13 @@ class TestServerNameCollision:
             def cleanup(self) -> None:
                 events.append('crm_shutdown')
 
-        class FakeCRM:
-            resource = FakeResource()
-
         bridge = object.__new__(NativeServerBridge)
         bridge._slots = {  # noqa: SLF001
             'grid': CRMSlot(
                 name='grid',
-                crm_instance=FakeCRM(),
                 direct_instance=FakeResource(),
-                crm_ns='test.grid',
-                crm_name='Grid',
-                crm_ver='0.1.0',
-                abi_hash=ABI_HASH,
-                signature_hash=SIG_HASH,
-                method_table=MethodTable(),
+                contract=CRMContract('test.grid', 'Grid', '0.1.0', ABI_HASH, SIG_HASH),
                 scheduler=FakeScheduler(),
-                methods=[],
                 shutdown_method='cleanup',
             ),
         }
@@ -318,23 +288,13 @@ class TestServerNameCollision:
             def cleanup(self) -> None:
                 events.append('crm_shutdown')
 
-        class FakeCRM:
-            resource = FakeResource()
-
         bridge = object.__new__(NativeServerBridge)
         bridge._slots = {  # noqa: SLF001
             'grid': CRMSlot(
                 name='grid',
-                crm_instance=FakeCRM(),
                 direct_instance=FakeResource(),
-                crm_ns='test.grid',
-                crm_name='Grid',
-                crm_ver='0.1.0',
-                abi_hash=ABI_HASH,
-                signature_hash=SIG_HASH,
-                method_table=MethodTable(),
+                contract=CRMContract('test.grid', 'Grid', '0.1.0', ABI_HASH, SIG_HASH),
                 scheduler=FakeScheduler(),
-                methods=[],
                 shutdown_method='cleanup',
             ),
         }
@@ -383,23 +343,13 @@ class TestServerNameCollision:
             def cleanup(self) -> None:
                 events.append('crm_shutdown')
 
-        class FakeCRM:
-            resource = FakeResource()
-
         bridge = object.__new__(NativeServerBridge)
         bridge._slots = {  # noqa: SLF001
             'grid': CRMSlot(
                 name='grid',
-                crm_instance=FakeCRM(),
                 direct_instance=FakeResource(),
-                crm_ns='test.grid',
-                crm_name='Grid',
-                crm_ver='0.1.0',
-                abi_hash=ABI_HASH,
-                signature_hash=SIG_HASH,
-                method_table=MethodTable(),
+                contract=CRMContract('test.grid', 'Grid', '0.1.0', ABI_HASH, SIG_HASH),
                 scheduler=FakeScheduler(),
-                methods=[],
                 shutdown_method='cleanup',
             ),
         }
@@ -487,23 +437,13 @@ class TestServerNameCollision:
             def cleanup(self) -> None:
                 events.append('crm_shutdown')
 
-        class FakeCRM:
-            resource = FakeResource()
-
         bridge = object.__new__(NativeServerBridge)
         bridge._slots = {  # noqa: SLF001
             'grid': CRMSlot(
                 name='grid',
-                crm_instance=FakeCRM(),
                 direct_instance=FakeResource(),
-                crm_ns='test.grid',
-                crm_name='Grid',
-                crm_ver='0.1.0',
-                abi_hash=ABI_HASH,
-                signature_hash=SIG_HASH,
-                method_table=MethodTable(),
+                contract=CRMContract('test.grid', 'Grid', '0.1.0', ABI_HASH, SIG_HASH),
                 scheduler=FakeScheduler(),
-                methods=[],
                 shutdown_method='cleanup',
             ),
         }
@@ -514,7 +454,7 @@ class TestServerNameCollision:
         assert events == ['native_shutdown']
         assert bridge.names == ['grid']
 
-    def test_register_rolls_back_python_slot_when_rust_registration_fails(self, monkeypatch):
+    def test_register_rolls_back_python_slot_when_rust_registration_fails(self):
         events: list[str] = []
 
         class FakeRustServer:
@@ -551,24 +491,8 @@ class TestServerNameCollision:
         class FakeCRM:
             pass
 
-        bridge = object.__new__(NativeServerBridge)
-        bridge._slots = {}  # noqa: SLF001
-        bridge._slots_lock = __import__('threading').Lock()  # noqa: SLF001
-        def fake_create(_crm_class, crm_instance):
-            return crm_instance
-
-        def fake_discover(_crm_class):
-            return []
-
-        def fake_make_dispatcher(route_name, slot):  # noqa: ARG001
-            return lambda *_args, **_kwargs: None
-
-        bridge._create_crm_instance = fake_create  # noqa: SLF001
-        bridge._discover_methods = fake_discover  # noqa: SLF001
-        bridge._make_dispatcher = fake_make_dispatcher  # noqa: SLF001
-
+        bridge = NativeServerBridge(FakeRuntimeSession(), local_copy_tracker=object())
         with pytest.raises(RuntimeError, match='boom'):
-            bridge._runtime_session = FakeRuntimeSession()  # noqa: SLF001
             bridge.register_crm(FakeCRM, FakeCRM(), concurrency=ConcurrencyConfig(max_workers=1), name='grid')
 
         assert events == ['native_register:read_parallel:None:1:unit.name_collision:FakeCRM:0.1.0']

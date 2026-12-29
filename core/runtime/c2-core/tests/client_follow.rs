@@ -75,7 +75,6 @@ fn definition_with_service(service: Arc<dyn EncodedService>) -> ServiceDefinitio
     let release = ContractRelease::from_descriptor_json(DESCRIPTOR).unwrap();
     ServiceDefinition::new(
         &release,
-        release.reference(),
         "follow",
         [
             MethodDefinition {
@@ -344,12 +343,12 @@ fn malformed_response_frame_does_not_reacquire_a_protocol_failed_connection() {
                 let (header, _) = read_peer_frame(&mut stream).await;
                 assert!(header.is_handshake());
                 let route = RouteInfo {
-                    name: expected.route_name.clone(),
-                    crm_ns: expected.crm_ns.clone(),
-                    crm_name: expected.crm_name.clone(),
-                    crm_ver: expected.crm_ver.clone(),
-                    abi_hash: expected.abi_hash.clone(),
-                    signature_hash: expected.signature_hash.clone(),
+                    name: expected.route_name().to_owned(),
+                    crm_ns: expected.crm_ns().to_owned(),
+                    crm_name: expected.crm_name().to_owned(),
+                    crm_ver: expected.crm_ver().to_owned(),
+                    abi_hash: expected.abi_hash().to_owned(),
+                    signature_hash: expected.signature_hash().to_owned(),
                     max_payload_size: 1024,
                     methods: vec![
                         MethodEntry {
@@ -379,17 +378,17 @@ fn malformed_response_frame_does_not_reacquire_a_protocol_failed_connection() {
                 assert!(lookup.is_ctrl());
                 let response = RouteLookupResponse::Ready {
                     current: RouteRecordWire {
-                        route_name: expected.route_name.clone(),
+                        route_name: expected.route_name().to_owned(),
                         route_uid: "malformed-uid".into(),
                         owner_server_id: identity.server_id,
                         owner_server_instance_id: identity.server_instance_id,
                         contract: RouteContractWire {
-                            route_name: expected.route_name,
-                            crm_ns: expected.crm_ns,
-                            crm_name: expected.crm_name,
-                            crm_ver: expected.crm_ver,
-                            abi_hash: expected.abi_hash,
-                            signature_hash: expected.signature_hash,
+                            route_name: expected.route_name().to_owned(),
+                            crm_ns: expected.crm_ns().to_owned(),
+                            crm_name: expected.crm_name().to_owned(),
+                            crm_ver: expected.crm_ver().to_owned(),
+                            abi_hash: expected.abi_hash().to_owned(),
+                            signature_hash: expected.signature_hash().to_owned(),
                         },
                         methods: vec![
                             RouteMethodWire {

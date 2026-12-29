@@ -3,7 +3,30 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .methods import rpc_method_names
+from .meta import get_shutdown_method
+from .methods import _rpc_method_names
+from .topic import TopicInfo, topic_members
+
+
+@dataclass(frozen=True)
+class _CRMDefinition:
+    crm_class: type
+    identity: tuple[str, str, str]
+    methods: list[str]
+    shutdown_method: str | None
+    topics: dict[str, TopicInfo]
+
+    @classmethod
+    def from_class(
+        cls, crm_class: type, methods: list[str] | None = None,
+    ) -> _CRMDefinition:
+        identity = crm_contract_identity(crm_class)
+        shutdown_method = get_shutdown_method(crm_class)
+        return cls(
+            crm_class, identity,
+            _rpc_method_names(crm_class, shutdown_method) if methods is None else list(methods),
+            shutdown_method, topic_members(crm_class),
+        )
 
 
 @dataclass(frozen=True)
@@ -36,42 +59,8 @@ def crm_contract_identity(crm_class: type) -> tuple[str, str, str]:
     )
 
 
-def crm_contract_methods(crm_class: type) -> list[str]:
-    return rpc_method_names(crm_class)
-
-
 def crm_contract(crm_class: type) -> CRMContract:
-    crm_ns, crm_name, crm_ver = crm_contract_identity(crm_class)
-    methods = crm_contract_methods(crm_class)
-    abi_hash, signature_hash = crm_route_contract_hashes(
-        crm_ns,
-        crm_name,
-        crm_ver,
-        methods,
-        crm_class,
-    )
-    return CRMContract(
-        crm_ns=crm_ns,
-        crm_name=crm_name,
-        crm_ver=crm_ver,
-        abi_hash=abi_hash,
-        signature_hash=signature_hash,
-    )
+    from .descriptor import _build_contract_fingerprints
 
-
-def crm_route_contract_hashes(
-    crm_ns: str,
-    crm_name: str,
-    crm_ver: str,
-    methods: list[str],
-    crm_class: type,
-) -> tuple[str, str]:
-    actual_ns, actual_name, actual_ver = crm_contract_identity(crm_class)
-    if (crm_ns, crm_name, crm_ver) != (actual_ns, actual_name, actual_ver):
-        raise ValueError(
-            'CRM contract identity arguments do not match the CRM class.',
-        )
-
-    from .descriptor import build_contract_fingerprints
-
-    return build_contract_fingerprints(crm_class, methods)
+    definition = _CRMDefinition.from_class(crm_class)
+    return CRMContract(*definition.identity, *_build_contract_fingerprints(definition))

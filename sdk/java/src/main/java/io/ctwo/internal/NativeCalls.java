@@ -37,5 +37,4 @@ public final class NativeCalls {
     public static native long publisherHeadSeq(long publisher);
     public static native boolean publisherIsClosed(long publisher);
     static native long[] backing(long owner);
-    public static native long[] directSlabCounts();
 }

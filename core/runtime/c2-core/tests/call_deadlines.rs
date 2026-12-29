@@ -229,7 +229,6 @@ fn ipc_fixture(carrier: Carrier, client_memory: u64, server_memory: u64, slots: 
     let (entered_tx, entered) = mpsc::channel();
     let definition = ServiceDefinition::new(
         &release,
-        release.reference(),
         &route,
         [
             MethodDefinition {
@@ -885,17 +884,17 @@ async fn http_resolve(State(state): State<RefreshState>) -> Json<Vec<RelayRouteI
 
 fn http_route(expected: &c2_contract::ExpectedRouteContract, url: &str) -> RelayRouteInfo {
     RelayRouteInfo {
-        name: expected.route_name.clone(),
+        name: expected.route_name().to_owned(),
         relay_url: Some(url.into()),
         proxy_via_anchor: false,
         ipc_address: None,
         server_id: None,
         server_instance_id: None,
-        crm_ns: expected.crm_ns.clone(),
-        crm_name: expected.crm_name.clone(),
-        crm_ver: expected.crm_ver.clone(),
-        abi_hash: expected.abi_hash.clone(),
-        signature_hash: expected.signature_hash.clone(),
+        crm_ns: expected.crm_ns().to_owned(),
+        crm_name: expected.crm_name().to_owned(),
+        crm_ver: expected.crm_ver().to_owned(),
+        abi_hash: expected.abi_hash().to_owned(),
+        signature_hash: expected.signature_hash().to_owned(),
         max_payload_size: 1024 * 1024,
     }
 }

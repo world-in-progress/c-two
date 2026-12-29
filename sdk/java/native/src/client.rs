@@ -12,9 +12,9 @@ use jni::sys::{jboolean, jint, jlong, jlongArray, jobject};
 use crate::bridge::{
     Failure, adapter_error, call_options, class, error_object, get, put, put_arc, run, string,
 };
-use crate::payload::{
-    SlabPath, can_direct, direct, plan_size, put_response, record_slab, with_payload_bytes,
-};
+#[cfg(feature = "test-support")]
+use crate::payload::{SlabPath, record_slab};
+use crate::payload::{can_direct, direct, plan_size, put_response, with_payload_bytes};
 
 pub(crate) struct JavaClient {
     pub(crate) core: Client,
@@ -23,7 +23,7 @@ pub(crate) struct JavaClient {
 
 impl JavaClient {
     fn route_name(&self) -> &str {
-        &self.core.expected_route().route_name
+        self.core.expected_route().route_name()
     }
 
     fn receive<T>(&self, core: T, method: String) -> Receiver<T> {
@@ -77,6 +77,7 @@ fn encode_request(
                 direct(env, input, slab).map_err(|failure| serialization_error(env, failure))?
         {
             let encoded = prepared.encode_slab(slab)?;
+            #[cfg(feature = "test-support")]
             record_slab(SlabPath::Request);
             return Ok(encoded);
         }
@@ -484,6 +485,7 @@ pub extern "system" fn Java_io_ctwo_internal_NativeCalls_publish(
             && let Some(slab) = direct(env, &input, slab)?
         {
             let sequence = publisher.publish_slab(slab)?;
+            #[cfg(feature = "test-support")]
             record_slab(SlabPath::Publisher);
             return Ok(sequence as jlong);
         }

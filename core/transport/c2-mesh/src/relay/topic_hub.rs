@@ -2113,14 +2113,15 @@ async fn drive(
     };
     // OPEN follows a name rather than carrying a UID. Attest that the accepted
     // subscription belongs to the registration that keys this hub.
-    let attestation_expected = c2_contract::ExpectedRouteContract {
-        route_name: route.name.clone(),
-        crm_ns: route.crm_ns.clone(),
-        crm_name: route.crm_name.clone(),
-        crm_ver: route.crm_ver.clone(),
-        abi_hash: route.abi_hash.clone(),
-        signature_hash: route.signature_hash.clone(),
-    };
+    let attestation_expected = c2_contract::ExpectedRouteContract::new(
+        route.name.clone(),
+        route.crm_ns.clone(),
+        route.crm_name.clone(),
+        route.crm_ver.clone(),
+        route.abi_hash.clone(),
+        route.signature_hash.clone(),
+    )
+    .unwrap();
     let attestation = tokio::select! {
         biased;
         cause = wait_open_cancel(&upstream_wait, &shutdown) => {
@@ -2686,26 +2687,27 @@ mod tests {
     use std::time::Duration;
 
     fn remote_test_route(address: SocketAddr) -> (RouteEntry, ExpectedRouteContract) {
-        let expected = ExpectedRouteContract {
-            route_name: "grid".into(),
-            crm_ns: "test.echo".into(),
-            crm_name: "Echo".into(),
-            crm_ver: "0.1.0".into(),
-            abi_hash: TEST_ABI_HASH.into(),
-            signature_hash: TEST_SIGNATURE_HASH.into(),
-        };
+        let expected = ExpectedRouteContract::new(
+            "grid",
+            "test.echo",
+            "Echo",
+            "0.1.0",
+            TEST_ABI_HASH,
+            TEST_SIGNATURE_HASH,
+        )
+        .unwrap();
         let route = RouteEntry {
-            name: expected.route_name.clone(),
+            name: expected.route_name().to_owned(),
             relay_id: "origin".into(),
             address: PeerAddress::http(format!("http://{address}")),
             server_id: None,
             server_instance_id: None,
             ipc_address: None,
-            crm_ns: expected.crm_ns.clone(),
-            crm_name: expected.crm_name.clone(),
-            crm_ver: expected.crm_ver.clone(),
-            abi_hash: expected.abi_hash.clone(),
-            signature_hash: expected.signature_hash.clone(),
+            crm_ns: expected.crm_ns().to_owned(),
+            crm_name: expected.crm_name().to_owned(),
+            crm_ver: expected.crm_ver().to_owned(),
+            abi_hash: expected.abi_hash().to_owned(),
+            signature_hash: expected.signature_hash().to_owned(),
             max_payload_size: 1024,
             route_uid: None,
             locality: Locality::Peer,

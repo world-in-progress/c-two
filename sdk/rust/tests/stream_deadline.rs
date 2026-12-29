@@ -77,7 +77,6 @@ fn typed_item_decoder_does_not_escape_the_original_iteration_deadline() {
         .register(
             ServiceDefinition::new_stream(
                 &release,
-                release.reference(),
                 route,
                 [
                     MethodDefinition {
@@ -220,7 +219,6 @@ fn call_context_carries_metadata_and_extension_through_stream_callbacks() {
         .register(
             ServiceDefinition::new_stream(
                 &release,
-                release.reference(),
                 "stream-context",
                 methods,
                 Arc::new(StreamResource(send)),

@@ -92,7 +92,6 @@ fn concurrent_explicit_relay_subscribers_share_one_upstream_and_detach() {
         .register(
             ServiceDefinition::new(
                 &contract,
-                contract.reference(),
                 "topic-route",
                 [
                     MethodDefinition {
@@ -220,7 +219,6 @@ impl Fixture {
             .register(
                 ServiceDefinition::new(
                     &contract,
-                    contract.reference(),
                     "topic-route",
                     [
                         MethodDefinition {
@@ -391,8 +389,8 @@ fn relay_shutdown_drains_host_before_an_unevicted_stopped_reader_resumes() {
     let expected = release().expected_route("topic-route").unwrap();
     write!(slow,
         "POST /_c2/topics/subscribe?route=topic-route&topic=state HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: {}\r\nx-c2-topic-start: latest\r\nx-c2-topic-on-lag: skip\r\nx-c2-expected-crm-ns: {}\r\nx-c2-expected-crm-name: {}\r\nx-c2-expected-crm-ver: {}\r\nx-c2-expected-abi-hash: {}\r\nx-c2-expected-signature-hash: {}\r\nContent-Length: 0\r\n\r\n",
-        fixture.relay.local_addr(), c2_http::topic_wire::MEDIA_TYPE, expected.crm_ns,
-        expected.crm_name, expected.crm_ver, expected.abi_hash, expected.signature_hash
+        fixture.relay.local_addr(), c2_http::topic_wire::MEDIA_TYPE, expected.crm_ns(),
+        expected.crm_name(), expected.crm_ver(), expected.abi_hash(), expected.signature_hash()
     ).unwrap();
     let mut headers = Vec::new();
     while !headers.ends_with(b"\r\n\r\n") {
@@ -556,11 +554,11 @@ fn stopped_tcp_reader_does_not_block_a_fast_subscriber_under_pressure() {
         "POST /_c2/topics/subscribe?route=topic-route&topic=state HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: {}\r\nx-c2-topic-start: latest\r\nx-c2-topic-on-lag: skip\r\nx-c2-expected-crm-ns: {}\r\nx-c2-expected-crm-name: {}\r\nx-c2-expected-crm-ver: {}\r\nx-c2-expected-abi-hash: {}\r\nx-c2-expected-signature-hash: {}\r\nContent-Length: 0\r\n\r\n",
         fixture.relay.local_addr(),
         c2_http::topic_wire::MEDIA_TYPE,
-        expected.crm_ns,
-        expected.crm_name,
-        expected.crm_ver,
-        expected.abi_hash,
-        expected.signature_hash
+        expected.crm_ns(),
+        expected.crm_name(),
+        expected.crm_ver(),
+        expected.abi_hash(),
+        expected.signature_hash()
     );
     slow.write_all(request.as_bytes()).unwrap();
     let mut headers = Vec::new();
@@ -698,8 +696,8 @@ fn stopped_tcp_reader_does_not_block_fast_subscriber_with_narrow_budget_headroom
     let expected = release().expected_route("topic-route").unwrap();
     write!(slow,
         "POST /_c2/topics/subscribe?route=topic-route&topic=state HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: {}\r\nx-c2-topic-start: latest\r\nx-c2-topic-on-lag: skip\r\nx-c2-expected-crm-ns: {}\r\nx-c2-expected-crm-name: {}\r\nx-c2-expected-crm-ver: {}\r\nx-c2-expected-abi-hash: {}\r\nx-c2-expected-signature-hash: {}\r\nContent-Length: 0\r\n\r\n",
-        fixture.relay.local_addr(), c2_http::topic_wire::MEDIA_TYPE, expected.crm_ns,
-        expected.crm_name, expected.crm_ver, expected.abi_hash, expected.signature_hash
+        fixture.relay.local_addr(), c2_http::topic_wire::MEDIA_TYPE, expected.crm_ns(),
+        expected.crm_name(), expected.crm_ver(), expected.abi_hash(), expected.signature_hash()
     ).unwrap();
     let mut headers = Vec::new();
     while !headers.ends_with(b"\r\n\r\n") {
@@ -1029,7 +1027,6 @@ fn replacement_registration_gets_a_fresh_hub_and_sequence() {
         .register(
             ServiceDefinition::new(
                 &contract,
-                contract.reference(),
                 "topic-route",
                 [
                     MethodDefinition {
@@ -1237,11 +1234,11 @@ fn edge_request(relay: &RelayServer, method: &str, path: &str) -> http::request:
     http::Request::builder()
         .method(method)
         .uri(format!("{}{path}", relay.advertise_url()))
-        .header("x-c2-expected-crm-ns", expected.crm_ns)
-        .header("x-c2-expected-crm-name", expected.crm_name)
-        .header("x-c2-expected-crm-ver", expected.crm_ver)
-        .header("x-c2-expected-abi-hash", expected.abi_hash)
-        .header("x-c2-expected-signature-hash", expected.signature_hash)
+        .header("x-c2-expected-crm-ns", expected.crm_ns())
+        .header("x-c2-expected-crm-name", expected.crm_name())
+        .header("x-c2-expected-crm-ver", expected.crm_ver())
+        .header("x-c2-expected-abi-hash", expected.abi_hash())
+        .header("x-c2-expected-signature-hash", expected.signature_hash())
 }
 
 const EDGE_TOPIC_SUBSCRIBE: &str = "/_c2/topics/subscribe?route=topic-route&topic=state";

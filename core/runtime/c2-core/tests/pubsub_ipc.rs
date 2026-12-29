@@ -194,7 +194,6 @@ fn topic_only_release(topic_names: &[&str]) -> ContractRelease {
 fn echo_def(release: &ContractRelease, route_name: &str) -> ServiceDefinition {
     ServiceDefinition::new(
         release,
-        release.reference(),
         route_name,
         [
             MethodDefinition {
@@ -735,16 +734,10 @@ fn mixed_unary_server_stream_and_subscription_multiplexed_on_one_connection() {
         });
     let reg = host
         .register(
-            ServiceDefinition::new_stream(
-                &release,
-                release.reference(),
-                "mixed",
-                methods,
-                Arc::new(MixedStreamService),
-            )
-            .unwrap()
-            .with_topic_capacity("events", 4)
-            .unwrap(),
+            ServiceDefinition::new_stream(&release, "mixed", methods, Arc::new(MixedStreamService))
+                .unwrap()
+                .with_topic_capacity("events", 4)
+                .unwrap(),
         )
         .unwrap();
     let pub_events = reg.publisher("events").unwrap();
@@ -1037,7 +1030,6 @@ fn topic_only_contract_works_end_to_end_over_ipc() {
     let release = topic_only_release(&["telemetry"]);
     let def = ServiceDefinition::new(
         &release,
-        release.reference(),
         "sensor",
         std::iter::empty(),
         Arc::new(EchoService),
@@ -1227,12 +1219,12 @@ async fn topic_peer_on(
 
     let route = release.expected_route("sim").unwrap();
     let identity = RouteCallIdentity {
-        route_name: route.route_name,
-        crm_ns: route.crm_ns,
-        crm_name: route.crm_name,
-        crm_ver: route.crm_ver,
-        abi_hash: route.abi_hash,
-        signature_hash: route.signature_hash,
+        route_name: route.route_name().to_owned(),
+        crm_ns: route.crm_ns().to_owned(),
+        crm_name: route.crm_name().to_owned(),
+        crm_ver: route.crm_ver().to_owned(),
+        abi_hash: route.abi_hash().to_owned(),
+        signature_hash: route.signature_hash().to_owned(),
     };
     let open = rpc::encode_open_subscribe_frame(
         1,

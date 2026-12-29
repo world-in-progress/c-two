@@ -554,7 +554,10 @@ impl SyncClient {
     }
 
     /// CRM tag advertised by a route, if present.
-    pub fn route_contract(&self, route_name: &str) -> Option<c2_contract::ExpectedRouteContract> {
+    pub fn route_contract(
+        &self,
+        route_name: &str,
+    ) -> Option<Result<c2_contract::ExpectedRouteContract, c2_contract::ContractError>> {
         if is_forked_child() {
             return None;
         }

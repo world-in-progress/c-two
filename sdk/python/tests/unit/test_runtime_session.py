@@ -351,7 +351,7 @@ def test_failed_first_route_registration_clears_native_identity(monkeypatch) -> 
         raise RuntimeError('synthetic register failure')
 
     cc.shutdown()
-    monkeypatch.setattr(NativeServerBridge, 'register_crm', fail_register)
+    monkeypatch.setattr(NativeServerBridge, '_register_crm', fail_register)
     try:
         with pytest.raises(RuntimeError, match='synthetic register failure'):
             cc.register(FailingRegisterCRM, FailingRegisterImpl(), name='fail-register')
@@ -452,22 +452,22 @@ def test_failed_native_registration_leaves_existing_route_usable(monkeypatch) ->
         def ping(self) -> str:
             return self.value
 
-    original_register = NativeServerBridge.register_crm
+    original_register = NativeServerBridge._register_crm
 
-    def fail_bad_route(self, crm_class, crm_instance, concurrency=None, *, name=None, **kwargs):  # noqa: ANN001
+    def fail_bad_route(self, definition, resource, concurrency, *, name, **kwargs):  # noqa: ANN001
         if name == 'bad':
             raise RuntimeError('synthetic native register failure')
         return original_register(
             self,
-            crm_class,
-            crm_instance,
+            definition,
+            resource,
             concurrency,
             name=name,
             **kwargs,
         )
 
     cc.shutdown()
-    monkeypatch.setattr(NativeServerBridge, 'register_crm', fail_bad_route)
+    monkeypatch.setattr(NativeServerBridge, '_register_crm', fail_bad_route)
     try:
         cc.register(Phase3CRM, Phase3Impl('good'), name='good')
         with pytest.raises(RuntimeError, match='synthetic native register failure'):
@@ -505,7 +505,7 @@ def test_failed_native_registration_leaves_no_route_or_identity(monkeypatch) -> 
         raise RuntimeError('synthetic native register failure')
 
     cc.shutdown()
-    monkeypatch.setattr(NativeServerBridge, 'register_crm', fail_register)
+    monkeypatch.setattr(NativeServerBridge, '_register_crm', fail_register)
     try:
         with pytest.raises(RuntimeError, match='synthetic native register failure'):
             cc.register(Phase3FirstCRM, Phase3FirstImpl(), name='first')

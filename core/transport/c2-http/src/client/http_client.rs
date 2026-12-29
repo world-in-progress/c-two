@@ -232,7 +232,7 @@ impl HttpClient {
         let mut request = self.data_client.post(format!(
             "{}{path}?route={}&method={}",
             self.base_url,
-            encode_segment(&expected.route_name),
+            encode_segment(expected.route_name()),
             encode_segment(method_name)
         ));
         if let Some(id) = call_id {
@@ -282,7 +282,7 @@ impl HttpClient {
         let url = format!(
             "{}{OUTCOME_PATH}?route={}",
             self.base_url,
-            encode_segment(&expected.route_name)
+            encode_segment(expected.route_name())
         );
         let request = self.control_client.get(url).header(CALL_ID_HEADER, call_id);
         let response = add_expected_contract_headers(add_metadata(request, metadata), expected)
@@ -334,7 +334,7 @@ impl HttpClient {
         let url = format!(
             "{}{CALL_PATH}?route={}&method={}",
             self.base_url,
-            encode_segment(&expected.route_name),
+            encode_segment(expected.route_name()),
             encode_segment(method_name),
         );
         let length = data.len();
@@ -419,7 +419,7 @@ impl HttpClient {
         let url = format!(
             "{}{TOPIC_SUBSCRIBE_PATH}?route={}&topic={}",
             self.base_url,
-            encode_segment(&expected.route_name),
+            encode_segment(expected.route_name()),
             encode_segment(topic_name)
         );
         let request = self
@@ -523,8 +523,8 @@ impl HttpClient {
         deadline: ConnectDeadline,
     ) -> Result<(), HttpError> {
         c2_config::ensure_owner_process()?;
-        let route = encode_segment(&expected.route_name);
-        let url = if matches!(expected.route_name.as_str(), "." | "..") {
+        let route = encode_segment(expected.route_name());
+        let url = if matches!(expected.route_name(), "." | "..") {
             format!("{}/_probe?route={route}", self.base_url)
         } else {
             format!("{}/_probe/{route}", self.base_url)
@@ -569,11 +569,11 @@ pub(crate) fn add_expected_contract_headers(
     expected: &ExpectedRouteContract,
 ) -> reqwest::RequestBuilder {
     request
-        .header(EXPECTED_CRM_NS_HEADER, &expected.crm_ns)
-        .header(EXPECTED_CRM_NAME_HEADER, &expected.crm_name)
-        .header(EXPECTED_CRM_VER_HEADER, &expected.crm_ver)
-        .header(EXPECTED_ABI_HASH_HEADER, &expected.abi_hash)
-        .header(EXPECTED_SIGNATURE_HASH_HEADER, &expected.signature_hash)
+        .header(EXPECTED_CRM_NS_HEADER, expected.crm_ns())
+        .header(EXPECTED_CRM_NAME_HEADER, expected.crm_name())
+        .header(EXPECTED_CRM_VER_HEADER, expected.crm_ver())
+        .header(EXPECTED_ABI_HASH_HEADER, expected.abi_hash())
+        .header(EXPECTED_SIGNATURE_HASH_HEADER, expected.signature_hash())
 }
 
 #[cfg(test)]
@@ -631,14 +631,15 @@ mod tests {
     #[tokio::test]
     async fn prepared_owned_body_guard_returns_intact_local_error_before_network() {
         let client = HttpClient::new("http://127.0.0.1:9", 100, &Default::default()).unwrap();
-        let expected = ExpectedRouteContract {
-            route_name: "grid".into(),
-            crm_ns: "test.grid".into(),
-            crm_name: "Grid".into(),
-            crm_ver: "0.1.0".into(),
-            abi_hash: "a".repeat(64),
-            signature_hash: "b".repeat(64),
-        };
+        let expected = ExpectedRouteContract::new(
+            "grid",
+            "test.grid",
+            "Grid",
+            "0.1.0",
+            "a".repeat(64),
+            "b".repeat(64),
+        )
+        .unwrap();
         let owner = Arc::new(vec![1, 2, 3, 4, 5, 6, 7]);
         let weak = Arc::downgrade(&owner);
         let observe_body = weak.clone();

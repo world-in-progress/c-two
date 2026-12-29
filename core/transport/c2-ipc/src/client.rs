@@ -1762,12 +1762,12 @@ impl IpcClient {
 
     fn expected_contract_wire(expected: &c2_contract::ExpectedRouteContract) -> RouteContractWire {
         RouteContractWire {
-            route_name: expected.route_name.clone(),
-            crm_ns: expected.crm_ns.clone(),
-            crm_name: expected.crm_name.clone(),
-            crm_ver: expected.crm_ver.clone(),
-            abi_hash: expected.abi_hash.clone(),
-            signature_hash: expected.signature_hash.clone(),
+            route_name: expected.route_name().to_owned(),
+            crm_ns: expected.crm_ns().to_owned(),
+            crm_name: expected.crm_name().to_owned(),
+            crm_ver: expected.crm_ver().to_owned(),
+            abi_hash: expected.abi_hash().to_owned(),
+            signature_hash: expected.signature_hash().to_owned(),
         }
     }
 
@@ -3220,22 +3220,22 @@ impl IpcClient {
         table: &MethodTable,
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<(), IpcError> {
-        if table.crm_ns() == expected.crm_ns
-            && table.crm_name() == expected.crm_name
-            && table.crm_ver() == expected.crm_ver
-            && table.abi_hash() == expected.abi_hash
-            && table.signature_hash() == expected.signature_hash
+        if table.crm_ns() == expected.crm_ns()
+            && table.crm_name() == expected.crm_name()
+            && table.crm_ver() == expected.crm_ver()
+            && table.abi_hash() == expected.abi_hash()
+            && table.signature_hash() == expected.signature_hash()
         {
             return Ok(());
         }
         Err(IpcError::ContractMismatch(format!(
             "CRM contract mismatch for route {}: expected {}/{}/{} abi_hash={} signature_hash={}, got {}/{}/{} abi_hash={} signature_hash={}",
             route_name,
-            expected.crm_ns,
-            expected.crm_name,
-            expected.crm_ver,
-            expected.abi_hash,
-            expected.signature_hash,
+            expected.crm_ns(),
+            expected.crm_name(),
+            expected.crm_ver(),
+            expected.abi_hash(),
+            expected.signature_hash(),
             table.crm_ns(),
             table.crm_name(),
             table.crm_ver(),
@@ -3301,12 +3301,10 @@ impl IpcClient {
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<(), IpcError> {
         ensure_owner_process()?;
-        c2_contract::validate_expected_route_contract(expected)
-            .map_err(|err| IpcError::ContractMismatch(err.to_string()))?;
         let table = connect_directory_read(&self.route_directory)?
-            .route_table(&expected.route_name)
-            .ok_or_else(|| IpcError::RouteNotFound(expected.route_name.clone()))?;
-        Self::validate_method_table_contract(&expected.route_name, &table, expected)
+            .route_table(expected.route_name())
+            .ok_or_else(|| IpcError::RouteNotFound(expected.route_name().to_owned()))?;
+        Self::validate_method_table_contract(expected.route_name(), &table, expected)
     }
 
     async fn rebuild_route_directory(&self) -> Result<(), IpcError> {
@@ -3319,8 +3317,6 @@ impl IpcClient {
         &self,
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<RouteBinding, IpcError> {
-        c2_contract::validate_expected_route_contract(expected)
-            .map_err(|err| IpcError::ContractMismatch(err.to_string()))?;
         loop {
             let (mut rx, leader) = {
                 let mut lookups = self.inflight_route_lookups.lock();
@@ -3390,10 +3386,10 @@ impl IpcClient {
             | RouteLookupResponse::Removed { route_name }
             | RouteLookupResponse::Closed { route_name, .. } => route_name.as_str(),
         };
-        if response_route_name != expected.route_name {
+        if response_route_name != expected.route_name() {
             return Err(IpcError::Protocol(format!(
                 "route lookup response route mismatch: expected {}, got {response_route_name}",
-                expected.route_name
+                expected.route_name()
             )));
         }
         match response {
@@ -3429,12 +3425,12 @@ impl IpcClient {
             RouteLookupResponse::ContractMismatch { current } => {
                 let message = format!(
                     "CRM contract mismatch for route {}: expected {}/{}/{} abi_hash={} signature_hash={}, got {}/{}/{} abi_hash={} signature_hash={}",
-                    expected.route_name,
-                    expected.crm_ns,
-                    expected.crm_name,
-                    expected.crm_ver,
-                    expected.abi_hash,
-                    expected.signature_hash,
+                    expected.route_name(),
+                    expected.crm_ns(),
+                    expected.crm_name(),
+                    expected.crm_ver(),
+                    expected.abi_hash(),
+                    expected.signature_hash(),
                     current.contract.crm_ns,
                     current.contract.crm_name,
                     current.contract.crm_ver,
@@ -3503,22 +3499,20 @@ impl IpcClient {
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<RouteRecordWire, IpcError> {
         ensure_owner_process()?;
-        c2_contract::validate_expected_route_contract(expected)
-            .map_err(|err| IpcError::ContractMismatch(err.to_string()))?;
         let response = self
             .list_routes_raw(RouteSelector::RouteName {
-                route_name: expected.route_name.clone(),
+                route_name: expected.route_name().to_owned(),
             })
             .await?;
         let Some(record) = response
             .routes
             .into_iter()
-            .find(|record| record.route_name == expected.route_name)
+            .find(|record| record.route_name == expected.route_name())
         else {
-            return Err(IpcError::RouteNotFound(expected.route_name.clone()));
+            return Err(IpcError::RouteNotFound(expected.route_name().to_owned()));
         };
         let table = MethodTable::from_record(&record);
-        Self::validate_method_table_contract(&expected.route_name, &table, expected)?;
+        Self::validate_method_table_contract(expected.route_name(), &table, expected)?;
         match record.state {
             RouteStateWire::Ready => Ok(record),
             RouteStateWire::Closed
@@ -3538,28 +3532,31 @@ impl IpcClient {
         &self,
         expected: &c2_contract::ExpectedRouteContract,
     ) -> Result<RouteBinding, IpcError> {
-        c2_contract::validate_expected_route_contract(expected)
-            .map_err(|err| IpcError::ContractMismatch(err.to_string()))?;
-        let table = self.bound_route_table(&expected.route_name)?;
-        Self::validate_method_table_contract(&expected.route_name, &table, expected)?;
+        let table = self.bound_route_table(expected.route_name())?;
+        Self::validate_method_table_contract(expected.route_name(), &table, expected)?;
         Ok(RouteBinding::from_table(table))
     }
 
     /// CRM tag advertised by a route, if present.
-    pub fn route_contract(&self, route_name: &str) -> Option<c2_contract::ExpectedRouteContract> {
+    pub fn route_contract(
+        &self,
+        route_name: &str,
+    ) -> Option<Result<c2_contract::ExpectedRouteContract, c2_contract::ContractError>> {
         if is_forked_child() {
             return None;
         }
         self.route_directory
             .read()
             .route_table(route_name)
-            .map(|table| c2_contract::ExpectedRouteContract {
-                route_name: route_name.to_string(),
-                crm_ns: table.crm_ns().to_string(),
-                crm_name: table.crm_name().to_string(),
-                crm_ver: table.crm_ver().to_string(),
-                abi_hash: table.abi_hash().to_string(),
-                signature_hash: table.signature_hash().to_string(),
+            .map(|table| {
+                c2_contract::ExpectedRouteContract::new(
+                    route_name.to_string(),
+                    table.crm_ns().to_string(),
+                    table.crm_name().to_string(),
+                    table.crm_ver().to_string(),
+                    table.abi_hash().to_string(),
+                    table.signature_hash().to_string(),
+                )
             })
     }
 

@@ -68,6 +68,7 @@ fn every_target_contains_a_c_two_owned_contract_module() {
             source.contains("open_copy")
                 || source.contains("openCopy")
                 || source.contains("open_owned")
+                || source.contains("GeneratedContractSupport.decodePayload")
         );
         assert!(source.contains("binary_bytes") || source.contains("binaryBytes"));
         assert!(!source.contains("record.v1"));
@@ -274,28 +275,6 @@ fn generated_rust_project_compiles_against_public_c_two_and_fastdb_apis() {
     .publish_new_tree(&generated)
     .unwrap();
 
-    // Inject a wrong expected digest only at the post-open held guard. The
-    // payload still opens through real FastDB, so this exercises generated
-    // cleanup after validation rather than the earlier open-failure path.
-    let module = generated.join("rust/c_two_contract.rs");
-    let source = std::fs::read_to_string(&module).unwrap();
-    assert_eq!(source.matches("payload.require_spec_sha256(").count(), 1);
-    let source = source
-        .lines()
-        .map(|line| {
-            if line
-                .trim_start()
-                .starts_with("payload.require_spec_sha256(")
-            {
-                "        payload.require_spec_sha256(&[0; 32])"
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(&module, source).unwrap();
-
     let manifest = format!(
         r#"[package]
 name = "c-two-generated-contract-check"
@@ -334,7 +313,7 @@ parking_lot = "0.13"
         tempdir.path().join("src/main.rs"),
         r##"use std::sync::Arc;
 use c_two_generated_contract_check::contract;
-use c_two::generated::{AdapterFailurePhase, HeldResponse, fastdb_adapter_error};
+use c_two::generated::HeldResponse;
 use c2_ipc::ResponseData;
 use c2_mem::{DomainBudget, MemPool, PoolConfig};
 use c2_wire::chunk::backing::ReassemblyBacking;
@@ -350,11 +329,8 @@ fn main() {
     let mut builder = Builder::create(&spec).unwrap();
     builder.entry_begin(0, 1).unwrap().value_str("held").unwrap();
     let payload = builder.freeze().unwrap().execute(BuildPolicy::AllowStaging).unwrap().payload;
-    let expected = fastdb_adapter_error(
-        AdapterFailurePhase::ClientOutputDeserializing,
-        payload.require_spec_sha256(&[0; 32]).unwrap_err(),
-    );
-    let bytes = payload.binary_bytes().unwrap();
+    let mut bytes = payload.binary_bytes().unwrap();
+    bytes.truncate(1);
     let budget = DomainBudget::from_limits(&c_two::DomainLimits::default());
     let pool = Arc::new(RwLock::new(
         MemPool::new_with_budget(PoolConfig::default(), budget.clone()).unwrap(),
@@ -364,7 +340,9 @@ fn main() {
     let response = HeldResponse::from_response_data(ResponseData::Handle(backing)).unwrap();
     let error = contract::decode_method_1_echo_output_held(response).unwrap_err();
     match error {
-        c_two::Error::Semantic(error) => assert_eq!(error, expected),
+        c_two::Error::Semantic(error) => {
+            assert_eq!(error.code, c_two::generated::ErrorCode::ClientOutputFromBuffer);
+        },
         error => panic!("primary semantic error was replaced: {error}"),
     }
     assert_eq!(budget.snapshot().file_spill.used_bytes, 0);
@@ -601,32 +579,9 @@ except LookupError:
         raise AssertionError("outer exception hid release failure")
 
 events.clear()
-stderr = io.StringIO()
-with contextlib.redirect_stderr(stderr):
-    try:
-        contract.decode_method_1_echo_output(b"response")
-    except BaseException as error:
-        # The decode failure is normalized to SerializationError (client
-        # output deserializing) without discarding or replacing the primary.
-        assert isinstance(error, CCBaseError) and error.code == 6, error
-        assert error.__cause__ is primary, error
-        assert error.details == {"cause_owner": "fastdb", "fastdb_code": "42",
-                                 "fastdb_symbol": "DIGEST_MISMATCH", "fastdb_path": "payload.field",
-                                 "fastdb_message": "primary decode failed", "fastdb_details_json": '{"reason":"test"}'}
-    else:
-        raise AssertionError("missing digest failure")
-assert events == ["payload:close"], events
-assert stderr.getvalue().count("Warning:") == 1 and "payload cleanup failed" in stderr.getvalue(), stderr.getvalue()
-
-for direction, expected in (("input", 1), ("output", 6)):
-    with contextlib.redirect_stderr(io.StringIO()):
-        try:
-            getattr(contract, "decode_method_1_echo_" + direction)(b"response")
-        except CCBaseError as error:
-            assert error.code == expected and error.__cause__ is primary
-            assert error.details["fastdb_symbol"] == "DIGEST_MISMATCH"
-        else:
-            raise AssertionError("missing validation failure")
+for direction in ("input", "output"):
+    assert isinstance(getattr(contract, "decode_method_1_echo_" + direction)(b"response"), Payload)
+assert not events, events
 fail_open = True
 for direction, expected in (("input", 4), ("output", 8)):
     try:
@@ -679,11 +634,6 @@ for name, module in original_modules.items():
 fail_open = True
 for direction, code in (("input", 4), ("output", 8)):
     check_boundary(lambda: getattr(contract, "decode_method_1_echo_" + direction)(b"x"), code)
-fail_open = False
-for direction, code in (("input", 1), ("output", 6)):
-    with contextlib.redirect_stderr(io.StringIO()):
-        check_boundary(lambda: getattr(contract, "decode_method_1_echo_" + direction)(b"x"), code)
-
 class NestedResponse:
     def __init__(self, read_failure):
         self.read_failure = read_failure
@@ -749,7 +699,7 @@ fn generated_typescript_payload_lifecycle_is_failure_safe() {
         package.join("payload.d.ts"),
         r#"export const events: string[];
 export function setFailInvalidate(value: boolean): void;
-export function setFailResponseRequire(value: boolean): void;
+export function setFailResponseOpen(value: boolean): void;
 export function setFailDispose(value: boolean): void;
 export class PayloadError extends Error {
   readonly code: number;
@@ -787,13 +737,13 @@ export class Payload {
         package.join("payload.js"),
         r#"export const events = [];
 let failInvalidate = false;
-let failResponseRequire = false;
+let failResponseOpen = false;
 let failDispose = false;
 export function setFailInvalidate(value) {
   failInvalidate = value;
 }
-export function setFailResponseRequire(value) {
-  failResponseRequire = value;
+export function setFailResponseOpen(value) {
+  failResponseOpen = value;
 }
 export function setFailDispose(value) {
   failDispose = value;
@@ -830,13 +780,13 @@ export class Payload {
   }
   static openCopy(_spec, _source) {
     events.push("response:openCopy");
+    if (failResponseOpen) {
+      throw new Error("response open failed");
+    }
     return new Payload("response");
   }
   requireSpecSha256(_expected) {
     events.push(`${this.label}:require`);
-    if (this.label === "response" && failResponseRequire) {
-      throw new Error("response digest guard failed");
-    }
   }
   binaryBytes() {
     events.push(`${this.label}:binary`);
@@ -869,7 +819,7 @@ import {
   Payload,
   events,
   setFailInvalidate,
-  setFailResponseRequire,
+  setFailResponseOpen,
   setFailDispose,
 } from "fastdb4ts/payload";
 
@@ -964,7 +914,7 @@ if (submittedKey !== "write-1" || (await client.queryCall("write-1")).method_nam
 }
 events.length = 0;
 await client.recover_method_1_echo("write-1");
-requireEvents(["transport:recover", "response:openCopy", "response:require", "transport:release"]);
+requireEvents(["transport:recover", "response:openCopy", "transport:release"]);
 
 events.length = 0;
 const held = await client.hold_method_1_echo(new Payload(), {callId:"held-2"});
@@ -974,7 +924,6 @@ requireEvents([
   "request:binary",
   "transport:call",
   "response:openCopy",
-  "response:require",
 ]);
 held.release();
 requireEvents([
@@ -982,7 +931,6 @@ requireEvents([
   "request:binary",
   "transport:call",
   "response:openCopy",
-  "response:require",
   "response:invalidate",
   "response:dispose",
   "transport:release",
@@ -1009,24 +957,22 @@ requireEvents([
 ]);
 
 events.length = 0;
-setFailResponseRequire(true);
-let digestFailure: unknown;
+setFailResponseOpen(true);
+let openFailure: unknown;
 try {
   await client.method_1_echo(new Payload());
 } catch (error) {
-  digestFailure = error;
+  openFailure = error;
 }
-setFailResponseRequire(false);
-if (!String(digestFailure).includes("response digest guard failed")) {
-  throw new Error(`missing response digest failure: ${String(digestFailure)}`);
+setFailResponseOpen(false);
+if (!String(openFailure).includes("response open failed")) {
+  throw new Error(`missing response open failure: ${String(openFailure)}`);
 }
 requireEvents([
   "request:require",
   "request:binary",
   "transport:call",
   "response:openCopy",
-  "response:require",
-  "response:dispose",
   "transport:release",
 ]);
 
@@ -1047,7 +993,6 @@ requireEvents([
   "request:binary",
   "transport:call",
   "response:openCopy",
-  "response:require",
   "transport:release",
   "response:invalidate",
   "response:dispose",
@@ -1056,7 +1001,7 @@ requireEvents([
 for (const hold of [false, true]) {
   events.length = 0;
   warnings.length = 0;
-  setFailResponseRequire(true);
+  setFailResponseOpen(true);
   setFailDispose(true);
   responseReleaseThrows = true;
   let primary: unknown;
@@ -1069,20 +1014,19 @@ for (const hold of [false, true]) {
   } catch (error) {
     primary = error;
   }
-  setFailResponseRequire(false);
+  setFailResponseOpen(false);
   setFailDispose(false);
   responseReleaseThrows = false;
-  if (!String(primary).includes("response digest guard failed")) {
-    throw new Error(`lost primary digest error: ${String(primary)}`);
+  if (!String(primary).includes("response open failed")) {
+    throw new Error(`lost primary open error: ${String(primary)}`);
   }
-  if (warnings.length !== 2 ||
-      !warnings[0]?.includes("Warning:") || !warnings[0]?.includes("response dispose failed") ||
-      !warnings[1]?.includes("Warning:") || !warnings[1]?.includes("transport release failed")) {
+  if (warnings.length !== 1 ||
+      !warnings[0]?.includes("Warning:") || !warnings[0]?.includes("transport release failed")) {
     throw new Error(`discarded decode cleanup failures: ${JSON.stringify(warnings)}`);
   }
   requireEvents([
     "request:require", "request:binary", "transport:call", "response:openCopy",
-    "response:require", "response:dispose", "transport:release",
+    "transport:release",
   ]);
 }
 

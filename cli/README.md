@@ -14,9 +14,10 @@ This guide covers the native c3 interface. Configuration is documented in the [c
 
 - `c3 registry list-routes` lists route names registered with a relay.
 - `c3 registry peers` lists peer relays known by a mesh relay.
+- `c3 registry mesh` inspects the local mesh endpoint on a relay's loopback control listener.
 - `c3 registry force-leave` makes a mesh relay forget an unreachable relay.
 - `c3 endpoint inspect/reap/sweep` projects native local endpoint maintenance.
-- `c3 contract` validates/releases `c-two.contract.v2` descriptors and composes complete Rust, Python, or TypeScript project trees.
+- `c3 contract` validates/releases `c-two.contract.v2` descriptors and composes complete Rust, Python, TypeScript, or Java project trees.
 
 ## Build and install for development
 

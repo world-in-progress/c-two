@@ -421,7 +421,6 @@ impl DualRelay {
         host.register(
             ServiceDefinition::new(
                 &contract,
-                contract.reference(),
                 name,
                 [
                     MethodDefinition {
@@ -519,9 +518,9 @@ fn raw_topic_request_bytes(path: &str, extra_headers: &[(&str, &str)]) -> String
     let mut request = format!(
         "POST {path} HTTP/1.1\r\nHost: relay\r\nConnection: close\r\nAccept: {}\r\nx-c2-topic-start: latest\r\nx-c2-topic-on-lag: skip\r\nx-c2-expected-crm-ns: {}\r\nx-c2-expected-crm-name: {}\r\nx-c2-expected-crm-ver: {}\r\n",
         c2_http::topic_wire::MEDIA_TYPE,
-        expected.crm_ns,
-        expected.crm_name,
-        expected.crm_ver,
+        expected.crm_ns(),
+        expected.crm_name(),
+        expected.crm_ver(),
     );
     let mut extra_headers: Vec<(&str, &str)> = extra_headers.to_vec();
     if !extra_headers
@@ -530,7 +529,7 @@ fn raw_topic_request_bytes(path: &str, extra_headers: &[(&str, &str)]) -> String
     {
         extra_headers.push((
             "x-c2-expected-abi-hash",
-            leak_str(expected.abi_hash.to_string()),
+            leak_str(expected.abi_hash().to_string()),
         ));
     }
     if !extra_headers
@@ -539,7 +538,7 @@ fn raw_topic_request_bytes(path: &str, extra_headers: &[(&str, &str)]) -> String
     {
         extra_headers.push((
             "x-c2-expected-signature-hash",
-            leak_str(expected.signature_hash.to_string()),
+            leak_str(expected.signature_hash().to_string()),
         ));
     }
     for (name, value) in extra_headers {
@@ -1426,11 +1425,11 @@ fn anchor_stopped_tcp_reader_is_evicted_and_the_fast_reader_advances() {
         "POST /_c2/topics/subscribe?route=topic-route&topic=state HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: {}\r\nx-c2-topic-start: latest\r\nx-c2-topic-on-lag: skip\r\nx-c2-expected-crm-ns: {}\r\nx-c2-expected-crm-name: {}\r\nx-c2-expected-crm-ver: {}\r\nx-c2-expected-abi-hash: {}\r\nx-c2-expected-signature-hash: {}\r\nContent-Length: 0\r\n\r\n",
         fixture.relay_b.local_addr(),
         c2_http::topic_wire::MEDIA_TYPE,
-        expected.crm_ns,
-        expected.crm_name,
-        expected.crm_ver,
-        expected.abi_hash,
-        expected.signature_hash
+        expected.crm_ns(),
+        expected.crm_name(),
+        expected.crm_ver(),
+        expected.abi_hash(),
+        expected.signature_hash()
     );
     let headers;
     let mut slow = loop {

@@ -494,28 +494,15 @@ fn expected_crm_from_headers(
             Some(Ok(crm_ver)),
             Some(Ok(abi_hash)),
             Some(Ok(signature_hash)),
-        ) => {
-            let expected = c2_contract::ExpectedRouteContract {
-                route_name: route_name.to_string(),
-                crm_ns,
-                crm_name,
-                crm_ver,
-                abi_hash,
-                signature_hash,
-            };
-            if let Err(err) = c2_contract::validate_expected_route_contract(&expected) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": "InvalidCrmTag",
-                        "message": err.to_string(),
-                    })),
-                )
-                    .into_response()
-                    .into());
-            }
-            Ok(expected)
-        }
+        ) => c2_contract::ExpectedRouteContract::new(
+            route_name.to_string(),
+            crm_ns,
+            crm_name,
+            crm_ver,
+            abi_hash,
+            signature_hash,
+        )
+        .map_err(|err| invalid_expected_contract_response(err).into()),
         (Some(Err(_)), _, _, _, _)
         | (_, Some(Err(_)), _, _, _)
         | (_, _, Some(Err(_)), _, _)
@@ -566,12 +553,23 @@ fn route_matches_expected_crm(
     route: &RouteEntry,
     expected: &c2_contract::ExpectedRouteContract,
 ) -> bool {
-    route.name == expected.route_name
-        && route.crm_ns == expected.crm_ns
-        && route.crm_name == expected.crm_name
-        && route.crm_ver == expected.crm_ver
-        && route.abi_hash == expected.abi_hash
-        && route.signature_hash == expected.signature_hash
+    route.name == expected.route_name()
+        && route.crm_ns == expected.crm_ns()
+        && route.crm_name == expected.crm_name()
+        && route.crm_ver == expected.crm_ver()
+        && route.abi_hash == expected.abi_hash()
+        && route.signature_hash == expected.signature_hash()
+}
+
+fn invalid_expected_contract_response(err: c2_contract::ContractError) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "error": "InvalidCrmTag",
+            "message": err.to_string(),
+        })),
+    )
+        .into_response()
 }
 
 fn register_contract_claim_from_body(
@@ -587,29 +585,14 @@ fn register_contract_claim_from_body(
     match (crm_ns, crm_name, crm_ver, abi_hash, signature_hash) {
         (None, None, None, None, None) => Ok(None),
         (Some(crm_ns), Some(crm_name), Some(crm_ver), Some(abi_hash), Some(signature_hash)) => {
-            let claimed = c2_contract::ExpectedRouteContract {
-                route_name: route_name.to_string(),
-                crm_ns: crm_ns.to_string(),
-                crm_name: crm_name.to_string(),
-                crm_ver: crm_ver.to_string(),
-                abi_hash: abi_hash.to_string(),
-                signature_hash: signature_hash.to_string(),
-            };
-            if let Err(err) = c2_contract::validate_crm_tag(crm_ns, crm_name, crm_ver)
-                .and_then(|()| c2_contract::validate_contract_hash("abi_hash", abi_hash))
-                .and_then(|()| c2_contract::validate_contract_hash("signature_hash", signature_hash))
-            {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": "InvalidCrmTag",
-                        "message": err.to_string(),
-                    })),
-                )
-                    .into_response()
-                    .into());
-            }
-            Ok(Some(claimed))
+            c2_contract::ExpectedRouteContract::new(
+                route_name.to_string(),
+                crm_ns.to_string(),
+                crm_name.to_string(),
+                crm_ver.to_string(),
+                abi_hash.to_string(),
+                signature_hash.to_string(),
+            ).map_err(|err| invalid_expected_contract_response(err).into()).map(Some)
         }
         _ => Err((
             StatusCode::BAD_REQUEST,
@@ -742,7 +725,7 @@ fn data_plane_route(
     origin_only: bool,
     lookup: RouteLookup,
 ) -> ResponseResult<RouteEntry> {
-    let name = &expected.route_name;
+    let name = expected.route_name();
     let probe = matches!(lookup, RouteLookup::Probe);
     state.with_route_table(|table| {
         let local = table.local_route(name);
@@ -1405,10 +1388,6 @@ async fn handle_register(
             return (StatusCode::BAD_REQUEST, "Missing \"server_instance_id\"").into_response();
         }
     };
-    let claimed_contract = match register_contract_claim_from_body(&name, &body) {
-        Ok(claim) => claim,
-        Err(response) => return response.into_response(),
-    };
     let registration_token = match register_body_string_field(&body, "registration_token") {
         Ok(value) => value.map(str::to_string),
         Err(response) => return response.into_response(),
@@ -1444,6 +1423,10 @@ async fn handle_register(
             Ok(target) => target,
             Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
         };
+    let claimed_contract = match register_contract_claim_from_body(target.name(), &body) {
+        Ok(claim) => claim,
+        Err(response) => return response.into_response(),
+    };
     let claimed = claimed_contract
         .as_ref()
         .map(|expected| ClaimedRouteContract {
@@ -1883,25 +1866,17 @@ fn resolve_route(
         &query.signature_hash,
     ) {
         (Some(crm_ns), Some(crm_name), Some(crm_ver), Some(abi_hash), Some(signature_hash)) => {
-            let expected = c2_contract::ExpectedRouteContract {
-                route_name: name.clone(),
-                crm_ns: crm_ns.clone(),
-                crm_name: crm_name.clone(),
-                crm_ver: crm_ver.clone(),
-                abi_hash: abi_hash.clone(),
-                signature_hash: signature_hash.clone(),
-            };
-            if let Err(err) = c2_contract::validate_expected_route_contract(&expected) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": "InvalidCrmTag",
-                        "message": err.to_string(),
-                    })),
-                )
-                    .into_response();
+            match c2_contract::ExpectedRouteContract::new(
+                name.clone(),
+                crm_ns.clone(),
+                crm_name.clone(),
+                crm_ver.clone(),
+                abi_hash.clone(),
+                signature_hash.clone(),
+            ) {
+                Ok(expected) => expected,
+                Err(err) => return invalid_expected_contract_response(err),
             }
-            expected
         }
         _ => {
             return (
@@ -4710,14 +4685,15 @@ mod tests {
             )
             .await,
         ];
-        let expected = c2_contract::ExpectedRouteContract {
-            route_name: "grid".into(),
-            crm_ns: "test.echo".into(),
-            crm_name: "Echo".into(),
-            crm_ver: "0.1.0".into(),
-            abi_hash: TEST_ABI_HASH.into(),
-            signature_hash: TEST_SIGNATURE_HASH.into(),
-        };
+        let expected = c2_contract::ExpectedRouteContract::new(
+            "grid",
+            "test.echo",
+            "Echo",
+            "0.1.0",
+            TEST_ABI_HASH,
+            TEST_SIGNATURE_HASH,
+        )
+        .unwrap();
         let mut relay_tasks = Vec::new();
         let mut relay_states = Vec::new();
         let mut urls = Vec::new();
@@ -8709,7 +8685,8 @@ mod tests {
             .expect("attestation client connects");
         let contract = attested
             .route_contract("grid")
-            .expect("server exports grid");
+            .expect("server exports grid")
+            .expect("valid grid contract");
         let table = attested
             .attest_route_for_registration(&contract)
             .await
@@ -8866,7 +8843,8 @@ mod tests {
             .expect("attestation client connects");
         let contract = attested
             .route_contract("grid")
-            .expect("server exports grid");
+            .expect("server exports grid")
+            .expect("valid grid contract");
         let table = attested
             .attest_route_for_registration(&contract)
             .await

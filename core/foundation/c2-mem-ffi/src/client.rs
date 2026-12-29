@@ -587,14 +587,14 @@ impl Endpoint {
     ) -> Result<Value, Error> {
         self.require_open()?;
         let runtime = &self.domain.runtime;
-        let expected = ExpectedRouteContract {
-            route_name: route.clone(),
-            crm_ns: field(&contract, "namespace")?,
-            crm_name: field(&contract, "name")?,
-            crm_ver: field(&contract, "version")?,
-            abi_hash: field(&contract, "abiHash")?,
-            signature_hash: field(&contract, "signatureHash")?,
-        };
+        let expected = ExpectedRouteContract::new(
+            route.clone(),
+            field(&contract, "namespace")?,
+            field(&contract, "name")?,
+            field(&contract, "version")?,
+            field(&contract, "abiHash")?,
+            field(&contract, "signatureHash")?,
+        )?;
         let client = if let Connect::DirectIpc { address } = &self.mode {
             let connection = self.ipc_context(address, &attempt)?;
             if let Err(error) = self.require_open() {

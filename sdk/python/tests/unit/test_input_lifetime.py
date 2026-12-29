@@ -1,40 +1,25 @@
 import pytest
 
+import c_two as cc
 from c_two import error
 from c_two.crm.payload_plan import PayloadBinding, PayloadPlanKind, no_payload_binding
 from c_two.crm.transferable import _build_transfer_wrapper
-from c_two.transport.server.native import CRMSlot
+from c_two.transport.server.native import NativeServerBridge
 
 
-def test_borrowed_dispatch_requires_fdb_payload_binding():
-    class FakeCRM:
-        def total(self, values):
-            return values
+def test_registration_rejects_borrowed_input_without_explicit_fastdb_binding():
+    @cc.crm(namespace='test.input_lifetime', version='0.1.0')
+    class Total:
+        def total(self, values: list[int]) -> int: ...
 
-    FakeCRM.total._input_payload_binding = PayloadBinding(
-        kind=PayloadPlanKind.PYTHON_PICKLE,
-        serialize=lambda *values: b'',
-        deserialize=lambda data: (),
-        label='fake.python_pickle.with_view',
-    )
+    class Resource:
+        def total(self, values: list[int]) -> int:
+            return sum(values)
 
-    slot = CRMSlot(
-        name='fake',
-        crm_instance=FakeCRM(),
-        direct_instance=object(),
-        crm_ns='test.input_lifetime',
-        crm_name='FakeCRM',
-        crm_ver='0.1.0',
-        abi_hash='0' * 64,
-        signature_hash='1' * 64,
-        method_table=object(),
-        scheduler=object(),
-        methods=['total'],
-        input_lifetime={'total': 'borrowed'},
-    )
-
-    with pytest.raises(ValueError, match='explicit FastDB Payload input binding'):
-        slot.build_dispatch_table()
+    bridge = NativeServerBridge(object(), local_copy_tracker=object())
+    with pytest.raises(ValueError, match="input_lifetime BORROWED for 'total' requires an explicit FastDB"):
+        bridge.register_crm(Total, Resource(), name='total', input_lifetime={'total': 'borrowed'})
+    assert bridge.names == []
 
 
 def test_borrowed_transfer_wrapper_rejects_non_fdb_payload_binding():

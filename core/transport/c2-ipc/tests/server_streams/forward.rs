@@ -178,8 +178,9 @@ async fn item_write_range_failure_preserves_failed_call_end() {
         .commit_reserved_route(reservation)
         .await
         .unwrap();
-    let mut expected = expected_contract();
-    expected.route_name = "failing-write".into();
+    let expected = expected_contract()
+        .with_route_name("failing-write")
+        .unwrap();
     let binding = fixture.client.acquire_route(&expected).await.unwrap();
     let budget = memory_budget(9);
     let mut response = fixture

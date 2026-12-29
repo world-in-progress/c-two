@@ -11,22 +11,17 @@ from __future__ import annotations
 
 from c_two import _native
 
-import json
 import logging
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..._call_context import current_call_context
-from ...crm.contract import (
-    CRMContract,
-    crm_contract_identity,
-    crm_route_contract_hashes,
-)
-from ...crm.methods import rpc_method_names
-from ...crm.meta import MethodAccess, get_method_access, get_shutdown_method
-from ...crm.payload_plan import PayloadPlanKind, _DeferredFastDbPlan
+from ...crm.contract import CRMContract, _CRMDefinition
+from ...crm.descriptor import _registration_descriptor
+from ...crm.meta import get_method_access
+from ...crm.payload_plan import _DeferredFastDbPlan
 from ...crm.transferable import _cleanup_preserving_primary, _release_view_and_response
 from ...error import CoreError
 from ..input_lifetime import (
@@ -35,10 +30,11 @@ from ..input_lifetime import (
     validate_input_lifetime_resource_contract,
 )
 from .._snapshots import LifecycleSnapshot, ShutdownOutcome
-from ..wire import MethodTable
 from .scheduler import ConcurrencyConfig, Scheduler
 
 logger = logging.getLogger(__name__)
+
+_DispatchEntry = tuple[str, Callable[..., object], str, bool]
 
 
 @dataclass
@@ -46,47 +42,10 @@ class CRMSlot:
     """Per-CRM registration, keyed by routing name."""
 
     name: str
-    crm_instance: object
     direct_instance: object
-    crm_ns: str
-    crm_name: str
-    crm_ver: str
-    abi_hash: str
-    signature_hash: str
-    method_table: MethodTable
+    contract: CRMContract
     scheduler: Scheduler
-    methods: list[str]
     shutdown_method: str | None = None
-    input_lifetime: dict[str, _InputLifetime] = field(default_factory=dict)
-    _dispatch_table: dict[str, tuple[Any, MethodAccess, str, bool]] = field(
-        default_factory=dict, repr=False,
-    )
-
-    def build_dispatch_table(self) -> None:
-        for name in self.methods:
-            if name == self.shutdown_method:
-                continue
-            method = getattr(self.crm_instance, name, None)
-            if method is not None:
-                access = get_method_access(method)
-                lifetime = self.input_lifetime.get(name)
-                if lifetime == 'borrowed':
-                    binding = getattr(method, '_input_payload_binding', None)
-                    if (
-                        getattr(binding, 'kind', None) is not PayloadPlanKind.FASTDB
-                        or not getattr(binding, 'supports_scoped_owner', False)
-                    ):
-                        raise ValueError(
-                            f'input_lifetime BORROWED for {name!r} requires '
-                            'an explicit FastDB Payload input binding',
-                        )
-                    buffer_mode = 'borrowed'
-                else:
-                    buffer_mode = 'view'
-                self._dispatch_table[name] = (
-                    method, access, buffer_mode,
-                    bool(getattr(method, '__cc_stream__', False)),
-                )
 
 
 def _close_outcome_by_route(outcome: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
@@ -119,6 +78,7 @@ def _close_outcome_is_hook_safe(close: Mapping[str, Any] | None) -> bool:
     if close.get('close_error'):
         return False
     return close.get('closed_reason') != 'registration_rollback'
+
 
 class NativeServerBridge:
     """Python CRM bindings for one native runtime session.
@@ -160,88 +120,60 @@ class NativeServerBridge:
         initial_topics: Mapping[str, bytes] | None = None,
     ):
         _native.ensure_owner_process()
-        crm_ns, crm_name, crm_ver = self._extract_contract_identity(crm_class)
+        return self._register_crm(
+            _CRMDefinition.from_class(crm_class), crm_instance, concurrency,
+            name=name, input_lifetime=input_lifetime, topic_capacity=topic_capacity,
+            initial_topics=initial_topics,
+        )
+
+    def _register_crm(
+        self,
+        definition: _CRMDefinition,
+        resource: object,
+        concurrency: ConcurrencyConfig | None,
+        *,
+        name: str,
+        input_lifetime: Mapping[str, _InputLifetime] | None,
+        topic_capacity: Mapping[str, int] | None,
+        initial_topics: Mapping[str, bytes] | None,
+    ):
         if not isinstance(name, str):
             raise TypeError('name must be an explicit route name string')
         routing_name = name
-        methods = self._discover_methods(crm_class)
+        crm_class = definition.crm_class
+        methods = definition.methods
         input_lifetime_map = normalize_input_lifetime_map(
             input_lifetime,
             method_names=methods,
         )
         validate_input_lifetime_resource_contract(
             crm_class,
-            crm_instance,
+            resource,
             input_lifetime_map,
         )
-        instance = self._create_crm_instance(crm_class, crm_instance)
+        instance = crm_class()
+        object.__setattr__(instance, 'resource', resource)
+        object.__setattr__(instance, 'direction', '<-')
         cc_config = concurrency or ConcurrencyConfig()
-        sd_method = get_shutdown_method(crm_class)
-
-        if sd_method is not None:
-            methods = [m for m in methods if m != sd_method]
-        method_table = MethodTable.from_methods(methods)
-        abi_hash, signature_hash = self._route_contract_hashes(
-            crm_ns,
-            crm_name,
-            crm_ver,
-            methods,
-            crm_class,
-        )
-
-        slot = CRMSlot(
-            name=routing_name,
-            crm_instance=instance,
-            direct_instance=crm_instance,
-            crm_ns=crm_ns,
-            crm_name=crm_name,
-            crm_ver=crm_ver,
-            abi_hash=abi_hash,
-            signature_hash=signature_hash,
-            method_table=method_table,
-            scheduler=None,  # type: ignore[arg-type]
-            methods=methods,
-            shutdown_method=sd_method,
-            input_lifetime=input_lifetime_map,
-        )
-        slot.build_dispatch_table()
-
-        # Build access map: method_idx → "read"|"write"
+        contract, descriptor_json, portability_diagnostics = _registration_descriptor(definition)
+        dispatch_entries: list[_DispatchEntry] = []
         access_map: dict[int, str] = {}
-        for idx, mname in enumerate(methods):
-            entry = slot._dispatch_table.get(mname)
-            if entry is not None:
-                _, access, _bm, _is_stream = entry
-                access_map[idx] = (
-                    'read' if access is MethodAccess.READ else 'write'
-                )
+        for idx, method_name in enumerate(methods):
+            method = getattr(instance, method_name)
+            access_map[idx] = get_method_access(method).value
+            dispatch_entries.append((
+                method_name, method,
+                'borrowed' if input_lifetime_map.get(method_name) == 'borrowed' else 'view',
+                bool(getattr(method, '__cc_stream__', False)),
+            ))
 
-        dispatcher = self._make_dispatcher(routing_name, slot)
+        dispatcher = self._make_dispatcher(routing_name, tuple(dispatch_entries))
         method_index = {mname: idx for idx, mname in enumerate(methods)}
 
         with self._slots_lock:
             if routing_name in self._slots:
                 raise ValueError(f'Name already registered: {routing_name!r}')
-            from ...crm.descriptor import (
-                build_contract_descriptor,
-                diagnostics,
-            )
-            from ...crm.topic import topic_names
-
-            declared_topics = topic_names(crm_class)
-            portability_diagnostics = diagnostics(crm_class, methods)
-            descriptor = build_contract_descriptor(
-                crm_class,
-                methods,
-                portable=not portability_diagnostics,
-            )
-            descriptor_json = json.dumps(
-                descriptor,
-                ensure_ascii=False,
-                allow_nan=False,
-                sort_keys=True,
-                separators=(',', ':'),
-            ).encode()
+            declared_topics = list(definition.topics)
             capacity_map = dict(topic_capacity or {})
             initial_map = {
                 topic: bytes(payload)
@@ -269,11 +201,7 @@ class NativeServerBridge:
                         cc_config.mode,
                         cc_config.max_pending,
                         cc_config.max_workers,
-                        crm_ns,
-                        crm_name,
-                        crm_ver,
-                        abi_hash,
-                        signature_hash,
+                        *contract.native_args(),
                         descriptor_json,
                         declared_topics,
                         capacity_map,
@@ -290,8 +218,15 @@ class NativeServerBridge:
                     finally:
                         del semantic
                 raise
-            slot.scheduler = Scheduler(native_concurrency, method_index, registration=native_registration)
-            self._slots[routing_name] = slot
+            self._slots[routing_name] = CRMSlot(
+                name=routing_name,
+                direct_instance=resource,
+                contract=contract,
+                scheduler=Scheduler(
+                    native_concurrency, method_index, registration=native_registration,
+                ),
+                shutdown_method=definition.shutdown_method,
+            )
         if outcome.get('relay_registered'):
             pickle_inputs = [
                 item['method']
@@ -305,7 +240,7 @@ class NativeServerBridge:
                     'Use an explicit @cc.transfer(...) binding or authenticate callers before dispatch '
                     'and allow only fully trusted Python peers.',
                     routing_name,
-                    crm_name,
+                    contract.crm_name,
                     ', '.join(pickle_inputs),
                 )
         return native_registration
@@ -341,17 +276,7 @@ class NativeServerBridge:
             self._slots_lock.release()
         if slot is None:
             return None
-        return (
-            slot.direct_instance,
-            slot.scheduler,
-            CRMContract(
-                crm_ns=slot.crm_ns,
-                crm_name=slot.crm_name,
-                crm_ver=slot.crm_ver,
-                abi_hash=slot.abi_hash,
-                signature_hash=slot.signature_hash,
-            ),
-        )
+        return slot.direct_instance, slot.scheduler, slot.contract
 
     @property
     def names(self) -> list[str]:
@@ -435,35 +360,6 @@ class NativeServerBridge:
         return removed_slots
 
     # ------------------------------------------------------------------
-    # CRM instance helpers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _create_crm_instance(crm_class: type, crm_instance: object) -> object:
-        instance = crm_class()
-        instance.resource = crm_instance
-        instance.direction = '<-'
-        return instance
-
-    @staticmethod
-    def _discover_methods(crm_class: type) -> list[str]:
-        return rpc_method_names(crm_class)
-
-    @staticmethod
-    def _extract_contract_identity(crm_class: type) -> tuple[str, str, str]:
-        return crm_contract_identity(crm_class)
-
-    @staticmethod
-    def _route_contract_hashes(
-        crm_ns: str,
-        crm_name: str,
-        crm_ver: str,
-        methods: list[str],
-        crm_class: type,
-    ) -> tuple[str, str]:
-        return crm_route_contract_hashes(crm_ns, crm_name, crm_ver, methods, crm_class)
-
-    # ------------------------------------------------------------------
     # Shutdown callback
     # ------------------------------------------------------------------
 
@@ -472,11 +368,8 @@ class NativeServerBridge:
         sd = slot.shutdown_method
         if sd is None:
             return
-        crm = getattr(slot.crm_instance, 'resource', None)
-        if crm is None:
-            return
         try:
-            getattr(crm, sd)()
+            getattr(slot.direct_instance, sd)()
         except Exception:
             logger.warning(
                 'Error invoking @on_shutdown for %s', slot.name, exc_info=True,
@@ -487,7 +380,7 @@ class NativeServerBridge:
     # ------------------------------------------------------------------
 
     def _make_dispatcher(
-        self, route_name: str, slot: CRMSlot,
+        self, route_name: str, dispatch_table: tuple[_DispatchEntry, ...],
     ) -> Callable[..., object]:
         """Build the Python callable passed into native route registration.
 
@@ -495,25 +388,14 @@ class NativeServerBridge:
         held. It resolves the method, reads a view of the local request and
         passes the native response sink to unary calls.
         """
-        idx_to_name = slot.method_table._idx_to_name
-        dispatch_table = slot._dispatch_table
-
         local_copy_tracker = self._local_copy_tracker
 
         def dispatch(
             _route_name: str, method_idx: int,
             request_buf: object, response_sink=None,
         ) -> object:
-            # 1. Resolve method
-            method_name = idx_to_name.get(method_idx)
-            if method_name is None:
-                raise RuntimeError(
-                    f'Unknown method index {method_idx} for route {route_name}',
-                )
-            entry = dispatch_table.get(method_name)
-            if entry is None:
-                raise RuntimeError(f'Method not found: {method_name}')
-            method, _access, buffer_mode, is_stream = entry
+            # Core dispatches only indices admitted with this registration.
+            method_name, method, buffer_mode, is_stream = dispatch_table[method_idx]
 
             # 2. Buffer-mode-aware request handling
             mv = memoryview(request_buf)

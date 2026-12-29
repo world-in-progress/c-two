@@ -1,9 +1,7 @@
-use c_two::generated::{
-    HeldResponse, open_borrowed, open_held, open_owned, release_held_after_error,
-};
 use c2_ipc::ResponseData;
 use c2_mem::{BudgetedBuffer, DomainBudget, MemPool, PoolConfig};
 use c2_wire::chunk::backing::ReassemblyBacking;
+use c_two::generated::{open_borrowed, open_held, open_owned, HeldResponse};
 use fastdb::{BuildPolicy, Builder, CompiledSpec, Payload};
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -308,7 +306,7 @@ fn check_held_local_copy_after_reassembly_release(buddy: bool) {
     assert_eq!(payload_value(held.value().unwrap()), 19);
     assert_eq!(view.get_u8().unwrap(), 19);
 
-    release_held_after_error(&mut held);
+    held.release().unwrap();
 
     assert!(held.is_released());
     assert!(held.value().is_none());

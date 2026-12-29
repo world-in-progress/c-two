@@ -13,7 +13,7 @@ use c2_contract::ExpectedRouteContract;
 use c2_http::client::{
     HttpCallControl, HttpCallPhase, HttpClientPool, HttpError, HttpStreamCancellation,
     LOCAL_ENDPOINT_NAMESPACE_HEADER, RelayAwareClientConfig, RelayAwareHttpClient,
-    RelayControlClient, RelayLocalIpcCandidate, RelayResolvedTarget, RelayRouteInfo,
+    RelayLocalIpcCandidate, RelayResolvedTarget, RelayRouteInfo,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -262,10 +262,7 @@ async fn discovery_and_probe_without_a_caller_deadline_expire_at_the_default_gua
         ))
         .await;
     let attempt = |route_name: &str| {
-        let expected = ExpectedRouteContract {
-            route_name: route_name.into(),
-            ..expected_contract()
-        };
+        let expected = expected_contract().with_route_name(route_name).unwrap();
         let client = RelayAwareHttpClient::new(
             &registry_url,
             expected,
@@ -348,14 +345,15 @@ const TEST_SIGNATURE_HASH: &str =
     "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
 fn expected_contract() -> ExpectedRouteContract {
-    ExpectedRouteContract {
-        route_name: "grid".to_string(),
-        crm_ns: "test.grid".to_string(),
-        crm_name: "Grid".to_string(),
-        crm_ver: "0.1.0".to_string(),
-        abi_hash: TEST_ABI_HASH.to_string(),
-        signature_hash: TEST_SIGNATURE_HASH.to_string(),
-    }
+    ExpectedRouteContract::new(
+        "grid".to_string(),
+        "test.grid".to_string(),
+        "Grid".to_string(),
+        "0.1.0".to_string(),
+        TEST_ABI_HASH.to_string(),
+        TEST_SIGNATURE_HASH.to_string(),
+    )
+    .unwrap()
 }
 
 fn route_info(name: String, relay_url: String) -> RelayRouteInfo {
@@ -1277,44 +1275,6 @@ async fn expected_crm_headers_are_sent_on_probe_and_call() {
 
     registry_handle.abort();
     live_handle.abort();
-}
-
-#[test]
-fn construction_rejects_malformed_expected_contract_without_panic() {
-    let mut malformed = expected_contract();
-    malformed.abi_hash = "not-a-sha256".to_string();
-
-    let result = RelayAwareHttpClient::new(
-        "http://relay.example",
-        malformed,
-        &Default::default(),
-        RelayAwareClientConfig::default(),
-    );
-    let err = match result {
-        Ok(_) => panic!("malformed expected contract must return an error"),
-        Err(err) => err,
-    };
-
-    assert!(err.to_string().contains("abi_hash"), "{err}");
-}
-
-#[test]
-fn new_with_control_rejects_malformed_expected_contract_without_panic() {
-    let mut malformed = expected_contract();
-    malformed.signature_hash = String::new();
-    let control = Arc::new(RelayControlClient::new("http://relay.example", false).unwrap());
-
-    let result = RelayAwareHttpClient::new_with_control(
-        control,
-        malformed,
-        RelayAwareClientConfig::default(),
-    );
-    let err = match result {
-        Ok(_) => panic!("malformed expected contract must return an error"),
-        Err(err) => err,
-    };
-
-    assert!(err.to_string().contains("signature_hash"), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

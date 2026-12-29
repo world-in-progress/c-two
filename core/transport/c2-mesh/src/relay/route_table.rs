@@ -392,7 +392,7 @@ impl RouteTable {
         let named: Vec<_> = self
             .routes
             .values()
-            .filter(|entry| entry.name == expected.route_name)
+            .filter(|entry| entry.name == expected.route_name())
             .collect();
         let live: Vec<_> = named
             .iter()
@@ -413,12 +413,12 @@ impl RouteTable {
                 ))
             };
         };
-        Ok((entry.crm_ns == expected.crm_ns
-            && entry.crm_name == expected.crm_name
-            && entry.crm_ver == expected.crm_ver
-            && entry.abi_hash == expected.abi_hash
-            && entry.signature_hash == expected.signature_hash)
-            .then(|| entry.clone()))
+        Ok((entry.crm_ns == expected.crm_ns()
+            && entry.crm_name == expected.crm_name()
+            && entry.crm_ver == expected.crm_ver()
+            && entry.abi_hash == expected.abi_hash()
+            && entry.signature_hash == expected.signature_hash())
+        .then(|| entry.clone()))
     }
 
     /// Whether the table still holds exactly this peer registration of a name.
@@ -1233,16 +1233,15 @@ mod tests {
     }
 
     fn expected_contract(name: &str) -> c2_contract::ExpectedRouteContract {
-        c2_contract::ExpectedRouteContract {
-            route_name: name.to_string(),
-            crm_ns: "test.ns".to_string(),
-            crm_name: "Grid".to_string(),
-            crm_ver: "0.1.0".to_string(),
-            abi_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                .to_string(),
-            signature_hash: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-                .to_string(),
-        }
+        c2_contract::ExpectedRouteContract::new(
+            name,
+            "test.ns",
+            "Grid",
+            "0.1.0",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        )
+        .unwrap()
     }
 
     fn assert_sha256_hex(value: &str) {
@@ -1748,9 +1747,16 @@ mod tests {
                 .count(),
             1,
         );
-        let mut mismatched_hash = expected_contract("grid");
-        mismatched_hash.abi_hash =
-            "1111111111111111111111111111111111111111111111111111111111111111".to_string();
+        let original = expected_contract("grid");
+        let mismatched_hash = c2_contract::ExpectedRouteContract::new(
+            original.route_name(),
+            original.crm_ns(),
+            original.crm_name(),
+            original.crm_ver(),
+            "1".repeat(64),
+            original.signature_hash(),
+        )
+        .unwrap();
         assert!(rt.resolve_matching(&mismatched_hash).unwrap().is_none());
     }
 

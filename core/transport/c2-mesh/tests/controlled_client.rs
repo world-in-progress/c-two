@@ -38,30 +38,31 @@ const SIGNATURE_HASH: &str = "abcdef0123456789abcdef0123456789abcdef0123456789ab
 static NEXT_LIVE_FOLLOW: AtomicUsize = AtomicUsize::new(0);
 
 fn expected() -> ExpectedRouteContract {
-    ExpectedRouteContract {
-        route_name: "grid".into(),
-        crm_ns: "test.controlled".into(),
-        crm_name: "Grid".into(),
-        crm_ver: "0.1.0".into(),
-        abi_hash: ABI_HASH.into(),
-        signature_hash: SIGNATURE_HASH.into(),
-    }
+    ExpectedRouteContract::new(
+        "grid",
+        "test.controlled",
+        "Grid",
+        "0.1.0",
+        ABI_HASH,
+        SIGNATURE_HASH,
+    )
+    .unwrap()
 }
 
 fn route(url: &str) -> RelayRouteInfo {
     let contract = expected();
     RelayRouteInfo {
-        name: contract.route_name,
+        name: contract.route_name().to_owned(),
         relay_url: Some(url.into()),
         proxy_via_anchor: false,
         ipc_address: None,
         server_id: None,
         server_instance_id: None,
-        crm_ns: contract.crm_ns,
-        crm_name: contract.crm_name,
-        crm_ver: contract.crm_ver,
-        abi_hash: contract.abi_hash,
-        signature_hash: contract.signature_hash,
+        crm_ns: contract.crm_ns().to_owned(),
+        crm_name: contract.crm_name().to_owned(),
+        crm_ver: contract.crm_ver().to_owned(),
+        abi_hash: contract.abi_hash().to_owned(),
+        signature_hash: contract.signature_hash().to_owned(),
         max_payload_size: 8 * 1024 * 1024,
     }
 }
@@ -445,14 +446,15 @@ async fn live_relay_reregistration_larger_limit_preserves_old_client_unary_and_s
     .await
     .unwrap();
 
-    let expected = c2_contract::ExpectedRouteContract {
-        route_name: "portable".into(),
-        crm_ns: descriptor.crm_namespace().into(),
-        crm_name: descriptor.crm_name().into(),
-        crm_ver: descriptor.crm_version().into(),
-        abi_hash: descriptor.abi_hash().into(),
-        signature_hash: descriptor.signature_hash().into(),
-    };
+    let expected = c2_contract::ExpectedRouteContract::new(
+        "portable",
+        descriptor.crm_namespace(),
+        descriptor.crm_name(),
+        descriptor.crm_version(),
+        descriptor.abi_hash(),
+        descriptor.signature_hash(),
+    )
+    .unwrap();
     let client = tokio::task::spawn_blocking({
         let url = url.clone();
         move || {

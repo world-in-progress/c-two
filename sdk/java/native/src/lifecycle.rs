@@ -191,14 +191,14 @@ fn expected_route(
     env: &mut JNIEnv<'_>,
     value: &JObject<'_>,
 ) -> Result<ExpectedRouteContract, Failure> {
-    Ok(ExpectedRouteContract {
-        route_name: text(env, value, "routeName")?,
-        crm_ns: text(env, value, "crmNamespace")?,
-        crm_name: text(env, value, "crmName")?,
-        crm_ver: text(env, value, "crmVersion")?,
-        abi_hash: text(env, value, "abiHash")?,
-        signature_hash: text(env, value, "signatureHash")?,
-    })
+    Ok(ExpectedRouteContract::new(
+        text(env, value, "routeName")?,
+        text(env, value, "crmNamespace")?,
+        text(env, value, "crmName")?,
+        text(env, value, "crmVersion")?,
+        text(env, value, "abiHash")?,
+        text(env, value, "signatureHash")?,
+    )?)
 }
 
 #[unsafe(no_mangle)]
@@ -418,8 +418,7 @@ fn service_definition(
             name: method.name().to_owned(),
             access: method.access(),
         });
-    let mut definition =
-        ServiceDefinition::new_stream(release, release.reference(), route_name, methods, service)?;
+    let mut definition = ServiceDefinition::new_stream(release, route_name, methods, service)?;
     let mode = match env
         .call_method(parameters, "nativeConcurrencyMode", "()I", &[])?
         .i()?
@@ -1118,12 +1117,12 @@ extern "system" fn Java_io_ctwo_ContractRelease_nativeExpectedRoute(
     run(&mut env, std::ptr::null_mut(), |env| {
         let release = get::<ContractRelease>(id)?;
         let expected = release.expected_route(string(env, &route)?)?;
-        let route_name = env.new_string(expected.route_name)?;
-        let ns = env.new_string(expected.crm_ns)?;
-        let name = env.new_string(expected.crm_name)?;
-        let version = env.new_string(expected.crm_ver)?;
-        let abi = env.new_string(expected.abi_hash)?;
-        let signature = env.new_string(expected.signature_hash)?;
+        let route_name = env.new_string(expected.route_name())?;
+        let ns = env.new_string(expected.crm_ns())?;
+        let name = env.new_string(expected.crm_name())?;
+        let version = env.new_string(expected.crm_ver())?;
+        let abi = env.new_string(expected.abi_hash())?;
+        let signature = env.new_string(expected.signature_hash())?;
         Ok(env.new_object(
             "io/ctwo/ExpectedRouteContract",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",

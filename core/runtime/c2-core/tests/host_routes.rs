@@ -130,14 +130,15 @@ fn nonportable_identity(route_name: &str) -> (ContractReleaseRef, ExpectedRouteC
         .as_bytes(),
     )
     .expect("nonportable release reference");
-    let expected = ExpectedRouteContract {
-        route_name: route_name.to_string(),
-        crm_ns: "test.python-only".to_string(),
-        crm_name: "PickleEcho".to_string(),
-        crm_ver: "0.1.0".to_string(),
-        abi_hash: "a".repeat(64),
-        signature_hash: "b".repeat(64),
-    };
+    let expected = ExpectedRouteContract::new(
+        route_name.to_string(),
+        "test.python-only".to_string(),
+        "PickleEcho".to_string(),
+        "0.1.0".to_string(),
+        "a".repeat(64),
+        "b".repeat(64),
+    )
+    .unwrap();
     (release_ref, expected)
 }
 
@@ -145,14 +146,8 @@ fn nonportable_identity(route_name: &str) -> (ContractReleaseRef, ExpectedRouteC
 fn service_definition_requires_exact_release_method_indices_names_and_access() {
     let release = release();
     let route_name = unique_name("validated");
-    ServiceDefinition::new(
-        &release,
-        release.reference(),
-        &route_name,
-        methods(),
-        Arc::new(Echo),
-    )
-    .expect("exact method definition");
+    ServiceDefinition::new(&release, &route_name, methods(), Arc::new(Echo))
+        .expect("exact method definition");
 
     let bad_cases = [
         [
@@ -194,14 +189,8 @@ fn service_definition_requires_exact_release_method_indices_names_and_access() {
     ];
 
     for bad in bad_cases {
-        let error = ServiceDefinition::new(
-            &release,
-            release.reference(),
-            &route_name,
-            bad,
-            Arc::new(Echo),
-        )
-        .expect_err("method mismatch must fail before route construction");
+        let error = ServiceDefinition::new(&release, &route_name, bad, Arc::new(Echo))
+            .expect_err("method mismatch must fail before route construction");
         assert!(matches!(error, Error::Contract(_)));
     }
 }
@@ -216,14 +205,13 @@ fn host_registration_owns_the_server_route_and_idempotent_cleanup() {
     })
     .expect("runtime");
     let host = runtime.host(HostOptions::default()).expect("host");
-    let definition = ServiceDefinition::new(
-        &release,
-        release.reference(),
-        &route_name,
-        methods(),
-        Arc::new(Echo),
-    )
-    .expect("definition");
+    let definition = ServiceDefinition::new(&release, &route_name, methods(), Arc::new(Echo))
+        .expect("definition");
+    assert_eq!(definition.release_ref(), &release.reference());
+    assert_eq!(
+        definition.expected_route(),
+        &release.expected_route(&route_name).unwrap()
+    );
     let mut registration = host.register(definition).expect("register route");
     assert_eq!(registration.route_name(), route_name);
     assert!(!registration.outcome().relay_registered);
@@ -266,14 +254,8 @@ fn dropping_registration_performs_best_effort_route_cleanup() {
     .expect("runtime");
     let host = runtime.host(HostOptions::default()).expect("host");
     let client = {
-        let definition = ServiceDefinition::new(
-            &release,
-            release.reference(),
-            &route_name,
-            methods(),
-            Arc::new(Echo),
-        )
-        .expect("definition");
+        let definition = ServiceDefinition::new(&release, &route_name, methods(), Arc::new(Echo))
+            .expect("definition");
         let registration = host.register(definition).expect("register route");
         let client = runtime
             .connect(
@@ -402,16 +384,10 @@ fn registration_projects_the_core_owned_route_concurrency_state() {
     })
     .expect("runtime");
     let host = runtime.host(HostOptions::default()).expect("host");
-    let definition = ServiceDefinition::new(
-        &release,
-        release.reference(),
-        &route_name,
-        methods(),
-        Arc::new(Echo),
-    )
-    .expect("definition")
-    .with_concurrency(ServiceConcurrencyMode::Exclusive, Some(3), Some(1))
-    .expect("concurrency options");
+    let definition = ServiceDefinition::new(&release, &route_name, methods(), Arc::new(Echo))
+        .expect("definition")
+        .with_concurrency(ServiceConcurrencyMode::Exclusive, Some(3), Some(1))
+        .expect("concurrency options");
     let mut registration = host.register(definition).expect("register route");
     let concurrency = registration.route_concurrency();
     let snapshot = concurrency.snapshot();
@@ -468,14 +444,8 @@ fn ordinary_host_shutdown_withdraws_its_actual_registered_relay_route() {
         .expect("host");
     let route_name = unique_name("relay-shutdown-route");
     let release = release();
-    let definition = ServiceDefinition::new(
-        &release,
-        release.reference(),
-        &route_name,
-        methods(),
-        Arc::new(Echo),
-    )
-    .expect("definition");
+    let definition = ServiceDefinition::new(&release, &route_name, methods(), Arc::new(Echo))
+        .expect("definition");
     let registration = host.register(definition).expect("register route");
     assert!(registration.outcome().relay_registered);
     assert!(

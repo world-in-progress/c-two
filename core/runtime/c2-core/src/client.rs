@@ -17,7 +17,7 @@ use crate::call_execution::{PreparingCall, guard_error, scope_error};
 use crate::client_stream::{CoreResponseStream, StreamTransport};
 use crate::{CallScope, CallScopeError, CallState};
 
-use c2_contract::{ExpectedRouteContract, validate_expected_route_contract};
+use c2_contract::ExpectedRouteContract;
 use c2_http::client::{HttpCallPhase, RelayAwareHttpClient, RelayLocalIpcCandidate};
 use c2_ipc::{IpcCallError, RouteBinding};
 use c2_mem::{BudgetedBuffer, DomainBudget, WritableSlab};
@@ -1674,7 +1674,6 @@ impl NativeEndpointContext {
         attempt: &crate::ConnectAttempt,
     ) -> Result<Client, Error> {
         ensure_owner_process()?;
-        validate_expected_route_contract(&expected)?;
         self.source.runtime.ensure_active_with_attempt(attempt)?;
         let acquire = ClientAcquire::Endpoint(self.source.clone());
         let target = self
@@ -1741,7 +1740,6 @@ impl Runtime {
         (|| {
             let deadline = attempt.deadline();
             crate::connect_deadline::check(deadline, "connect_start")?;
-            validate_expected_route_contract(&expected)?;
             self.ensure_active_with_attempt(attempt)?;
             let acquire = match mode {
                 Connect::DirectIpc { address } => ClientAcquire::Direct { address },
@@ -2088,14 +2086,15 @@ mod tests {
     #[test]
     fn call_specific_refusals_do_not_invalidate_the_shared_target() {
         use c2_error::{C2Error, ErrorCode};
-        let expected = ExpectedRouteContract {
-            route_name: "outcome-target".into(),
-            crm_ns: "test.outcome".into(),
-            crm_name: "Outcome".into(),
-            crm_ver: "1.0.0".into(),
-            abi_hash: "a".repeat(64),
-            signature_hash: "b".repeat(64),
-        };
+        let expected = ExpectedRouteContract::new(
+            "outcome-target",
+            "test.outcome",
+            "Outcome",
+            "1.0.0",
+            "a".repeat(64),
+            "b".repeat(64),
+        )
+        .unwrap();
         let client = RelayAwareHttpClient::new(
             "http://127.0.0.1:9",
             expected,

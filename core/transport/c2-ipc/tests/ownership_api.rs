@@ -46,7 +46,7 @@ const CASES: &[(&str, Probe)] = &[
     ),
     (
         "vuln_peer_free_at_during_owner_borrow",
-        Probe::Fails(&["E0133"]),
+        Probe::Fails(&["E0599"]),
     ),
     (
         "vuln_peer_read_copy_during_borrow",

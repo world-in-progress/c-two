@@ -420,7 +420,6 @@ fn definition(
 ) -> ServiceDefinition {
     ServiceDefinition::new(
         release,
-        release.reference(),
         name,
         [
             MethodDefinition {

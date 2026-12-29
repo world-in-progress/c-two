@@ -55,15 +55,15 @@ pub(crate) struct AttestedRouteContract {
 }
 
 impl AttestedRouteContract {
-    fn expected(&self, name: &str) -> ExpectedRouteContract {
-        ExpectedRouteContract {
-            route_name: name.into(),
-            crm_ns: self.crm_ns.clone(),
-            crm_name: self.crm_name.clone(),
-            crm_ver: self.crm_ver.clone(),
-            abi_hash: self.abi_hash.clone(),
-            signature_hash: self.signature_hash.clone(),
-        }
+    fn expected(&self, name: &str) -> Result<ExpectedRouteContract, c2_contract::ContractError> {
+        ExpectedRouteContract::new(
+            name,
+            self.crm_ns.clone(),
+            self.crm_name.clone(),
+            self.crm_ver.clone(),
+            self.abi_hash.clone(),
+            self.signature_hash.clone(),
+        )
     }
 }
 
@@ -211,27 +211,27 @@ fn existing_contract_mismatch_reason(
     claimed: &ClaimedRouteContract<'_>,
 ) -> Option<String> {
     let expected = claimed.expected;
-    if existing.crm_ns != expected.crm_ns
-        || existing.crm_name != expected.crm_name
-        || existing.crm_ver != expected.crm_ver
-        || existing.abi_hash != expected.abi_hash
-        || existing.signature_hash != expected.signature_hash
+    if existing.crm_ns != expected.crm_ns()
+        || existing.crm_name != expected.crm_name()
+        || existing.crm_ver != expected.crm_ver()
+        || existing.abi_hash != expected.abi_hash()
+        || existing.signature_hash != expected.signature_hash()
         || existing.max_payload_size != claimed.max_payload_size
     {
         return Some(format!(
             "CRM contract mismatch for route '{}': existing {}/{}/{} hashes={}/{} max_payload_size={}, got {}/{}/{} hashes={}/{} max_payload_size={}",
-            expected.route_name,
+            expected.route_name(),
             existing.crm_ns,
             existing.crm_name,
             existing.crm_ver,
             existing.abi_hash,
             existing.signature_hash,
             existing.max_payload_size,
-            expected.crm_ns,
-            expected.crm_name,
-            expected.crm_ver,
-            expected.abi_hash,
-            expected.signature_hash,
+            expected.crm_ns(),
+            expected.crm_name(),
+            expected.crm_ver(),
+            expected.abi_hash(),
+            expected.signature_hash(),
             claimed.max_payload_size
         ));
     }
@@ -264,14 +264,17 @@ pub(crate) async fn read_ipc_route_contract(
     client: &IpcClient,
     route_name: &str,
 ) -> Result<AttestedRouteContract, RouteAttestationError> {
-    let Some(contract) = client.route_contract(route_name) else {
-        return Err(RouteAttestationError::NotFound);
+    let contract = match client.route_contract(route_name) {
+        Some(Ok(contract)) => contract,
+        Some(Err(err)) => {
+            return Err(RouteAttestationError::ContractMismatch {
+                reason: format!(
+                    "IPC upstream route '{route_name}' advertised an invalid CRM contract: {err}"
+                ),
+            });
+        }
+        None => return Err(RouteAttestationError::NotFound),
     };
-    if contract.crm_ns.is_empty() || contract.crm_name.is_empty() || contract.crm_ver.is_empty() {
-        return Err(RouteAttestationError::ContractMismatch {
-            reason: format!("IPC upstream route '{route_name}' did not advertise a CRM contract"),
-        });
-    }
     let binding = client
         .attest_route_for_registration(&contract)
         .await
@@ -281,11 +284,11 @@ pub(crate) async fn read_ipc_route_contract(
     }
     Ok(AttestedRouteContract {
         route_uid: binding.route_uid,
-        crm_ns: contract.crm_ns,
-        crm_name: contract.crm_name,
-        crm_ver: contract.crm_ver,
-        abi_hash: contract.abi_hash,
-        signature_hash: contract.signature_hash,
+        crm_ns: contract.crm_ns().to_owned(),
+        crm_name: contract.crm_name().to_owned(),
+        crm_ver: contract.crm_ver().to_owned(),
+        abi_hash: contract.abi_hash().to_owned(),
+        signature_hash: contract.signature_hash().to_owned(),
         max_payload_size: binding.max_payload_size,
     })
 }
@@ -294,7 +297,7 @@ pub(crate) async fn attest_ipc_route_contract(
     client: &IpcClient,
     claimed: ClaimedRouteContract<'_>,
 ) -> Result<AttestedRouteContract, RouteAttestationError> {
-    let route_name = claimed.expected.route_name.as_str();
+    let route_name = claimed.expected.route_name();
     let binding = client
         .attest_route_for_registration(claimed.expected)
         .await
@@ -303,11 +306,11 @@ pub(crate) async fn attest_ipc_route_contract(
     check_max_payload_size(route_name, claimed.max_payload_size, max_payload_size)?;
     Ok(AttestedRouteContract {
         route_uid: binding.route_uid,
-        crm_ns: claimed.expected.crm_ns.clone(),
-        crm_name: claimed.expected.crm_name.clone(),
-        crm_ver: claimed.expected.crm_ver.clone(),
-        abi_hash: claimed.expected.abi_hash.clone(),
-        signature_hash: claimed.expected.signature_hash.clone(),
+        crm_ns: claimed.expected.crm_ns().to_owned(),
+        crm_name: claimed.expected.crm_name().to_owned(),
+        crm_ver: claimed.expected.crm_ver().to_owned(),
+        abi_hash: claimed.expected.abi_hash().to_owned(),
+        signature_hash: claimed.expected.signature_hash().to_owned(),
         max_payload_size,
     })
 }
@@ -317,7 +320,7 @@ pub(crate) async fn attest_ipc_pending_route_contract(
     registration_token: &str,
     claimed: ClaimedRouteContract<'_>,
 ) -> Result<AttestedRouteContract, RouteAttestationError> {
-    let route_name = claimed.expected.route_name.as_str();
+    let route_name = claimed.expected.route_name();
     let contract = match client
         .acquire_pending_route_attestation(route_name, registration_token)
         .await
@@ -331,23 +334,26 @@ pub(crate) async fn attest_ipc_pending_route_contract(
         }
     };
     let max_payload_size = contract.max_payload_size;
-    let expected = ExpectedRouteContract {
-        route_name: contract.route_name.clone(),
-        crm_ns: contract.crm_ns.clone(),
-        crm_name: contract.crm_name.clone(),
-        crm_ver: contract.crm_ver.clone(),
-        abi_hash: contract.abi_hash.clone(),
-        signature_hash: contract.signature_hash.clone(),
-    };
+    let expected = ExpectedRouteContract::new(
+        contract.route_name.clone(),
+        contract.crm_ns.clone(),
+        contract.crm_name.clone(),
+        contract.crm_ver.clone(),
+        contract.abi_hash.clone(),
+        contract.signature_hash.clone(),
+    )
+    .map_err(|err| RouteAttestationError::ContractMismatch {
+        reason: err.to_string(),
+    })?;
     if claimed.expected != &expected {
         return Err(RouteAttestationError::ContractMismatch {
             reason: format!(
                 "IPC upstream pending route '{route_name}' CRM contract mismatch: claimed {}/{}/{} hashes={}/{}, got {}/{}/{} hashes={}/{}",
-                claimed.expected.crm_ns,
-                claimed.expected.crm_name,
-                claimed.expected.crm_ver,
-                claimed.expected.abi_hash,
-                claimed.expected.signature_hash,
+                claimed.expected.crm_ns(),
+                claimed.expected.crm_name(),
+                claimed.expected.crm_ver(),
+                claimed.expected.abi_hash(),
+                claimed.expected.signature_hash(),
                 contract.crm_ns,
                 contract.crm_name,
                 contract.crm_ver,
@@ -795,8 +801,9 @@ impl<'a> RouteAuthority<'a> {
         validate_server_instance_id_value(&owner.server_instance_id)
             .map_err(|reason| ControlError::InvalidServerInstanceId { reason })?;
         let contract = &registration.contract;
-        c2_contract::validate_expected_route_contract(&contract.expected(&owner.name)).map_err(
-            |err| ControlError::ContractMismatch {
+        contract
+            .expected(&owner.name)
+            .map_err(|err| ControlError::ContractMismatch {
                 reason: err.to_string(),
             },
         )?;
@@ -836,7 +843,12 @@ impl<'a> RouteAuthority<'a> {
         if intent.is_some()
             && let Some(previous) = route_table.intent_expected_contract(&name)
         {
-            let current = contract.expected(&name);
+            let current =
+                contract
+                    .expected(&name)
+                    .map_err(|err| ControlError::ContractMismatch {
+                        reason: err.to_string(),
+                    })?;
             if current != previous {
                 return Err(ControlError::ContractMismatch {
                     reason: format!(
@@ -874,14 +886,17 @@ impl<'a> RouteAuthority<'a> {
             if existing_server_id == server_id {
                 if existing_address == address {
                     if existing_server_instance_id == server_instance_id {
-                        let expected = ExpectedRouteContract {
-                            route_name: name.clone(),
-                            crm_ns: crm_ns.clone(),
-                            crm_name: crm_name.clone(),
-                            crm_ver: crm_ver.clone(),
-                            abi_hash: abi_hash.clone(),
-                            signature_hash: signature_hash.clone(),
-                        };
+                        let expected = ExpectedRouteContract::new(
+                            name.clone(),
+                            crm_ns.clone(),
+                            crm_name.clone(),
+                            crm_ver.clone(),
+                            abi_hash.clone(),
+                            signature_hash.clone(),
+                        )
+                        .map_err(|err| ControlError::ContractMismatch {
+                            reason: err.to_string(),
+                        })?;
                         if let Some(reason) = existing_contract_mismatch_reason(
                             &existing,
                             &ClaimedRouteContract {

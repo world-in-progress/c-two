@@ -50,7 +50,6 @@ fn definition(
 ) -> ServiceDefinition {
     ServiceDefinition::new(
         release,
-        release.reference(),
         route_name,
         [MethodDefinition {
             index: 0,

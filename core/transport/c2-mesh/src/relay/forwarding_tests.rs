@@ -944,14 +944,15 @@ async fn capacity_rejection_case(kind: CapacityRequest) {
             })
         });
         let eager_client = if kind == CapacityRequest::ControlledEager {
-            let expected = c2_contract::ExpectedRouteContract {
-                route_name: entry.name.clone(),
-                crm_ns: entry.crm_ns.clone(),
-                crm_name: entry.crm_name.clone(),
-                crm_ver: entry.crm_ver.clone(),
-                abi_hash: entry.abi_hash.clone(),
-                signature_hash: entry.signature_hash.clone(),
-            };
+            let expected = c2_contract::ExpectedRouteContract::new(
+                entry.name.clone(),
+                entry.crm_ns.clone(),
+                entry.crm_name.clone(),
+                entry.crm_ver.clone(),
+                entry.abi_hash.clone(),
+                entry.signature_hash.clone(),
+            )
+            .unwrap();
             let config = c2_http::client::RelayAwareClientConfig {
                 max_attempts: 3,
                 ..Default::default()

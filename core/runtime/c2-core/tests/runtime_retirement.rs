@@ -92,7 +92,6 @@ fn definition() -> ServiceDefinition {
     let release = release();
     ServiceDefinition::new(
         &release,
-        release.reference(),
         "echo",
         [
             MethodDefinition {
@@ -118,7 +117,6 @@ fn gated_definition(
     let release = release();
     ServiceDefinition::new(
         &release,
-        release.reference(),
         "echo",
         [
             MethodDefinition {
@@ -712,12 +710,6 @@ fn retirement_keeps_deadline_and_contract_precedence_without_creating_ipc_pool()
     assert!(
         matches!(expired, Error::Semantic(error) if error.code == ErrorCode::CallDeadlineExceeded)
     );
-    let mut invalid = expected.clone();
-    invalid.abi_hash.clear();
-    assert!(matches!(
-        runtime.connect(invalid, mode.clone()),
-        Err(Error::Contract(_))
-    ));
     assert_retired(runtime.connect(expected, mode));
     assert!(!runtime.local_endpoint_frozen());
     assert!(!runtime.client_config_frozen());

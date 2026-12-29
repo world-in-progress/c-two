@@ -354,7 +354,7 @@ def test_prepared_close_keeps_native_dispatch_failure_as_primary(stream):
     close_calls = []
 
     class PreparedCall:
-        def call(self, _method, _data):
+        def call(self, _data):
             raise dispatched
 
         def stream(self, _data):
@@ -365,16 +365,14 @@ def test_prepared_close_keeps_native_dispatch_failure_as_primary(stream):
             raise RuntimeError('close failed')
 
     class Client:
-        supports_direct_call = False
-
-        def prepare_call(self, _method):
+        def begin_call(self, _method):
             return PreparedCall()
 
-        begin_stream = prepare_call
+        begin_stream = begin_call
 
     class Contract:
         direction = '->'
-        client = Client()
+        client = CRMProxy.ipc(Client(), 'dispatch-error')
 
     def fetch(self) -> object: ...
     def steps(self) -> Iterator[object]: ...
@@ -464,3 +462,119 @@ def test_metadata_limits_apply_to_the_final_overlay():
     cc.with_call_options(full, metadata={'a': '', 'extra': 'x' * 4091})
     with pytest.raises(ValueError):
         cc.with_call_options(full, metadata={'d': 'x' * 4093})
+
+
+def test_call_options_copy_slotted_crm_state():
+    class Base:
+        __slots__ = ('__label', 'unset')
+
+        def __init__(self):
+            self.__label = object()
+
+        @property
+        def label(self):
+            return self.__label
+
+    @cc.crm(namespace='test.slotted_options', version='0.1.0')
+    class Slotted(Base):
+        __slots__ = {'state': 'Shared application state'}
+
+        def __init__(self):
+            super().__init__()
+            self.state = []
+
+        def ping(self) -> str: ...
+
+    class Resource:
+        def ping(self) -> str:
+            return cc.current_call_context().metadata.get('trace', 'original')
+
+    original = Slotted()
+    original.client = CRMProxy.thread_local(Resource())
+    try:
+        with cc.with_call_options(original, metadata={'trace': 'view'}) as view:
+            assert type(view) is Slotted
+            assert not hasattr(view, '__dict__')
+            assert not hasattr(view, 'unset')
+            assert view.label is original.label
+            assert view.state is original.state
+            assert view.client is not original.client
+            assert view.ping() == 'view'
+        assert original.ping() == 'original'
+    finally:
+        cc.close(original)
+
+
+def test_slotted_crm_hooks_frozen_dataclass_and_class_defaults():
+    from dataclasses import dataclass
+
+    @cc.crm(namespace='test.slotted_edge', version='0.1.0')
+    class WithGetAttr:
+        __slots__ = ()
+        client = None
+
+        def __getattr__(self, name):
+            if name == 'missing_probe':
+                return self.direction
+            raise AttributeError(name)
+
+        def ping(self) -> str: ...
+
+    assert WithGetAttr.direction == '->'
+    instance = WithGetAttr()
+    assert instance.direction == '->'
+    assert instance.missing_probe == '->'
+    with pytest.raises(AttributeError):
+        _ = instance.nope
+
+    @cc.crm(namespace='test.slotted_edge', version='0.1.0')
+    @dataclass(frozen=True, slots=True)
+    class FrozenSlotted:
+        tag: str = 'default'
+
+        def ping(self) -> str: ...
+
+    class Resource:
+        def ping(self) -> str:
+            return cc.current_call_context().metadata.get('trace', 'original')
+
+    rt = cc.Runtime(inherit_env=False)
+    try:
+        rt.register(FrozenSlotted, Resource(), name='frozen')
+        try:
+            conn = rt.connect(FrozenSlotted, name='frozen', address=rt.server_address())
+            try:
+                assert conn.tag == 'default'
+                assert conn.ping() == 'original'
+                with cc.with_call_options(conn, metadata={'trace': 'frozen-view'}) as view:
+                    assert view.tag == 'default'
+                    assert view.ping() == 'frozen-view'
+            finally:
+                cc.close(conn)
+        finally:
+            rt.unregister('frozen')
+    finally:
+        rt.shutdown()
+
+    @cc.crm(namespace='test.slotted_edge', version='0.1.0')
+    class WriteOnceClient:
+        __slots__ = ('label',)
+
+        def __init__(self):
+            object.__setattr__(self, 'label', 'ok')
+
+        def __setattr__(self, name, value):
+            if hasattr(self, name):
+                raise AttributeError(f'{name} already assigned')
+            object.__setattr__(self, name, value)
+
+        def ping(self) -> str: ...
+
+    wo = WriteOnceClient()
+    wo.client = CRMProxy.thread_local(Resource())
+    try:
+        with cc.with_call_options(wo, metadata={'trace': 'once-view'}) as view:
+            assert view.label == 'ok'
+            assert view.ping() == 'once-view'
+    finally:
+        cc.close(wo)
