@@ -175,7 +175,7 @@ const BANNER: &str = include_str!("../assets/banner_unicode.txt");
 Regenerate the banner from `docs/assets/logo_bw.png` with:
 
 ```bash
-uv run --python 3.11 --group banner tools/dev/generate_banner.py
+uv run --no-project --with pillow tools/dev/generate_banner.py
 ```
 
 ## Release
