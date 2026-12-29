@@ -934,7 +934,7 @@ pub fn reap_endpoint(
     if credential.endpoint() != endpoint {
         return EndpointReapResult::StaleTarget;
     }
-    platform::reap_endpoint(credential.endpoint(), credential)
+    platform::reap_endpoint(credential)
 }
 
 #[cfg(test)]

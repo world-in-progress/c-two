@@ -303,15 +303,7 @@ pub(crate) fn inspect_endpoint(_endpoint: &LocalEndpoint) -> EndpointInspection 
     EndpointInspection::KernelManaged
 }
 
-pub(crate) fn reap_endpoint(
-    endpoint: &LocalEndpoint,
-    credential: &EndpointCredential,
-) -> EndpointReapResult {
-    // A credential for another logical endpoint is a stale target on every
-    // platform, so callers can separate a mismatch from "nothing to collect".
-    if credential.endpoint() != endpoint {
-        return EndpointReapResult::StaleTarget;
-    }
+pub(crate) fn reap_endpoint(_credential: &EndpointCredential) -> EndpointReapResult {
     EndpointReapResult::NotApplicable
 }
 
@@ -515,7 +507,7 @@ mod tests {
         let credential = EndpointCredential::kernel_managed(owned.clone());
         assert_eq!(credential.endpoint(), &owned);
         assert!(matches!(
-            reap_endpoint(&other, &credential),
+            crate::reap_endpoint(&other, &credential),
             EndpointReapResult::StaleTarget
         ));
     }
@@ -531,7 +523,7 @@ mod tests {
             EndpointInspection::KernelManaged
         ));
         assert!(matches!(
-            reap_endpoint(&target, &credential),
+            crate::reap_endpoint(&target, &credential),
             EndpointReapResult::NotApplicable
         ));
     }

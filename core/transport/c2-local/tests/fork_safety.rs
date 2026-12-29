@@ -47,6 +47,15 @@ fn main() {
         std::io::Error::last_os_error().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    let dir_probe = fs::File::open(root.path()).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(dir_probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     let client = UnixStream::connect(Path::new(endpoint.os_name())).unwrap();
     let accepted = runtime.block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
@@ -59,6 +68,11 @@ fn main() {
     drop(client);
 
     assert!(matches!(listener.close(), EndpointReapResult::Reaped));
+    assert_eq!(
+        unsafe { libc::flock(dir_probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    drop(dir_probe);
     let rebound = LocalListener::bind(&endpoint).expect("parent retired the original endpoint");
     assert!(matches!(rebound.close(), EndpointReapResult::Reaped));
 }

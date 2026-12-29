@@ -23,8 +23,8 @@
 
 use crate::unix_common::{
     BoundSocketGuard, EndpointDirectory, EndpointNames, SocketIdentity, SweepLease,
-    dirfd_relative_socket_path, fstat, listen_verified_socket, probe_listener_is_live, same_file,
-    set_socket_permissions, socket_unverified, stat_is,
+    directory_is_current, dirfd_relative_socket_path, fstat, listen_verified_socket,
+    probe_listener_is_live, same_file, socket_unverified, stat_is,
 };
 use crate::{
     EndpointCredential, EndpointInspection, EndpointReapResult, EndpointUnverifiedReason,
@@ -38,6 +38,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 mod directories;
@@ -78,14 +79,31 @@ pub(crate) mod barrier {
         })
     }
 
-    /// Arms the one-shot rendezvous for exactly `root`.
-    pub(crate) fn arm(root: &Path) {
+    pub(crate) struct Guard {
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            disarm();
+        }
+    }
+
+    /// Arms the one-shot rendezvous for exactly `root`, serializing callers
+    /// across parallel tests until the returned guard drops.
+    pub(crate) fn arm(root: &Path) -> Guard {
+        static SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
+        let serial = SERIAL
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (lock, cvar) = state();
         let mut gate = lock.lock().unwrap();
         gate.root = Some(root.to_owned());
         gate.entered = false;
         gate.released = false;
         cvar.notify_all();
+        Guard { _serial: serial }
     }
 
     /// Disarms the rendezvous and wakes any waiter. Must run even when a test
@@ -247,31 +265,8 @@ fn write_record(file: &File, record: &OwnerRecord) -> io::Result<()> {
             "injected managed owner record write failure",
         ));
     }
-    if let Some(limit) = partial_write_limit(&bytes) {
-        file.write_all_at(&bytes[..limit], 0)?;
-        return file.set_len(limit as u64);
-    }
     file.write_all_at(&bytes, 0)?;
     file.set_len(bytes.len() as u64)
-}
-
-/// A partial write is written through the same positional API and truncated, so
-/// the subsequent read-back is a real short record rather than a simulated
-/// error code.
-#[cfg(test)]
-fn partial_write_limit(bytes: &[u8]) -> Option<usize> {
-    if crate::unix_common::fault::take_if(
-        crate::unix_common::fault::Failure::ManagedRecordPartialWrite,
-    ) {
-        Some(bytes.len().saturating_sub(1).max(1))
-    } else {
-        None
-    }
-}
-
-#[cfg(not(test))]
-fn partial_write_limit(_bytes: &[u8]) -> Option<usize> {
-    None
 }
 
 fn endpoint_stem(endpoint: &LocalEndpoint) -> io::Result<OsString> {
@@ -335,6 +330,7 @@ fn record_matches_endpoint(record: &OwnerRecord, endpoint: &LocalEndpoint) -> bo
 pub(crate) enum NamespaceError {
     Absent,
     Busy,
+    DirectoryBusy,
     Unverified(EndpointUnverifiedReason),
     Io(io::Error),
 }
@@ -391,12 +387,49 @@ impl ManagedNamespace {
         create: bool,
         blocking: bool,
     ) -> Result<Self, NamespaceError> {
+        let directories = NamespaceDirectories::open(root, create)?;
+        Self::open_with_directories(root, directories, create, blocking)
+    }
+
+    /// Opens the namespace for bind while acquiring the listener's shared
+    /// directory flock *before* locking the gate or inspecting/creating the
+    /// marker. A concurrent cleaner holding an exclusive directory flock
+    /// finishes before C-Two observes or initializes coordinator files.
+    fn open_for_bind(
+        root: &Path,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(Self, FlockGuard), NamespaceError> {
+        retry_bounded(deadline, || {
+            let directories = NamespaceDirectories::open(root, true)?;
+            let directory_lock = lock_file(
+                directories
+                    .socket_directory()
+                    .map_err(NamespaceError::Io)?
+                    .reopen()
+                    .map_err(NamespaceError::Io)?,
+                libc::LOCK_SH | libc::LOCK_NB,
+            )
+            .map_err(|error| match error {
+                NamespaceError::Busy => NamespaceError::DirectoryBusy,
+                other => other,
+            })?;
+            directories.validate().map_err(NamespaceError::Io)?;
+            let namespace = Self::open_with_directories(root, directories, true, false)?;
+            Ok((namespace, directory_lock))
+        })
+    }
+
+    fn open_with_directories(
+        #[cfg_attr(not(test), allow(unused_variables))] root: &Path,
+        directories: NamespaceDirectories,
+        create: bool,
+        blocking: bool,
+    ) -> Result<Self, NamespaceError> {
         let operation = if blocking {
             libc::LOCK_EX
         } else {
             libc::LOCK_EX | libc::LOCK_NB
         };
-        let directories = NamespaceDirectories::open(root, create)?;
         let directory = &directories.records;
 
         // A marker without its gate must never cause a second coordinator inode
@@ -420,7 +453,7 @@ impl ManagedNamespace {
             return Err(NamespaceError::Absent);
         }
 
-        let gate = lock_gate(
+        let gate = lock_file(
             open_gate(&directory, create && marker_stat.is_none())?,
             operation,
         )?;
@@ -428,7 +461,7 @@ impl ManagedNamespace {
         if crate::unix_common::fault::take_if(crate::unix_common::fault::Failure::GateAfterLock) {
             crate::unix_common::fault::retain_duplicate(&gate);
         }
-        if !gate_entry_is_current(&directory, &gate) {
+        if !gate_entry_is_current(directory, &gate)? {
             return Err(NamespaceError::Unverified(
                 EndpointUnverifiedReason::CoordinatorReplaced,
             ));
@@ -472,7 +505,6 @@ impl ManagedNamespace {
                     ));
                 }
                 write_marker(&directory, &gate)?;
-                validate_marker(&directory, &gate)?;
             }
         }
 
@@ -493,9 +525,22 @@ impl ManagedNamespace {
     /// that the gate entry is still
     /// the coordinator inode. A renamed or replaced directory invalidates every
     /// operation that would otherwise act on it.
-    fn gate_still_named(&self) -> bool {
-        self.directories.validate().is_ok()
-            && gate_entry_is_current(&self.directories.records, &self.gate)
+    fn gate_still_named(&self) -> Result<(), NamespaceError> {
+        if !directory_is_current(self.directories.validate())? {
+            return Err(NamespaceError::Unverified(
+                EndpointUnverifiedReason::UnsafeDirectory,
+            ));
+        }
+        #[cfg(test)]
+        if crate::unix_common::fault::take_if(crate::unix_common::fault::Failure::GateFenceStat) {
+            crate::unix_common::fault::inject(crate::unix_common::fault::Failure::GateEntryStat);
+        }
+        if !gate_entry_is_current(&self.directories.records, &self.gate)? {
+            return Err(NamespaceError::Unverified(
+                EndpointUnverifiedReason::CoordinatorReplaced,
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -532,7 +577,7 @@ fn verify_gate_file(file: &File) -> Result<(), NamespaceError> {
             EndpointUnverifiedReason::ForeignOwner,
         ));
     }
-    if !stat_is(&stat, libc::S_IFREG) || stat.st_mode as libc::mode_t & 0o077 != 0 {
+    if !stat_is(&stat, libc::S_IFREG) || stat.st_mode as libc::mode_t & 0o677 != 0o600 {
         return Err(NamespaceError::Unverified(
             EndpointUnverifiedReason::InvalidOwnership,
         ));
@@ -540,29 +585,42 @@ fn verify_gate_file(file: &File) -> Result<(), NamespaceError> {
     Ok(())
 }
 
-fn lock_gate(gate: File, operation: libc::c_int) -> Result<FlockGuard, NamespaceError> {
-    if unsafe { libc::flock(gate.as_raw_fd(), operation) } == 0 {
-        return Ok(FlockGuard(gate));
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::WouldBlock {
-        Err(NamespaceError::Busy)
-    } else {
-        Err(NamespaceError::Io(error))
+fn try_flock_fd(fd: libc::c_int, operation: libc::c_int) -> Result<(), NamespaceError> {
+    loop {
+        if unsafe { libc::flock(fd, operation) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Err(NamespaceError::Busy);
+        }
+        return Err(NamespaceError::Io(error));
     }
 }
 
-fn gate_entry_is_current(directory: &EndpointDirectory, gate: &File) -> bool {
-    let Ok(opened) = fstat(gate.as_raw_fd()) else {
-        return false;
-    };
+fn lock_file(file: File, operation: libc::c_int) -> Result<FlockGuard, NamespaceError> {
+    try_flock_fd(file.as_raw_fd(), operation)?;
+    Ok(FlockGuard(file))
+}
+
+fn gate_entry_is_current(directory: &EndpointDirectory, gate: &File) -> io::Result<bool> {
+    #[cfg(test)]
+    if crate::unix_common::fault::take_if(crate::unix_common::fault::Failure::GateFstat) {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    let opened = fstat(gate.as_raw_fd())?;
     // The coordinator inode is a long-lived constant: it is never unlinked by
     // this protocol and a replacement entry is always unverifiable.
-    directory
-        .stat(&gate_name())
-        .ok()
-        .flatten()
-        .is_some_and(|current| same_file(&opened, &current))
+    #[cfg(test)]
+    if crate::unix_common::fault::take_if(crate::unix_common::fault::Failure::GateEntryStat) {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    Ok(directory
+        .stat(&gate_name())?
+        .is_some_and(|current| same_file(&opened, &current)))
 }
 
 /// Whether a namespace already holds endpoint objects.
@@ -618,7 +676,7 @@ fn gate_nonce(gate: &File) -> Result<[u8; 16], NamespaceError> {
 fn write_marker(directory: &EndpointDirectory, gate: &File) -> Result<(), NamespaceError> {
     // Only first initialization, under the gate and after a complete scan,
     // may assign an identity. A marker-bearing empty/replaced gate is rejected
-    // by validate_marker and never reaches this path.
+    // when opening the marker and never reaches this path.
     if gate.metadata().map_err(NamespaceError::Io)?.len() == 0 {
         let mut identity = Vec::with_capacity(GATE_IDENTITY_LEN);
         identity.extend_from_slice(GATE_MAGIC);
@@ -649,6 +707,13 @@ fn write_marker(directory: &EndpointDirectory, gate: &File) -> Result<(), Namesp
             ))
         })?;
     let result = (|| -> io::Result<()> {
+        let marker_stat = fstat(file.as_raw_fd())?;
+        if marker_stat.st_mode as libc::mode_t & 0o477 != 0o400 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "created namespace marker is not private and owner-readable",
+            ));
+        }
         file.write_all(&bytes)?;
         file.set_len(bytes.len() as u64)?;
         file.sync_all()
@@ -658,10 +723,6 @@ fn write_marker(directory: &EndpointDirectory, gate: &File) -> Result<(), Namesp
         return Err(NamespaceError::Io(error));
     }
     Ok(())
-}
-
-fn validate_marker(directory: &EndpointDirectory, gate: &File) -> Result<(), NamespaceError> {
-    validate_marker_contents(gate, &open_verified_marker(directory)?)
 }
 
 fn open_verified_marker(directory: &EndpointDirectory) -> Result<File, NamespaceError> {
@@ -678,7 +739,7 @@ fn open_verified_marker(directory: &EndpointDirectory) -> Result<File, Namespace
     }
     if !stat_is(&stat, libc::S_IFREG)
         || stat.st_uid != unsafe { libc::geteuid() }
-        || stat.st_mode as libc::mode_t & 0o077 != 0
+        || stat.st_mode as libc::mode_t & 0o477 != 0o400
     {
         return Err(NamespaceError::Unverified(
             EndpointUnverifiedReason::CoordinatorReplaced,
@@ -748,7 +809,7 @@ fn verify_lease_entry(
     }
     if !stat_is(&opened, libc::S_IFREG)
         || opened.st_uid != unsafe { libc::geteuid() }
-        || opened.st_mode as libc::mode_t & 0o077 != 0
+        || opened.st_mode as libc::mode_t & 0o677 != 0o600
     {
         return Err(NamespaceError::Unverified(
             EndpointUnverifiedReason::InvalidOwnership,
@@ -777,7 +838,7 @@ fn verify_lease_entry(
 fn lease_entry_unverified(stat: &libc::stat) -> Option<EndpointUnverifiedReason> {
     if stat_is(stat, libc::S_IFLNK) {
         Some(EndpointUnverifiedReason::Symlink)
-    } else if !stat_is(stat, libc::S_IFREG) || stat.st_mode as libc::mode_t & 0o077 != 0 {
+    } else if !stat_is(stat, libc::S_IFREG) || stat.st_mode as libc::mode_t & 0o677 != 0o600 {
         Some(EndpointUnverifiedReason::InvalidOwnership)
     } else if stat.st_uid != unsafe { libc::geteuid() } {
         Some(EndpointUnverifiedReason::ForeignOwner)
@@ -801,7 +862,7 @@ fn try_lock_lease(file: &File) -> io::Result<()> {
 fn namespace_reap_error(error: NamespaceError) -> EndpointReapResult {
     match error {
         NamespaceError::Absent => EndpointReapResult::AlreadyAbsent,
-        NamespaceError::Busy => EndpointReapResult::Busy,
+        NamespaceError::Busy | NamespaceError::DirectoryBusy => EndpointReapResult::Busy,
         NamespaceError::Unverified(reason) => EndpointReapResult::Unverified(reason),
         NamespaceError::Io(error) => EndpointReapResult::IoError(error),
     }
@@ -810,10 +871,9 @@ fn namespace_reap_error(error: NamespaceError) -> EndpointReapResult {
 fn namespace_inspection_error(error: NamespaceError) -> EndpointInspection {
     match error {
         NamespaceError::Absent => EndpointInspection::Absent,
-        NamespaceError::Busy => EndpointInspection::IoError(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "managed namespace gate is busy",
-        )),
+        NamespaceError::Busy | NamespaceError::DirectoryBusy => EndpointInspection::IoError(
+            io::Error::new(io::ErrorKind::WouldBlock, "managed namespace gate is busy"),
+        ),
         NamespaceError::Unverified(reason) => EndpointInspection::Unverified(reason),
         NamespaceError::Io(error) => EndpointInspection::IoError(error),
     }
@@ -828,6 +888,10 @@ fn namespace_bind_error(error: NamespaceError) -> io::Error {
         NamespaceError::Busy => io::Error::new(
             io::ErrorKind::WouldBlock,
             "managed endpoint namespace gate is busy",
+        ),
+        NamespaceError::DirectoryBusy => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "managed endpoint namespace directory is busy",
         ),
         NamespaceError::Unverified(reason) => unverified_bind_error(reason),
         NamespaceError::Io(error) => error,
@@ -862,23 +926,26 @@ fn verified_socket_stat(
     Ok(stat)
 }
 
-/// Wait under the caller's deadline, or retain the default 50-attempt guard
-/// for cleanup and callers without a startup budget.
-fn open_root_bounded(
-    root: &Path,
-    create: bool,
+/// Retry a non-blocking lock acquisition under the caller's deadline, or
+/// retain the default 50-attempt guard for cleanup and callers without a
+/// startup budget.
+fn retry_bounded<T>(
     deadline: Option<std::time::Instant>,
-) -> Result<ManagedNamespace, NamespaceError> {
+    mut step: impl FnMut() -> Result<T, NamespaceError>,
+) -> Result<T, NamespaceError> {
     const ATTEMPTS: usize = 50;
     let pause = std::time::Duration::from_millis(2);
     let mut attempts = 0;
+    let mut last_busy = NamespaceError::Busy;
     loop {
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            return Err(NamespaceError::Busy);
+            return Err(last_busy);
         }
-        match ManagedNamespace::open_root(root, create, false) {
-            Ok(namespace) => return Ok(namespace),
-            Err(NamespaceError::Busy) => {}
+        match step() {
+            Ok(value) => return Ok(value),
+            Err(error @ (NamespaceError::Busy | NamespaceError::DirectoryBusy)) => {
+                last_busy = error;
+            }
             Err(error) => return Err(error),
         }
         attempts += 1;
@@ -886,11 +953,21 @@ fn open_root_bounded(
             Some(deadline) => {
                 pause.min(deadline.saturating_duration_since(std::time::Instant::now()))
             }
-            None if attempts == ATTEMPTS => return Err(NamespaceError::Busy),
+            None if attempts == ATTEMPTS => return Err(last_busy),
             None => pause,
         };
         std::thread::sleep(wait);
     }
+}
+
+fn open_root_bounded(
+    root: &Path,
+    create: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<ManagedNamespace, NamespaceError> {
+    retry_bounded(deadline, || {
+        ManagedNamespace::open_root(root, create, false)
+    })
 }
 
 /// Binds the managed socket inside the exact verified directory.
@@ -977,8 +1054,8 @@ fn retire_owned(
     lease: &File,
     expected: &OwnerRecord,
 ) -> EndpointReapResult {
-    if !namespace.gate_still_named() {
-        return EndpointReapResult::Unverified(EndpointUnverifiedReason::CoordinatorReplaced);
+    if let Err(error) = namespace.gate_still_named() {
+        return namespace_reap_error(error);
     }
     let names = match managed_names(endpoint) {
         Ok(names) => names,
@@ -1031,10 +1108,14 @@ fn retire_listener_with_namespace(
     lease: &Lease,
     record: &OwnerRecord,
 ) -> EndpointReapResult {
-    if directories_pin
-        .is_some_and(|directories| !directories.same_as(&namespace.directories).unwrap_or(false))
-    {
-        return EndpointReapResult::Unverified(EndpointUnverifiedReason::UnsafeDirectory);
+    if let Some(directories) = directories_pin {
+        match directories.same_as(&namespace.directories) {
+            Ok(true) => {}
+            Ok(false) => {
+                return EndpointReapResult::Unverified(EndpointUnverifiedReason::UnsafeDirectory);
+            }
+            Err(error) => return EndpointReapResult::IoError(error),
+        }
     }
     retire_owned(namespace, endpoint, lease.file(), record)
 }
@@ -1082,10 +1163,42 @@ impl Drop for Lease {
     }
 }
 
-/// The Drop worker owns the listener's lease and original gate pin until its
-/// bounded retirement attempt ends. Field order releases the lease first.
+static DROP_RETIREMENTS_SUCCEEDED: AtomicUsize = AtomicUsize::new(0);
+static DROP_RETIREMENTS_FAILED: AtomicUsize = AtomicUsize::new(0);
+
+/// Writes Drop diagnostics without panicking when stderr is closed or broken.
+fn write_drop_warning(message: &str) {
+    let _ = io::Write::write_all(&mut io::stderr(), message.as_bytes());
+}
+
+fn observe_drop_retirement(
+    endpoint_address: &str,
+    outcome: &Result<EndpointReapResult, NamespaceError>,
+) {
+    match outcome {
+        Ok(EndpointReapResult::Reaped | EndpointReapResult::AlreadyAbsent) => {
+            DROP_RETIREMENTS_SUCCEEDED.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(outcome) => {
+            DROP_RETIREMENTS_FAILED.fetch_add(1, Ordering::Relaxed);
+            write_drop_warning(&format!(
+                "Warning: could not retire local endpoint {endpoint_address} during Drop: {outcome:?}\n"
+            ));
+        }
+        Err(error) => {
+            DROP_RETIREMENTS_FAILED.fetch_add(1, Ordering::Relaxed);
+            write_drop_warning(&format!(
+                "Warning: could not open namespace to retire local endpoint {endpoint_address} during Drop: {error:?}\n"
+            ));
+        }
+    }
+}
+
+/// The Drop worker retains ownership through its bounded attempt. Field order
+/// releases the lease, then the namespace flock, then the gate pin.
 struct DropRetirement {
     lease: Lease,
+    _directory_lock: FlockGuard,
     _gate_pin: File,
     directories_pin: Option<NamespaceDirectories>,
     root: PathBuf,
@@ -1099,6 +1212,7 @@ struct DropRetirement {
 struct DropRetryObserver {
     started: std::sync::mpsc::Sender<()>,
     resume: std::sync::mpsc::Receiver<()>,
+    finished: std::sync::mpsc::Sender<Result<EndpointReapResult, NamespaceError>>,
 }
 
 impl DropRetirement {
@@ -1108,14 +1222,27 @@ impl DropRetirement {
             observer.started.send(()).unwrap();
             observer.resume.recv().unwrap();
         }
-        if let Ok(namespace) = open_root_bounded(&self.root, false, None) {
-            let _ = retire_listener_with_namespace(
+        let endpoint_address = self.endpoint.address().to_owned();
+        let outcome = open_root_bounded(&self.root, false, None).map(|namespace| {
+            retire_listener_with_namespace(
                 &namespace,
                 self.directories_pin.as_ref(),
                 &self.endpoint,
                 &self.lease,
                 &self.record,
-            );
+            )
+        });
+        #[cfg(test)]
+        let finished = self
+            .retry_observer
+            .as_ref()
+            .map(|observer| observer.finished.clone());
+        // Release lease, directory flock, and gate pin before diagnostic I/O.
+        drop(self);
+        observe_drop_retirement(&endpoint_address, &outcome);
+        #[cfg(test)]
+        if let Some(finished) = finished {
+            let _ = finished.send(outcome);
         }
     }
 }
@@ -1136,7 +1263,7 @@ impl Drop for BindLeaseGuard<'_> {
             return;
         }
         if !self.created
-            || !self.namespace.gate_still_named()
+            || self.namespace.gate_still_named().is_err()
             || verify_lease_entry(
                 &self.namespace.directories.records,
                 &self.names.lock,
@@ -1169,11 +1296,12 @@ pub(crate) struct ManagedListener {
     identity: SocketIdentity,
     record: OwnerRecord,
     root: PathBuf,
+    // Release in order: endpoint lease, namespace flock, original gate pin.
     lease: Option<Lease>,
+    directory_lock: Option<FlockGuard>,
     // Pin the original OS coordinator object for the entire listener lifetime,
     // including a close/drop that cannot reacquire its named gate. Namespace
     // Drop releases the shared OFD flock; this descriptor holds only the inode.
-    // Field order releases the lease before this last listener pin closes.
     _gate_pin: Option<File>,
     directories_pin: Option<NamespaceDirectories>,
     #[cfg(test)]
@@ -1268,17 +1396,28 @@ impl ManagedListener {
         };
         match ManagedNamespace::open_root(&self.root, false, false) {
             Ok(namespace) => {
-                let _ = retire_listener_with_namespace(
+                let outcome = retire_listener_with_namespace(
                     &namespace,
                     self.directories_pin.as_ref(),
                     &self.endpoint,
                     &lease,
                     &self.record,
                 );
+                // Release gate, lease, directory flock, and gate pin before diagnostic I/O.
+                drop(namespace);
+                drop(lease);
+                self.directory_lock.take();
+                self._gate_pin.take();
+                self.directories_pin.take();
+                observe_drop_retirement(self.endpoint.address(), &Ok(outcome));
             }
             Err(NamespaceError::Busy) => {
                 let retirement = DropRetirement {
                     lease,
+                    _directory_lock: self
+                        .directory_lock
+                        .take()
+                        .expect("bound listener locks its namespace"),
                     _gate_pin: self._gate_pin.take().expect("bound listener pins its gate"),
                     directories_pin: self.directories_pin.take(),
                     root: self.root.clone(),
@@ -1287,11 +1426,24 @@ impl ManagedListener {
                     #[cfg(test)]
                     retry_observer: self.retry_observer.take(),
                 };
-                let _ = std::thread::Builder::new()
+                if let Err(error) = std::thread::Builder::new()
                     .name("c2-local-drop-retire".into())
-                    .spawn(move || retirement.run());
+                    .spawn(move || retirement.run())
+                {
+                    DROP_RETIREMENTS_FAILED.fetch_add(1, Ordering::Relaxed);
+                    write_drop_warning(&format!(
+                        "Warning: could not start Drop retirement for local endpoint {}: {error}\n",
+                        self.endpoint.address()
+                    ));
+                }
             }
-            Err(_) => {}
+            Err(error) => {
+                drop(lease);
+                self.directory_lock.take();
+                self._gate_pin.take();
+                self.directories_pin.take();
+                observe_drop_retirement(self.endpoint.address(), &Err(error));
+            }
         }
     }
     /// Test-only: simulate a process exit without destructors, leaving the
@@ -1366,8 +1518,12 @@ fn bind_at(
             "endpoint context does not match namespace",
         ));
     }
-    let namespace = open_root_bounded(root, true, deadline).map_err(namespace_bind_error)?;
+    let (namespace, directory_lock) =
+        ManagedNamespace::open_for_bind(root, deadline).map_err(namespace_bind_error)?;
     let gate_pin = namespace.gate.try_clone()?;
+    // Declared before both rollback guards so rollback completes before
+    // releasing the lease and directory flock.
+    let directory_lock = directory_lock;
     let names = managed_names(endpoint)?;
     let (file, created) = match namespace.directories.records.open_file(
         &names.lock,
@@ -1387,7 +1543,6 @@ fn bind_at(
         ),
         Err(error) => return Err(error),
     };
-    // Declared before both rollback guards: unlock only after they finish.
     let lease = Lease(Some(file));
     let mut lease_guard = BindLeaseGuard {
         namespace: &namespace,
@@ -1396,8 +1551,25 @@ fn bind_at(
         created,
         socket_bound: false,
     };
-    verify_lease_entry(&namespace.directories.records, &names.lock, lease.file())
-        .map_err(namespace_bind_error)?;
+    if let Err(error) =
+        verify_lease_entry(&namespace.directories.records, &names.lock, lease.file())
+    {
+        if created
+            && namespace.gate_still_named().is_ok()
+            && fstat(lease.file().as_raw_fd()).ok().is_some_and(|opened| {
+                namespace
+                    .directories
+                    .records
+                    .stat(&names.lock)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|current| same_file(&opened, &current))
+            })
+        {
+            let _ = namespace.directories.records.unlink(&names.lock);
+        }
+        return Err(namespace_bind_error(error));
+    }
     if let Err(error) = try_lock_lease(lease.file()) {
         return Err(if error.kind() == io::ErrorKind::WouldBlock {
             endpoint_in_use()
@@ -1436,11 +1608,7 @@ fn bind_at(
     // the gate identity after the stale-socket work, then bind through the
     // verified descriptor: an absolute path could have been redirected to a
     // replacement directory by a concurrent rename in between.
-    if !namespace.gate_still_named() {
-        return Err(unverified_bind_error(
-            EndpointUnverifiedReason::CoordinatorReplaced,
-        ));
-    }
+    namespace.gate_still_named().map_err(namespace_bind_error)?;
     let socket = bind_in_verified_directory(&namespace, &names)?;
     lease_guard.socket_bound = true;
     // Everything after a successful bind either completes initialization or
@@ -1452,7 +1620,7 @@ fn bind_at(
         &names,
         lease.file(),
     )?;
-    set_socket_permissions(namespace.directory(), &names, &guard)?;
+    namespace.gate_still_named().map_err(namespace_bind_error)?;
     listen_verified_socket(&socket, namespace.directory(), &names, &guard)?;
     socket.set_nonblocking(true)?;
     let std_listener: std::os::unix::net::UnixListener = socket.into();
@@ -1482,15 +1650,6 @@ fn bind_at(
         }
     }
     write_record(lease.file(), &record)?;
-    match read_record(lease.file()) {
-        Ok(Some(readback)) if readback == record => {}
-        Ok(_) => {
-            return Err(unverified_bind_error(
-                EndpointUnverifiedReason::InvalidRecord,
-            ));
-        }
-        Err(error) => return Err(error),
-    }
     // The recorded identity must still name the entry this bind created. A
     // foreign replacement stays in place and is never withdrawn by rollback.
     match verified_socket_stat(namespace.directories.socket_directory()?, &names) {
@@ -1516,6 +1675,7 @@ fn bind_at(
         record,
         root: root.to_owned(),
         lease: Some(lease),
+        directory_lock: Some(directory_lock),
         _gate_pin: Some(gate_pin),
         directories_pin: namespace
             .directories
@@ -1595,11 +1755,8 @@ pub(crate) fn read_lease_record(
 fn reap_locked(
     namespace: &ManagedNamespace,
     endpoint: &LocalEndpoint,
-    expected: Option<(SocketIdentity, [u8; 16])>,
+    expected: (SocketIdentity, [u8; 16]),
 ) -> EndpointReapResult {
-    if !namespace.gate_still_named() {
-        return EndpointReapResult::Unverified(EndpointUnverifiedReason::CoordinatorReplaced);
-    }
     let names = match managed_names(endpoint) {
         Ok(names) => names,
         Err(error) => return EndpointReapResult::IoError(error),
@@ -1619,7 +1776,10 @@ fn reap_locked(
     };
     let Some(lease_stat) = lease_stat else {
         return match socket_stat {
-            None => EndpointReapResult::AlreadyAbsent,
+            None => match namespace.gate_still_named() {
+                Ok(()) => EndpointReapResult::AlreadyAbsent,
+                Err(error) => namespace_reap_error(error),
+            },
             Some(_) => EndpointReapResult::Unverified(EndpointUnverifiedReason::MissingOwnership),
         };
     };
@@ -1666,10 +1826,8 @@ fn reap_locked(
     if !record_matches_endpoint(&record, endpoint) {
         return EndpointReapResult::Unverified(EndpointUnverifiedReason::InvalidRecord);
     }
-    if let Some((identity, incarnation)) = expected {
-        if record.identity != identity || record.incarnation != incarnation {
-            return EndpointReapResult::StaleTarget;
-        }
+    if (record.identity, record.incarnation) != expected {
+        return EndpointReapResult::StaleTarget;
     }
     match socket_stat {
         None => {
@@ -1677,10 +1835,18 @@ fn reap_locked(
             // its lease; there is no socket object to compare against.
             let current = match namespace.directories.records.stat(&names.lock) {
                 Ok(Some(stat)) => stat,
-                Ok(None) => return EndpointReapResult::AlreadyAbsent,
+                Ok(None) => {
+                    return match namespace.gate_still_named() {
+                        Ok(()) => EndpointReapResult::AlreadyAbsent,
+                        Err(error) => namespace_reap_error(error),
+                    };
+                }
                 Err(error) => return EndpointReapResult::IoError(error),
             };
-            if !namespace.gate_still_named() || !same_file(&opened_lock, &current) {
+            if let Err(error) = namespace.gate_still_named() {
+                return namespace_reap_error(error);
+            }
+            if !same_file(&opened_lock, &current) {
                 return EndpointReapResult::Unverified(EndpointUnverifiedReason::InvalidOwnership);
             }
             match namespace.directories.records.unlink(&names.lock) {
@@ -1690,16 +1856,11 @@ fn reap_locked(
             }
         }
         Some(socket_stat) => {
-            if let Some(reason) = socket_unverified(&socket_stat) {
-                return EndpointReapResult::Unverified(reason);
-            }
             if identity_of(&socket_stat) != record.identity {
                 return EndpointReapResult::StaleTarget;
             }
-            if !namespace.gate_still_named() {
-                return EndpointReapResult::Unverified(
-                    EndpointUnverifiedReason::CoordinatorReplaced,
-                );
+            if let Err(error) = namespace.gate_still_named() {
+                return namespace_reap_error(error);
             }
             match crate::unix_common::unlink_verified(
                 namespace.directory(),
@@ -1720,12 +1881,12 @@ fn reap_locked(
     }
 }
 
-pub(crate) fn reap_managed(
-    endpoint: &LocalEndpoint,
-    credential: &EndpointCredential,
-) -> EndpointReapResult {
+/// Maintenance tries the gate without waiting so a busy slot cannot stall
+/// the rest of a sweep. The public entry point has matched the address.
+pub(crate) fn reap_managed(credential: &EndpointCredential) -> EndpointReapResult {
+    let endpoint = credential.endpoint();
     let root = match Path::new(endpoint.os_name()).parent() {
-        Some(root) => root.to_owned(),
+        Some(root) => root,
         None => {
             return EndpointReapResult::IoError(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1733,30 +1894,15 @@ pub(crate) fn reap_managed(
             ));
         }
     };
-    reap_managed_at(endpoint, credential, &root)
-}
-
-/// Identity-checked reap against an explicit managed namespace root.
-///
-/// Maintenance never waits for the coordinator gate: another process may hold
-/// it indefinitely, and a shared gate wait would stall every other slot behind
-/// one busy candidate. A busy gate is reported as `Busy` so the caller keeps
-/// its budget and retries on a later pass.
-pub(crate) fn reap_managed_at(
-    endpoint: &LocalEndpoint,
-    credential: &EndpointCredential,
-    root: &Path,
-) -> EndpointReapResult {
-    if credential.endpoint() != endpoint || Path::new(endpoint.os_name()).parent() != Some(root) {
-        return EndpointReapResult::StaleTarget;
-    }
-    let identity = credential.identity();
-    let incarnation = credential.incarnation();
     let namespace = match ManagedNamespace::open_root(root, false, false) {
         Ok(namespace) => namespace,
         Err(error) => return namespace_reap_error(error),
     };
-    reap_locked(&namespace, endpoint, Some((identity, incarnation)))
+    reap_locked(
+        &namespace,
+        endpoint,
+        (credential.identity(), credential.incarnation()),
+    )
 }
 
 /// Reaps one slot found by a sweep. The slot record itself is the proof. The
@@ -1832,11 +1978,7 @@ fn reap_slot_with_directory(
     if stem_expected != stem {
         return EndpointReapResult::Unverified(EndpointUnverifiedReason::InvalidRecord);
     }
-    reap_locked(
-        &namespace,
-        &endpoint,
-        Some((record.identity, record.incarnation)),
-    )
+    reap_locked(&namespace, &endpoint, (record.identity, record.incarnation))
 }
 
 pub(crate) fn inspect_managed(endpoint: &LocalEndpoint) -> EndpointInspection {
@@ -1863,16 +2005,18 @@ pub(crate) fn inspect_managed_at(endpoint: &LocalEndpoint, root: &Path) -> Endpo
         Ok(namespace) => namespace,
         Err(error) => return namespace_inspection_error(error),
     };
-    if !namespace.gate_still_named() {
-        return EndpointInspection::Unverified(EndpointUnverifiedReason::CoordinatorReplaced);
-    }
     let names = match managed_names(endpoint) {
         Ok(names) => names,
         Err(error) => return EndpointInspection::IoError(error),
     };
     let socket_stat = match namespace.directories.socket_stat(&names.socket) {
         Ok(Some(stat)) => stat,
-        Ok(None) => return EndpointInspection::Absent,
+        Ok(None) => {
+            return match namespace.gate_still_named() {
+                Ok(()) => EndpointInspection::Absent,
+                Err(error) => namespace_inspection_error(error),
+            };
+        }
         Err(error) => return EndpointInspection::IoError(error),
     };
     if let Some(reason) = socket_unverified(&socket_stat) {
@@ -1924,7 +2068,12 @@ pub(crate) fn inspect_managed_at(endpoint: &LocalEndpoint, root: &Path) -> Endpo
     }
     let current_socket = match namespace.directories.socket_stat(&names.socket) {
         Ok(Some(stat)) => stat,
-        Ok(None) => return EndpointInspection::Absent,
+        Ok(None) => {
+            return match namespace.gate_still_named() {
+                Ok(()) => EndpointInspection::Absent,
+                Err(error) => namespace_inspection_error(error),
+            };
+        }
         Err(error) => return EndpointInspection::IoError(error),
     };
     let current_lock = namespace.directories.records.stat(&names.lock);
@@ -1946,10 +2095,11 @@ pub(crate) fn inspect_managed_at(endpoint: &LocalEndpoint, root: &Path) -> Endpo
         Ok(stat) => stat,
         Err(error) => return EndpointInspection::IoError(error),
     };
-    if current_lock.is_none_or(|current| !same_file(&opened_lock, &current))
-        || !namespace.gate_still_named()
-    {
+    if current_lock.is_none_or(|current| !same_file(&opened_lock, &current)) {
         return EndpointInspection::Unverified(EndpointUnverifiedReason::RecordMismatch);
+    }
+    if let Err(error) = namespace.gate_still_named() {
+        return namespace_inspection_error(error);
     }
     EndpointInspection::Present(EndpointCredential::unix_managed(
         endpoint.clone(),
@@ -2017,7 +2167,7 @@ impl ManagedSweep {
         let lease = SweepLease::acquire()?;
         let directories = NamespaceDirectories::open(root, false).map_err(namespace_bind_error)?;
         let entries = directories.entries()?;
-        if directories.validate().is_err() {
+        if !directory_is_current(directories.validate())? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "managed namespace changed while opening sweep",
@@ -2050,17 +2200,13 @@ impl ManagedSweep {
                 ..SweepBatch::default()
             };
         }
-        if self.directories.validate().is_err() {
-            self.finish(true);
-            return SweepBatch {
-                round_interrupted: true,
-                namespace_changed: true,
-                ..SweepBatch::default()
-            };
+        let mut batch = SweepBatch::default();
+        if !self.check_directory(&mut batch) {
+            return batch;
         }
         let started = Instant::now();
         let limit = budget.max_entries.max(1);
-        let mut batch = SweepBatch::default();
+        let mut reached_eof = false;
         while batch.entries_visited < limit
             && (batch.entries_visited == 0 || started.elapsed() < budget.max_duration)
         {
@@ -2071,8 +2217,7 @@ impl ManagedSweep {
                 .next();
             match next {
                 None => {
-                    self.finish(false);
-                    batch.round_complete = true;
+                    reached_eof = true;
                     break;
                 }
                 Some(Err(_error)) => {
@@ -2086,13 +2231,32 @@ impl ManagedSweep {
                 }
             }
         }
-        if self.directories.validate().is_err() {
-            self.finish(true);
-            batch.namespace_changed = true;
-            batch.round_interrupted = true;
-            batch.round_complete = false;
+        #[cfg(test)]
+        if crate::unix_common::fault::take_if(
+            crate::unix_common::fault::Failure::SweepFinalDirectoryStat,
+        ) {
+            crate::unix_common::fault::inject(
+                crate::unix_common::fault::Failure::DirectoryPathStat,
+            );
+        }
+        if self.check_directory(&mut batch) && reached_eof {
+            self.finish(false);
+            batch.round_complete = true;
         }
         batch
+    }
+
+    fn check_directory(&mut self, batch: &mut SweepBatch) -> bool {
+        match directory_is_current(self.directories.validate()) {
+            Ok(true) => return true,
+            Ok(false) => {
+                self.finish(true);
+                batch.namespace_changed = true;
+                batch.round_interrupted = true;
+            }
+            Err(error) => self.count(batch, EndpointReapResult::IoError(error), false),
+        }
+        false
     }
 
     fn inspect_entry(&self, entry: &fs::DirEntry, batch: &mut SweepBatch) {
