@@ -1528,9 +1528,18 @@ fn anchor_single_slot_boundary_holds_until_the_upstream_cleans_up() {
             .completed
     );
     wait_until(|| fixture.registration.active_subscribers() == 0);
-    // The slot returns only after the cross-relay upstream is cleaned up.
+    // The slot returns only after the cross-relay upstream is cleaned up and
+    // the anchor forwarding task drops its capacity guard.
+    wait_until(|| {
+        let snapshot = fixture.relay_b.domain_snapshot();
+        snapshot.operations.used_operations == 0
+    });
     let replacement = fixture.sub(&second_client);
     assert_eq!(fixture.registration.active_subscribers(), 1);
     let _ = replacement.close_with_timeout(Some(Duration::from_secs(5)));
     wait_until(|| fixture.registration.active_subscribers() == 0);
+    wait_until(|| {
+        let snapshot = fixture.relay_b.domain_snapshot();
+        snapshot.operations.used_operations == 0
+    });
 }

@@ -5994,7 +5994,7 @@ mod retirement_tests {
             )
             .unwrap();
         let pool = runtime.state.lock().client_pool.clone().unwrap();
-        let guard = pool.prepare_seal(Instant::now()).unwrap();
+        let guard = pool.prepare_seal(Instant::now() + WAIT).unwrap();
         let result = std::thread::scope(|threads| {
             let (entered, observed) = mpsc::sync_channel(1);
             let (proceed, delayed) = mpsc::channel();
