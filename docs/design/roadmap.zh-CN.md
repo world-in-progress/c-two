@@ -1,10 +1,10 @@
 # C-Two 路线图
 
-状态更新：2026-12-25。
+状态更新：2026-12-30。
 
 本页写 C-Two 0.x 的方向：现有的地基、已发布基线与当前 `main` 实现状态，以及还没做的产品能力各自的完成标准。还没做的事、它们的顺序与进度只记在[待办](backlog.md)里。
 
-最新正式稳定版是 [C-Two 0.12.0](https://pypi.org/project/c-two/0.12.0/) 与 [c3 0.8.0](https://github.com/world-in-progress/c-two/releases/tag/c3-v0.8.0)（`f388cc14`，见 [0.12.0 发布说明](../releases/0.12.0.md)）。当前 `main` 上的预发布基线已演进至 **`C-Two 0.13.0rc8` / `c3 0.9.0-rc.8` / `c4 0.9.0-rc.8` / `c-two-sdk 0.13.0-rc.8`**（来源 `c39241ce`；IPC 18、SHM 4、C/FFI ABI 10、relay mesh 12，FastDB 固定 `0.4.1`，原生源码 `9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057`，`c-two[fastdb]` 取消运行时 NumPy 依赖），详见 [未发布变更](../releases/unreleased.md)。Rust SDK、Core 与 TypeScript 绑定各自保持 0.1.0，C-Two 暂不在 crates.io 或 npm 发布。
+最新正式稳定版是 [C-Two 0.12.0](https://pypi.org/project/c-two/0.12.0/) 与 [c3 0.8.0](https://github.com/world-in-progress/c-two/releases/tag/c3-v0.8.0)（`f388cc14`，见 [0.12.0 发布说明](../releases/0.12.0.md)）。最新已发布预发布版为 **`C-Two 0.13.0rc8` / `c3 0.9.0-rc.8` / `c4 0.9.0-rc.8` / `c-two-sdk 0.13.0-rc.8`**（来源 `c39241ce`），当前 `main` 已收口最终候选版本 **`C-Two 0.13.0rc9` / `c3 0.9.0-rc.9` / `c4 0.9.0-rc.9` / `c-two-sdk 0.13.0-rc.9`**（IPC 18、SHM 4、C/FFI ABI 10、relay mesh 12，FastDB 固定 `0.4.1`，原生源码 `9323e79a5cc7cc2baa5c5306597d5d5f0f2f9057`，`c-two[fastdb]` 取消运行时 NumPy 依赖），详见 [未发布变更](../releases/unreleased.md)。Rust SDK、Core 与 TypeScript 绑定各自保持 0.1.0，C-Two 暂不在 crates.io 或 npm 发布。
 
 近期里程碑与退出条件：**`0.13.0-rc.9`** 计划作为 `0.13.0` 功能与 0.x 遗留尾项的收官 RC；待下游工作负载与应用在 `rc.9` 上验证稳定后发布 **`0.13.0` 正式版**。**`0.14.0+`** 的重点产品方向为 **Web / TypeScript SDK**（独立运行时、relay HTTP 服务端流支持以及面向 Web 前后端资源互操作与 WebGPU 显存资源拉取的能力）。具体执行顺序见[待办](backlog.md)。
 
@@ -12,7 +12,7 @@
 
 ## 当前地基
 
-| 能力 | 当前状态（`main` / `0.13.0-rc.8`） |
+| 能力 | 当前状态（`main` / `0.13.0-rc.9` 候选） |
 | --- | --- |
 | 面向资源的 runtime | CRM contract、resource registration、typed proxy、按路由的精确契约准入、direct IPC、HTTP relay、relay mesh、并发、shutdown、per-Runtime 环境隔离（`inherit_env=False`）与 lifecycle 仍是公共 runtime model。 |
 | Contract release identity | Rust `c2-contract` 校验并 canonicalize `c-two.contract.v2`，派生与路由无关的精确 `ContractReleaseRef`，验证 resolved descriptor bytes，并只在派生 `ExpectedRouteContract` 时加入 route name。 |
@@ -23,9 +23,9 @@
 | 派发后一元调用去重与恢复 | 当前 `main` 已实现（[ADR 0006](../decisions/0006-post-dispatch-outcome-and-dedup.md)）：注册级显式 call ID 提交、结果恢复与独立结局查询（IPC 18、ABI 10 与 `/_c2/calls/{keyed,recover,outcome}`），错误码 721–723 区分冲突、结果不可恢复与未知结局。 |
 | Call metadata 与 admission hooks | 当前 `main` 已实现（[ADR 0007](../decisions/0007-call-metadata-and-admission-hooks.md)）：有界 `CallMetadata` 跨同进程、IPC 18 与 relay HTTP（`x-c2-meta-*`）传播；Host 级准入钩子（`724 AdmissionDenied`）与只读 `current_call_context()`；Rust 与 Python 统一使用 `CallOptions` / `with_call_options`，生成 TypeScript 使用 `C2CallOptions` / `withCallOptions`。 |
 | 服务端流与发布/订阅主题 | 服务端流（[ADR 0003](../decisions/0003-server-streams.md)）与资源归属 1-to-N 主题（[ADR 0005](../decisions/0005-publish-subscribe.md)）已交付：覆盖同机封存多借出 SHM 4 扇出、两级单上行 relay 扇出（`topic-stream;version=2`）、共享主题汇聚上的逐订阅者准入、四语言代码生成（Rust、Python、TypeScript、Java 17）与跨语言端到端证明；生成 TypeScript 已支持 direct IPC 与 relay 选择的本地 IPC 服务端流，尚缺经 relay HTTP 的服务端流消费。 |
-| 独立 `c4` Conduit 与跨 NAT Mesh 12 | 当前 `main` 已实现（[ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)）：relay 与 bridge 拆入 `c2-mesh` 与独立纯 Rust `c4`（零 FastDB 依赖，独立发布渠道与安装器，`c3` 收敛为开发运维 CLI）；支持回环控制面与原生 TLS 1.3/HTTP2 业务边缘面分离、认证 `iroh 1.7.0` 跨 NAT mesh 与零知识 `c4 bridge`、进程实例标识即时回收、有界流式 zstd 与 WAN 流控窗口、`portmapper` 端口映射、本机 `/_mesh` 诊断及可配控制面超时（`--control-timeout-secs`）。 |
+| 独立 `c4` Conduit 与跨 NAT Mesh 12 | 当前 `main` 已实现（[ADR 0008](../decisions/0008-relay-tls-http2-and-iroh-mesh.md)）：relay 与 bridge 拆入 `c2-mesh` 与独立纯 Rust `c4`（零 FastDB 依赖，独立发布渠道与安装器，`c3` 收敛为开发运维 CLI）；支持回环控制面与原生 TLS 1.3/HTTP2 业务边缘面分离、认证 `iroh 1.7.0` 跨 NAT mesh 与零知识 `c4 bridge`、`c4 relay --upstream` 持续退避重连与 `c4 bridge` 接入/拒绝/断开审计日志、进程实例标识即时回收、有界流式 zstd 与 WAN 流控窗口、`portmapper` 端口映射、本机 `/_mesh` 诊断及可配控制面超时（`--control-timeout-secs`）。 |
 | 跨语言矩阵与包闭环 | 精确 18 行 Rust/Python direct/relay 矩阵、12 行 Node TypeScript 证明、Java 17 三平台零配置冒烟与四渠道不可变 `Release Candidate` 流水线（PyPI、`c3`、`c4`、Maven Central）均为常规门禁；全仓 release 构建启用 LTO 与符号剥离并控制产物与内存体积。 |
-| 本地端点与内存策略 | Linux、macOS 与 Windows x64/ARM64 共用 Core 唯一 OS 派生端点与物理连接通知；单一属主释放（[ADR 0001](../decisions/0001-single-owner-release.md)）、lazy buddy、idle decay 与 `client`/`server`/`relay` 独立 `(M, F, N)` 预算域已实现；IPC SHM 在取得合适 `WritableSlab` 时支持 Python `BuildPlan` 直写（小载荷、HTTP 与分配回退仍物化），接收端对 peer SHM 与重组载荷单次拷贝进本地 `RecycledBytes` 并释放租约后，经 FastDB `0.4.1` `ExternalBytes` 零额外拷贝解码。 |
+| 本地端点与内存策略 | Linux、macOS 与 Windows x64/ARM64 共用 Core 唯一 OS 派生端点与物理连接通知（Unix 端以共享目录 `flock` 在 Linux `systemd-tmpfiles --clean` 对父目录执行按龄清理时保护活跃命名空间子目录，并透传真实 OS I/O 错误）；单一属主释放（[ADR 0001](../decisions/0001-single-owner-release.md)）、lazy buddy、idle decay 与 `client`/`server`/`relay` 独立 `(M, F, N)` 预算域已实现；IPC SHM 在取得合适 `WritableSlab` 时支持 Python `BuildPlan` 直写（小载荷、HTTP 与分配回退仍物化），接收端对 peer SHM 与重组载荷单次拷贝进本地 `RecycledBytes` 并释放租约后，经 FastDB `0.4.1` `ExternalBytes` 零额外拷贝解码。 |
 | Python-only prototype | 没有 portable binding 的普通 Python method 仍可在本地使用 pickle（带安全诊断警告）；portable descriptor export/codegen 会诊断并拒绝它们。 |
 
 历史上的 2026-07 本地候选（C-Two `bf6f5c95` + FastDB `7eb74734`）仅作为历史证据留存于[验收记录](../acceptance/2026-07-24-rust-sdk-portable-payload-local-release-candidate.md)。
